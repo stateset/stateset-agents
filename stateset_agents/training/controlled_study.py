@@ -215,10 +215,10 @@ class ControlledModelRunPlan:
 
 def default_frontier_study_models(
     *,
-    primary_training_backend: str = "river",
+    primary_training_backend: str = "distributed_fsdp_vllm",
     pre_release_backend: str = "tinker",
 ) -> tuple[StudyModelSpec, ...]:
-    """Return the exact 5-model controlled study fleet."""
+    """Return the exact 5-model controlled study fleet with audited HF checkpoint IDs."""
     return (
         StudyModelSpec(
             display_name="Muse Spark Open",
@@ -226,24 +226,24 @@ def default_frontier_study_models(
             training_backend=primary_training_backend,
             rollout_backend="stateset_sandboxes",
             harness="lab_default",
-            notes="Trained via managed RL backend with StateSet Sandboxes rollouts.",
+            notes="816B/42B-active MoE (BF16 FSDP+EP, attention LoRA r=64) with StateSet Sandboxes rollouts.",
         ),
         StudyModelSpec(
             display_name="Nemotron 3.5 Super VL",
-            model_id="nvidia/NVIDIA-Nemotron-3.5-Super-VL",
+            model_id="nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16",
             training_backend=primary_training_backend,
             rollout_backend="stateset_sandboxes",
             harness="lab_default",
             is_sweep_anchor=True,
-            notes="Hyperparameter sweep anchor (LR & rollout group size transferred to fleet).",
+            notes="120B/12B-active BF16 hybrid Mamba-2+Attn+MoE VL sweep anchor (LR & group size transferred to fleet).",
         ),
         StudyModelSpec(
             display_name="Beam 1.0",
-            model_id="beam/Beam-1.0",
+            model_id="reflection/Beam-1.0-501B-A23B",
             training_backend=primary_training_backend,
             rollout_backend="stateset_sandboxes",
             harness="lab_default",
-            notes="Trained via managed RL backend with transferred hyperparameters.",
+            notes="501B/23B-active Apache-2.0 MoE (BF16 FSDP, gated GQA LoRA r=64) with transferred hyperparameters.",
         ),
         StudyModelSpec(
             display_name="GLM-5.3",
@@ -251,7 +251,7 @@ def default_frontier_study_models(
             training_backend=primary_training_backend,
             rollout_backend="stateset_sandboxes",
             harness="lab_default",
-            notes="Trained via managed RL backend with transferred hyperparameters.",
+            notes="755GB FP8->BF16 GlmMoeDsaForCausalLM (FSDP sparse attention LoRA r=64) with transferred hyperparameters.",
         ),
         StudyModelSpec(
             display_name="Inkling 2 Small",
@@ -260,7 +260,7 @@ def default_frontier_study_models(
             rollout_backend="stateset_sandboxes",
             harness="lab_default",
             pre_weight_release=True,
-            notes="Trained via Tinker, supporting fine-tuning prior to public weight release.",
+            notes="594B/17B-active MoE trained via TinkerRLRunner (r=64 CISPO+Dr. GRPO; supported prior to weight release).",
         ),
     )
 
@@ -392,11 +392,25 @@ def build_controlled_run_plans(
 
 
 def validate_study_controls(plans: list[ControlledModelRunPlan]) -> dict[str, Any]:
-    """Assert strict control invariance across every model in the study."""
+    """Assert strict control invariance and backend rank compatibility across all models."""
+    from stateset_agents.remote.river_batches import (
+        MAX_LORA_RANK as RIVER_MAX_LORA_RANK,
+    )
+
     if not plans:
         raise ValueError("At least one model run plan is required.")
     ref = plans[0]
     for plan in plans:
+        if (
+            plan.model.training_backend == "river"
+            and plan.optimization.lora_rank > RIVER_MAX_LORA_RANK
+        ):
+            raise ValueError(
+                f"Model {plan.model.display_name!r} selects training_backend='river' "
+                f"with lora_rank={plan.optimization.lora_rank}, exceeding River's "
+                f"MAX_LORA_RANK={RIVER_MAX_LORA_RANK}. Use 'distributed_fsdp_vllm' or "
+                f"'tinker' for rank-64 LoRA, or cap lora_rank<={RIVER_MAX_LORA_RANK} on River."
+            )
         if plan.reward.length_penalty != 0.0:
             raise ValueError(
                 f"Model {plan.model.display_name!r} violates zero length penalty control."

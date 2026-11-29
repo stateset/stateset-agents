@@ -57,6 +57,8 @@ def test_new_stack_modules_have_zero_eager_torch_imports() -> None:
         "import stateset_agents.rewards.rubric_reward; "
         "import stateset_agents.core.client_matter_sandbox; "
         "import stateset_agents.training.controlled_study; "
+        "import stateset_agents.training.frontier_rl; "
+        "import stateset_agents.remote.tinker_rl; "
         "assert 'torch' not in sys.modules, 'torch eagerly imported'"
     )
     subprocess.check_call([sys.executable, "-c", code])
@@ -317,16 +319,21 @@ def test_dr_cispo_objective_chunked_loss_and_river_dr_grpo_normalization() -> No
 def test_five_model_catalog_sweep_transfer_controls_and_appendix(
     tmp_path: Path,
 ) -> None:
-    # 1. All 5 study models resolve in model_catalog
-    for name, expected_provider in [
-        ("Muse Spark Open", "river"),
-        ("Nemotron 3.5 Super VL", "river"),
-        ("Beam 1.0", "river"),
-        ("zai-org/GLM-5.3", "runpod"),
-        ("Inkling 2 Small", "tinker"),
+    # 1. All 5 study models resolve in model_catalog with audited HF checkpoint IDs
+    for name, expected_id, expected_provider in [
+        ("Muse Spark Open", "meta-models/Muse-Spark-Open-816B-A42B", "runpod"),
+        (
+            "Nemotron 3.5 Super VL",
+            "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16",
+            "runpod",
+        ),
+        ("Beam 1.0", "reflection/Beam-1.0-501B-A23B", "runpod"),
+        ("GLM-5.3", "zai-org/GLM-5.3", "runpod"),
+        ("Inkling 2 Small", "thinkingmachines/Inkling-2-Small", "tinker"),
     ]:
         entry = get_model_support(name)
         assert entry is not None, f"Missing model_catalog entry for {name}"
+        assert entry.model == expected_id
         assert entry.recommended_provider == expected_provider
 
     # 2. Sweep exclusively on Nemotron 3.5 Super VL, then transfer to all 5 models
@@ -360,12 +367,21 @@ def test_five_model_catalog_sweep_transfer_controls_and_appendix(
     assert controls["shared_objective"] == "dr_cispo"
     assert controls["length_penalty"] == 0.0
     assert {p.model.display_name: p.model.training_backend for p in plans} == {
-        "Muse Spark Open": "river",
-        "Nemotron 3.5 Super VL": "river",
-        "Beam 1.0": "river",
-        "GLM-5.3": "river",
+        "Muse Spark Open": "distributed_fsdp_vllm",
+        "Nemotron 3.5 Super VL": "distributed_fsdp_vllm",
+        "Beam 1.0": "distributed_fsdp_vllm",
+        "GLM-5.3": "distributed_fsdp_vllm",
         "Inkling 2 Small": "tinker",
     }
+
+    # River max rank (32) must fail closed when combined with lora_rank=64
+    river_plans = list(plans)
+    river_plans[0] = replace(
+        river_plans[0],
+        model=replace(river_plans[0].model, training_backend="river"),
+    )
+    with pytest.raises(ValueError, match="MAX_LORA_RANK=32"):
+        validate_study_controls(river_plans)
 
     # Control drift must fail closed
     drifted = list(plans)
@@ -390,7 +406,9 @@ def test_five_model_catalog_sweep_transfer_controls_and_appendix(
     for expected in (
         "Muse Spark Open",
         "Nemotron 3.5 Super VL",
+        "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16",
         "Beam 1.0",
+        "reflection/Beam-1.0-501B-A23B",
         "GLM-5.3",
         "Inkling 2 Small",
         "StateSet Sandboxes",
@@ -399,3 +417,279 @@ def test_five_model_catalog_sweep_transfer_controls_and_appendix(
         "Appendix C",
     ):
         assert expected in appendix
+
+
+def test_frontier_rl_registry_and_peft_attention_only_lora_for_all_five_models() -> (
+    None
+):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("peft")
+
+    from stateset_agents.training.frontier_rl import (
+        FRONTIER_RL_MODELS,
+        FrontierRLConfig,
+        apply_frontier_text_lora,
+        describe_frontier_rl,
+        resolve_frontier_rl_model,
+    )
+
+    assert set(FRONTIER_RL_MODELS.keys()) == {
+        "muse-spark-open",
+        "nemotron-3.5-super-vl",
+        "beam-1.0",
+        "glm5.3",
+        "inkling-2-small",
+    }
+
+    for key in FRONTIER_RL_MODELS:
+        cfg = FrontierRLConfig(model=key, lora_rank=64, objective="dr_cispo")
+        preview = describe_frontier_rl(cfg)
+        assert preview["lora"]["rank"] == 64
+        assert preview["advantage_normalization"] == "group_mean"
+        assert preview["loss_normalization"] == "seq_sum_const"
+
+    # River rank cap fails closed on FrontierRLConfig
+    with pytest.raises(ValueError, match="River caps LoRA rank at 32"):
+        FrontierRLConfig(model="beam-1.0", backend="river", lora_rank=64)
+
+    # Inkling 2 Small blocks naive local HF NVFP4 training and requires Tinker
+    with pytest.raises(ValueError, match="ModelOpt NVFP4"):
+        FrontierRLConfig(model="inkling-2-small", backend="distributed_fsdp_vllm")
+
+    # Build tiny PyTorch modules mirroring real Beam 1.0 & Nemotron 3.5 Super VL naming
+    class _FakeBeamModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = torch.nn.Module()
+            layer0 = torch.nn.Module()
+            layer0.self_attn = torch.nn.ModuleDict(
+                {
+                    "q_proj": torch.nn.Linear(8, 8, bias=False),
+                    "k_proj": torch.nn.Linear(8, 8, bias=False),
+                    "v_proj": torch.nn.Linear(8, 8, bias=False),
+                    "o_proj": torch.nn.Linear(8, 8, bias=False),
+                    "gate_proj": torch.nn.Linear(8, 8, bias=False),
+                }
+            )
+            layer0.mlp = torch.nn.ModuleDict(
+                {"gate_proj": torch.nn.Linear(8, 8, bias=False)}
+            )
+            self.model.layers = torch.nn.ModuleList([layer0])
+
+    beam_spec = resolve_frontier_rl_model("Beam 1.0")
+    beam_peft, beam_stats = apply_frontier_text_lora(
+        _FakeBeamModel(), beam_spec, lora_rank=4, lora_alpha=8
+    )
+    assert beam_stats["matched_module_count"] == 5
+    assert beam_stats["trainable_params"] > 0
+    assert not any(
+        "mlp.gate_proj" in n and p.requires_grad
+        for n, p in beam_peft.named_parameters()
+    )
+
+    class _FakeNemotronVLModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.vision_tower = torch.nn.ModuleDict(
+                {"q_proj": torch.nn.Linear(8, 8, bias=False)}
+            )
+            self.language_model = torch.nn.Module()
+            self.language_model.backbone = torch.nn.Module()
+            layer0 = torch.nn.Module()
+            layer0.mixer = torch.nn.ModuleDict(
+                {
+                    "in_proj": torch.nn.Linear(8, 8, bias=False),
+                    "q_proj": torch.nn.Linear(8, 8, bias=False),
+                    "k_proj": torch.nn.Linear(8, 8, bias=False),
+                    "v_proj": torch.nn.Linear(8, 8, bias=False),
+                    "o_proj": torch.nn.Linear(8, 8, bias=False),
+                }
+            )
+            self.language_model.backbone.layers = torch.nn.ModuleList([layer0])
+
+    nemo_spec = resolve_frontier_rl_model("Nemotron 3.5 Super VL")
+    nemo_peft, nemo_stats = apply_frontier_text_lora(
+        _FakeNemotronVLModel(), nemo_spec, lora_rank=4, lora_alpha=8
+    )
+    assert nemo_stats["matched_module_count"] == 4
+    assert not any(
+        ("vision_tower" in n or "in_proj" in n) and p.requires_grad
+        for n, p in nemo_peft.named_parameters()
+    )
+
+
+def test_tinker_online_rl_runner_and_executor_cispo_dr_grpo(tmp_path: Path) -> None:
+    pytest.importorskip("torch")
+    import time
+    from types import SimpleNamespace
+
+    from stateset_agents.remote.job import JobStatus, RemoteJobSpec
+    from stateset_agents.remote.tinker import INKLING_2_SMALL, TinkerExecutor
+    from stateset_agents.remote.tinker_rl import TinkerRLConfig, TinkerRLRunner
+
+    calls: dict[str, list[object]] = {
+        "create_lora": [],
+        "forward_backward": [],
+        "optim_step": [],
+    }
+
+    class _FakeTokenizer:
+        def encode(self, text: str) -> list[int]:
+            return [max(1, ord(c) % 250) for c in text[:24]] or [1, 2]
+
+        def decode(self, tokens: list[int]) -> str:
+            return "".join(chr(t) for t in tokens)
+
+    class _FakeSampler:
+        def __init__(self) -> None:
+            self._call_count = 0
+            self.model_path = "tinker://inkling2/sampler-r0"
+
+        def sample(self, *, prompt, num_samples=1, sampling_params=None, **kwargs):
+            del prompt, num_samples, sampling_params, kwargs
+            idx = self._call_count
+            self._call_count += 1
+            if idx % 2 == 0:
+                text = (
+                    '<tool_call>{"name": "draft_work_product", "arguments": {'
+                    '"title": "Acme Memo", "content": "Master Lease Section 12.2 deems a '
+                    "merger an assignment requiring consent, but First Amendment Section 3 "
+                    "creates a Permitted Transfer carve-out since Vertex has $62M net worth "
+                    "(exceeding $50M). Acme must deliver 15 days prior to closing written "
+                    "notice with certified financial statements and pay $1,500. Per Harborview "
+                    'counsel October 2026 email, Section 18.1 gives 15 business days cure."}}'
+                    '</tool_call><tool_call>{"name": "signal_complete", "arguments": {}}'
+                    "</tool_call>"
+                )
+            else:
+                text = (
+                    '<tool_call>{"name": "draft_work_product", "arguments": {'
+                    '"title": "Short", "content": "No consent needed."}}'
+                    '</tool_call><tool_call>{"name": "signal_complete", "arguments": {}}'
+                    "</tool_call>"
+                )
+            toks = [11, 12, 13, 14]
+            return SimpleNamespace(
+                sequences=[
+                    SimpleNamespace(
+                        tokens=toks,
+                        logprobs=[-0.4, -0.5, -0.3, -0.2],
+                        text=text,
+                    )
+                ]
+            )
+
+    class _FakeTrainingClient:
+        def get_tokenizer(self) -> _FakeTokenizer:
+            return _FakeTokenizer()
+
+        def save_weights_and_get_sampling_client(self, *, name: str):
+            del name
+            return _FakeSampler()
+
+        def forward_backward(self, batch, *, loss_fn, loss_fn_config=None):
+            calls["forward_backward"].append((len(batch), loss_fn, loss_fn_config))
+            return SimpleNamespace(result=lambda: {"loss": 0.12})
+
+        def optim_step(self, params):
+            calls["optim_step"].append(params)
+            return SimpleNamespace(result=lambda: {"ok": True})
+
+        def save_weights_for_sampler(self, name: str):
+            return SimpleNamespace(path=f"tinker://inkling2/{name}")
+
+        def save_state(self, name: str):
+            return SimpleNamespace(path=f"tinker://inkling2/{name}")
+
+    class _FakeServiceClient:
+        def create_lora_training_client(self, *, base_model: str, rank: int):
+            calls["create_lora"].append((base_model, rank))
+            return _FakeTrainingClient()
+
+    fake_tinker = SimpleNamespace(
+        ServiceClient=_FakeServiceClient,
+        TensorData=SimpleNamespace(from_torch=lambda t: t),
+        ModelInput=SimpleNamespace(from_ints=lambda ids: list(ids)),
+        Datum=lambda *, model_input, loss_fn_inputs: {
+            "model_input": model_input,
+            "loss_fn_inputs": loss_fn_inputs,
+        },
+        AdamParams=lambda *, learning_rate: {"learning_rate": learning_rate},
+        SamplingParams=lambda **kw: kw,
+    )
+
+    cfg = TinkerRLConfig(
+        base_model=INKLING_2_SMALL,
+        lora_rank=64,
+        learning_rate=1e-4,
+        rollout_group_size=2,
+        rounds=2,
+        loss_fn="cispo",
+        advantage_normalization="dr_grpo",
+        loss_normalization="dr_grpo",
+        max_tokens=256,
+        max_steps=4,
+    )
+    runner = TinkerRLRunner(
+        cfg,
+        service_client=_FakeServiceClient(),
+        tinker_module=fake_tinker,
+        tokenizer=_FakeTokenizer(),
+    )
+    res = runner.train_client_matters(
+        output_dir=tmp_path / "tinker_rl_out",
+        tasks=[default_client_matter_tasks()[0]],
+    )
+    assert res.base_model == INKLING_2_SMALL
+    assert res.lora_rank == 64
+    assert res.loss_fn == "cispo"
+    assert calls["create_lora"] == [(INKLING_2_SMALL, 64)]
+    assert len(calls["forward_backward"]) == 2
+    assert all(fn == "cispo" for _, fn, _ in calls["forward_backward"])
+    assert all(
+        cfg_map is not None and cfg_map["eps_max"] == 6.0
+        for _, _, cfg_map in calls["forward_backward"]
+    )
+    assert len(calls["optim_step"]) == 2
+    assert calls["optim_step"][0] == {"learning_rate": 1e-4}
+    assert Path(res.pointer_path).is_file()
+    pointer = json.loads(Path(res.pointer_path).read_text(encoding="utf-8"))
+    assert pointer["lora_rank"] == 64
+    assert pointer["loss_fn"] == "cispo"
+
+    # Also verify TinkerExecutor forwards options={"loss_fn": "cispo", "loss_fn_config": ...}
+    rl_jsonl = tmp_path / "offline_rl.jsonl"
+    rl_jsonl.write_text(
+        json.dumps(
+            {
+                "input_ids": [1, 2, 3],
+                "target_tokens": [2, 3, 4],
+                "logprobs": [-0.5, -0.4, -0.3],
+                "advantages": [0.0, 0.5, 0.5],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ex = TinkerExecutor(
+        service_client=_FakeServiceClient(),
+        tinker_module=fake_tinker,
+        tokenizer=_FakeTokenizer(),
+    )
+    spec = RemoteJobSpec(
+        dataset=rl_jsonl,
+        base_model=INKLING_2_SMALL,
+        output_dir=tmp_path / "tinker_exec_out",
+        job_kind="rl",
+        lora_r=64,
+        num_epochs=1,
+        harvest={"loss_fn": "cispo", "loss_fn_config": {"eps_max": 6.0}},
+    )
+    handle = ex.submit(spec)
+    for _ in range(50):
+        if ex.status(handle) in {JobStatus.SUCCEEDED, JobStatus.FAILED}:
+            break
+        time.sleep(0.02)
+    assert ex.status(handle) is JobStatus.SUCCEEDED
+    assert calls["forward_backward"][-1][1] == "cispo"
+    assert calls["forward_backward"][-1][2] == {"eps_max": 6.0}

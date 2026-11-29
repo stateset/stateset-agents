@@ -94,6 +94,13 @@ KIMI_TARGETS = (
     "kv_a_proj_with_mqa",
     "kv_b_proj",
 )
+BEAM_TARGETS = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+)
 
 FRONTIER_MODELS: tuple[FrontierModel, ...] = (
     FrontierModel(
@@ -257,6 +264,19 @@ FRONTIER_MODELS: tuple[FrontierModel, ...] = (
         359999963128,
         "qwen-community-1.0",
         chat_template_options=(("enable_thinking", False),),
+    ),
+    FrontierModel(
+        "beam-1.0",
+        "reflection/Beam-1.0-501B-A23B",
+        "877a5d6973c6ae6a55335483002c06717662d23c",
+        "BeamForCausalLM",
+        "beam",
+        r"model\.layers",
+        BEAM_TARGETS,
+        "bfloat16",
+        1002663700352,
+        "apache-2.0",
+        audit_date="2026-11-29",
     ),
 )
 

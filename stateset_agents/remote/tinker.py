@@ -137,7 +137,16 @@ class TinkerExecutor(RemoteExecutor):
                     )
                 loss_fn = "cross_entropy"
             else:
-                loss_fn = "importance_sampling"
+                rl_opts = record.spec.harvest or {}
+                loss_fn = str(rl_opts.get("loss_fn", "importance_sampling")).strip()
+                if loss_fn not in {"importance_sampling", "cispo", "ppo"}:
+                    raise ValueError(
+                        f"Unsupported Tinker RL loss_fn {loss_fn!r}; expected "
+                        "importance_sampling, cispo, or ppo"
+                    )
+            loss_fn_config = (record.spec.harvest or {}).get("loss_fn_config")
+            if loss_fn_config is not None and not isinstance(loss_fn_config, dict):
+                raise ValueError("Tinker loss_fn_config must be a mapping when set")
             if not datums:
                 raise ValueError("dataset contains no trainable assistant tokens")
             batch_size = record.spec.per_device_batch_size
@@ -151,7 +160,16 @@ class TinkerExecutor(RemoteExecutor):
                         self._datum(module, item)
                         for item in datums[offset : offset + batch_size]
                     ]
-                    _result(training.forward_backward(batch, loss_fn=loss_fn))
+                    if loss_fn_config is not None:
+                        _result(
+                            training.forward_backward(
+                                batch,
+                                loss_fn=loss_fn,
+                                loss_fn_config=loss_fn_config,
+                            )
+                        )
+                    else:
+                        _result(training.forward_backward(batch, loss_fn=loss_fn))
                     step += 1
                     if step % record.spec.gradient_accumulation_steps == 0:
                         adam_params = getattr(module, "AdamParams", None)

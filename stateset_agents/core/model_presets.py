@@ -667,6 +667,27 @@ PRESETS: dict[str, ModelPreset] = {
         cli_symbol_prefix="NEMOTRON_3_5",
         cli_symbol_infix="nemotron_3_5",
     ),
+    "nemotron-3.5-super-vl": ModelPreset(
+        model_id="nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16",
+        tokenizer_id="nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16",
+        model_revision="fc067b34f6b514014d2f8bddba855d2e4bfdfba6",
+        lora_target_modules=("q_proj", "k_proj", "v_proj", "o_proj"),
+        max_prompt_length=4096,
+        max_completion_length=4096,
+        learning_rate=1e-4,
+        num_generations=8,
+        bf16=True,
+        trust_remote_code=True,
+        use_4bit=False,
+        use_8bit=False,
+        notes=(
+            "Pinned NVIDIA Nemotron 3.5 Super VL 120B-A12B BF16 (hybrid Mamba-2 + "
+            "Attention + MoE + C-RADIO vision tower). Attention-only LoRA avoids "
+            "fused Mamba kernels and keeps the vision encoder frozen. Use "
+            "stateset-agents nemotron-vl for multimodal SFT or frontier_rl for "
+            "rank-64 dr_cispo RL. Full-size GPU training unverified."
+        ),
+    ),
     "qwen3.8-27b": ModelPreset(
         model_id="Qwen/Qwen3.8-27B",
         tokenizer_id="Qwen/Qwen3.8-27B",

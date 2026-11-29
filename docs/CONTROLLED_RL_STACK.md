@@ -1,12 +1,15 @@
 # Controlled Multi-Model Closed-Universe RL Stack
 
-This guide documents the controlled closed-universe legal/enterprise RL stack built into `stateset-agents` (`ClientMatterSandbox`, `HierarchicalRubricReward`, `dr_cispo` Rank-64 LoRA optimization, 5-model `River` + `Tinker` + **StateSet Sandboxes** infrastructure, and the anchor hyperparameter sweep & Appendix exporter).
+This guide documents the complete fine-tuning & controlled closed-universe legal/enterprise RL stack built into `stateset-agents`:
+- **Environments:** [client_matter_sandbox.py](file:///home/dom/stateset-agents/stateset_agents/core/client_matter_sandbox.py) (7th domain in `MultiDomainSandboxPool` and `river_mcp_sandbox_factory`)
+- **Reward:** [rubric_reward.py](file:///home/dom/stateset-agents/stateset_agents/rewards/rubric_reward.py) (`HierarchicalRubricReward`, `LLMRubricJudge`, `DeterministicRubricJudge`, enforced `length_penalty = 0.0`)
+- **Optimization:** Rank-64 LoRA + **`dr_cispo`** (`CISPO` per-token clipped importance weights + `Dr. GRPO` unscaled group-mean advantage & constant-length token-sum loss normalization) in [objectives.py](file:///home/dom/stateset-agents/stateset_agents/training/objectives.py), [chunked_rl_loss.py](file:///home/dom/stateset-agents/stateset_agents/training/chunked_rl_loss.py), and [river_rl.py](file:///home/dom/stateset-agents/stateset_agents/remote/river_rl.py)
+- **5-Model Frontier Fine-Tuning (SFT + RL):** [frontier_rl.py](file:///home/dom/stateset-agents/stateset_agents/training/frontier_rl.py), [frontier_models.py](file:///home/dom/stateset-agents/stateset_agents/core/frontier_models.py), [muse_spark.py](file:///home/dom/stateset-agents/stateset_agents/training/muse_spark.py), [nemotron_vl.py](file:///home/dom/stateset-agents/stateset_agents/training/nemotron_vl.py), [tinker.py](file:///home/dom/stateset-agents/stateset_agents/remote/tinker.py), and [tinker_rl.py](file:///home/dom/stateset-agents/stateset_agents/remote/tinker_rl.py)
+- **Controlled Study, Sweep & Appendix:** [controlled_study.py](file:///home/dom/stateset-agents/stateset_agents/training/controlled_study.py)
 
 ## 1. Environments — Closed-Universe Client Matter Sandboxes
 
-Each task (`ClientMatterTask` in [client_matter_sandbox.py](file:///home/dom/stateset-agents/stateset_agents/core/client_matter_sandbox.py)) places an agent inside a self-contained client matter workspace containing both **key controlling documents** (governing agreements, amendments, counsel correspondence, disclosure schedules) and **peripheral distractor documents** (unrelated policies, superseded LOIs, administrative schedules).
-
-The agent operates through six confined sandbox tools (registered as the `"client_matter"` domain in `MultiDomainSandboxPool` and `river_mcp_sandbox_factory("client_matter")`):
+Each `ClientMatterTask` places an agent inside a self-contained client matter workspace containing both **key controlling documents** and **peripheral distractor documents**, accessible via six confined sandbox tools:
 
 | Tool | Purpose |
 | --- | --- |
@@ -19,10 +22,8 @@ The agent operates through six confined sandbox tools (registered as the `"clien
 
 ## 2. Reward — Hierarchical Issue-Group Binary Rubric (`HierarchicalRubricReward`)
 
-Implemented in [rubric_reward.py](file:///home/dom/stateset-agents/stateset_agents/rewards/rubric_reward.py):
-
 - An LLM judge (`LLMRubricJudge`, fail-closed JSON verdict parsing at `T=0.0`) or offline verifier (`DeterministicRubricJudge`) marks every expert rubric criterion strictly binary **pass (`1`) / fail (`0`)**.
-- Reward is the weighted sum of three terms with **explicitly zero length penalty** (`length_penalty = 0.0`, enforced by `RubricRewardConfig`):
+- Reward is the weighted sum of three terms with **explicitly zero length penalty** (`length_penalty = 0.0`, enforced fail-closed by `RubricRewardConfig`):
 
 $$
 R = w_{\text{criteria}} \cdot \frac{\text{criteria passed}}{\text{total criteria}}
@@ -34,30 +35,32 @@ Default weights: `criteria_weight=0.50`, `issue_group_weight=0.35`, `all_pass_bo
 
 ## 3. Optimization — Rank-64 LoRA + CISPO + Dr. GRPO (`dr_cispo`)
 
-Every model trains a **rank-64 LoRA** adapter (`alpha=128`) using the **`dr_cispo`** objective preset ([objectives.py](file:///home/dom/stateset-agents/stateset_agents/training/objectives.py) and [chunked_rl_loss.py](file:///home/dom/stateset-agents/stateset_agents/training/chunked_rl_loss.py)):
+Every model trains a **rank-64 LoRA** adapter (`alpha=128`) using the **`dr_cispo`** objective preset:
 
 - **Advantage normalization (Dr. GRPO):** $A_i = R_i - \bar{R}_g$ (reward minus rollout group mean, unscaled — no std division).
-- **Loss normalization (Dr. GRPO):** Constant-denominator token-sum normalization (`seq_sum_const` / River `normalization="dr_grpo"`), dividing by $B \cdot L_{\max}$ to eliminate response-length bias.
-- **Asynchronous importance weight clipping (CISPO):** Per-token detached clipped importance ratios $\operatorname{sg}(\operatorname{clip}(\rho_t, 1 - \epsilon_{\text{low}}, 1 + \epsilon_{\text{high}})) \cdot A_t \cdot \log \pi_\theta(y_t \mid x, y_{<t})$ plus optional async rollout cap (`tis_clip_max` / `eps_max`).
+- **Loss normalization (Dr. GRPO):** Constant-denominator token-sum normalization (`seq_sum_const` / River & Tinker `normalization="dr_grpo"`), dividing by $B \cdot L_{\max}$ to eliminate response-length bias.
+- **Asynchronous importance weight clipping (CISPO):** Per-token detached clipped importance weights (`clip="cispo"`, `is_cap=5.0` / Tinker `loss_fn="cispo"` with `clip_low_threshold`, `clip_high_threshold`, `eps_max=6.0`) to account for asynchronous rollout sampling.
 
-## 4. Infrastructure & Controls
+> **River AI LoRA Rank Cap Note:** River's hosted service enforces `MAX_LORA_RANK = 32` (`stateset_agents.remote.river_batches.MAX_LORA_RANK`). Both `FrontierRLConfig` and `validate_study_controls()` fail closed if `lora_rank > 32` is requested on `river`. Use **`distributed_fsdp_vllm`** (for the 4 open-weight checkpoints) and **`tinker`** (for Inkling 2 Small) for rank-64 LoRA, or cap `lora_rank <= 32` when targeting River.
 
-Configured in [controlled_study.py](file:///home/dom/stateset-agents/stateset_agents/training/controlled_study.py):
+## 4. All 5 Frontier Models — Audited Checkpoints, SFT & RL Paths
 
-| Model | Checkpoint ID | Training Backend | Rollout Backend | Harness | Notes |
+| Model | Official Audited Checkpoint (Pinned SHA) | Architecture & Format | LoRA Target Regex (Attention-Only) | SFT Path | RL Path (`r=64`, `dr_cispo`) |
 | --- | --- | --- | --- | --- | --- |
-| **Muse Spark Open** | `meta-models/Muse-Spark-Open-816B-A42B` | `river` | `stateset_sandboxes` | `lab_default` | Managed RL + StateSet Sandboxes |
-| **Nemotron 3.5 Super VL** | `nvidia/NVIDIA-Nemotron-3.5-Super-VL` | `river` | `stateset_sandboxes` | `lab_default` | **Sweep anchor** (LR & group size) |
-| **Beam 1.0** | `beam/Beam-1.0` | `river` | `stateset_sandboxes` | `lab_default` | Transferred hyperparameters |
-| **GLM-5.3** | `zai-org/GLM-5.3` | `river` | `stateset_sandboxes` | `lab_default` | Transferred hyperparameters |
-| **Inkling 2 Small** | `thinkingmachines/Inkling-2-Small` | `tinker` | `stateset_sandboxes` | `lab_default` | Supported fine-tuning before public weight release |
+| **Muse Spark Open** | `meta-models/Muse-Spark-Open-816B-A42B` (`0fb02478`) | `MuseSparkForConditionalGeneration` (BF16, gated) | `model\.language_model\.layers\.\d+\.self_attn\.(q_proj\|k_proj\|v_proj\|o_proj)` | `stateset-agents muse-spark-open` | `FrontierRLConfig(model="muse-spark-open")` (`distributed_fsdp_vllm`) |
+| **Nemotron 3.5 Super VL** *(Sweep Anchor)* | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16` (`fc067b34`) | `NemotronH_Omni_Reasoning_V3` (BF16 hybrid Mamba-2+Attn+MoE+C-RADIO) | `language_model\..*\.(q_proj\|k_proj\|v_proj\|o_proj)` | `stateset-agents nemotron-vl --model super-vl` | `FrontierRLConfig(model="nemotron-3.5-super-vl")` (`distributed_fsdp_vllm`) |
+| **Beam 1.0** | `reflection/Beam-1.0-501B-A23B` (`877a5d69`) | `BeamForCausalLM` (BF16 MoE, gated GQA+SWA, Apache 2.0) | `model\.layers\.\d+\.(?:self_attn\|linear_attn\|attn)\.(?:(?:indexer\|forget_gate)\.)?(?:q_proj\|k_proj\|v_proj\|o_proj\|gate_proj)` | `stateset-agents frontier-sft --model beam-1.0` | `FrontierRLConfig(model="beam-1.0")` (`distributed_fsdp_vllm`) |
+| **GLM-5.3** | `zai-org/GLM-5.3` (`ba32f8c1`) | `GlmMoeDsaForCausalLM` (FP8→BF16 FSDP) | `model\.layers\.\d+\.(?:self_attn\|linear_attn\|attn)\.(?:(?:indexer\|forget_gate)\.)?(?:q_a_proj\|q_b_proj\|kv_a_proj_with_mqa\|kv_b_proj\|o_proj)` | `stateset-agents frontier-sft --model glm5.3` | `FrontierRLConfig(model="glm5.3")` (`distributed_fsdp_vllm`) |
+| **Inkling 2 Small** | `thinkingmachines/Inkling-2-Small` (`885d78bf`) | `Inkling2ForConditionalGeneration` (ModelOpt NVFP4 public weights; hosted on Tinker) | Tinker managed LoRA (`rank=64`) | `stateset-agents train-remote --provider tinker --base-model thinkingmachines/Inkling-2-Small` | `TinkerRLRunner(TinkerRLConfig(lora_rank=64, loss_fn="cispo", advantage_normalization="dr_grpo", loss_normalization="dr_grpo"))` |
 
-- **Hyperparameter Sweep & Transfer:** `run_anchor_hyperparameter_sweep()` sweeps `(learning_rate, rollout_group_size)` strictly on **Nemotron 3.5 Super VL** over standard ranges (`(3e-5, 1e-4, 3e-4)` × `(4, 8, 16)`), and `build_controlled_run_plans()` applies the selected pair verbatim across all 5 models.
-- **Control Drift Guard:** `validate_study_controls()` fails closed if any model differs on environments, execution limit, rubric weights, zero length penalty, judge settings, LoRA rank, objective preset, rollout backend, harness, learning rate, or rollout group size.
-- **Appendix Export:** `export_study_bundle()` writes a SHA-256 attested `study_manifest.json` and publication-ready `appendix_training_config.md`.
+All five models execute rollouts inside **StateSet Sandboxes** under the `lab_default` harness, with `(learning_rate, rollout_group_size)` swept exclusively on **Nemotron 3.5 Super VL** and transferred verbatim across all five models.
 
 ## Quickstart
 
 ```bash
+# Run offline controlled study, Nemotron 3.5 Super VL sweep, ClientMatterSandbox rollouts & Appendix export
 python examples/controlled_legal_rl_stack.py
+
+# Preview Beam 1.0 distributed FSDP SFT (rank-64 attention LoRA)
+stateset-agents frontier-sft --model beam-1.0
 ```
