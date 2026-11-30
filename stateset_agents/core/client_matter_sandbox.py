@@ -23,8 +23,11 @@ Zero eager ``torch`` imports.
 
 from __future__ import annotations
 
+import json
 import re
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
 from stateset_agents.rewards.rubric_reward import (
@@ -118,6 +121,76 @@ class ClientMatterTask:
             "criteria_count": len(self.criteria),
             "issue_groups": list(self.issue_groups),
         }
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the full closed-universe client matter task to JSON-safe dicts."""
+        return {
+            "matter_id": self.matter_id,
+            "title": self.title,
+            "instruction": self.instruction,
+            "max_steps": self.max_steps,
+            "domain": self.domain,
+            "documents": [asdict(d) for d in self.documents],
+            "criteria": [
+                {
+                    "criterion_id": c.criterion_id,
+                    "description": c.description,
+                    "issue_group": c.issue_group,
+                    "required_keywords": list(c.required_keywords),
+                    "forbidden_keywords": list(c.forbidden_keywords),
+                    "regex_patterns": list(c.regex_patterns),
+                    "required_citations": list(c.required_citations),
+                }
+                for c in self.criteria
+            ],
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> ClientMatterTask:
+        """Deserialize and strictly validate a closed-universe client matter task."""
+        if not isinstance(raw, dict):
+            raise ValueError("ClientMatterTask payload must be a JSON object")
+        raw_docs = raw.get("documents")
+        raw_criteria = raw.get("criteria")
+        if not isinstance(raw_docs, list) or not raw_docs:
+            raise ValueError("ClientMatterTask requires a non-empty 'documents' list")
+        if not isinstance(raw_criteria, list) or not raw_criteria:
+            raise ValueError("ClientMatterTask requires a non-empty 'criteria' list")
+        documents = tuple(
+            MatterDocument(
+                filename=str(d["filename"]),
+                title=str(d.get("title", d["filename"])),
+                category=str(d.get("category", "document")),
+                content=str(d["content"]),
+                is_key=bool(d.get("is_key", True)),
+            )
+            for d in raw_docs
+        )
+        criteria = tuple(
+            RubricCriterion(
+                criterion_id=str(c["criterion_id"]),
+                description=str(c["description"]),
+                issue_group=str(c["issue_group"]),
+                required_keywords=tuple(str(x) for x in c.get("required_keywords", ())),
+                forbidden_keywords=tuple(
+                    str(x) for x in c.get("forbidden_keywords", ())
+                ),
+                regex_patterns=tuple(str(x) for x in c.get("regex_patterns", ())),
+                required_citations=tuple(
+                    str(x) for x in c.get("required_citations", ())
+                ),
+            )
+            for c in raw_criteria
+        )
+        return cls(
+            matter_id=str(raw["matter_id"]),
+            title=str(raw.get("title", raw["matter_id"])),
+            instruction=str(raw["instruction"]),
+            documents=documents,
+            criteria=criteria,
+            max_steps=int(raw.get("max_steps", 12)),
+            domain=str(raw.get("domain", "client_matter")),
+        )
 
 
 def default_client_matter_tasks() -> list[ClientMatterTask]:
@@ -584,6 +657,10 @@ class ClientMatterSandbox:
         return self._completed
 
     @property
+    def steps_taken(self) -> int:
+        return self._steps_taken
+
+    @property
     def execution_limit_reached(self) -> bool:
         return self._steps_taken >= self.task.max_steps
 
@@ -802,9 +879,57 @@ class ClientMatterSandbox:
         }
 
 
+def save_client_matter_tasks(
+    tasks: Sequence[ClientMatterTask],
+    path: str | Path,
+) -> Path:
+    """Persist closed-universe client matter tasks to ``.json`` or ``.jsonl``."""
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    payloads = [task.to_dict() for task in tasks]
+    tmp = out.with_suffix(out.suffix + ".tmp")
+    if out.suffix.lower() == ".jsonl":
+        lines = [json.dumps(item, ensure_ascii=False) for item in payloads]
+        tmp.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    else:
+        tmp.write_text(
+            json.dumps({"tasks": payloads}, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+    tmp.replace(out)
+    return out
+
+
+def load_client_matter_tasks(path: str | Path) -> list[ClientMatterTask]:
+    """Load and validate closed-universe client matter tasks from ``.json`` or ``.jsonl``."""
+    src = Path(path)
+    if not src.exists():
+        raise FileNotFoundError(f"Client matter tasks file not found: {src}")
+    text = src.read_text(encoding="utf-8").strip()
+    if not text:
+        raise ValueError(f"Client matter tasks file is empty: {src}")
+    if src.suffix.lower() == ".jsonl":
+        items = [json.loads(line) for line in text.splitlines() if line.strip()]
+    else:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict) and isinstance(parsed.get("tasks"), list):
+            items = parsed["tasks"]
+        elif isinstance(parsed, list):
+            items = parsed
+        else:
+            raise ValueError(
+                "JSON client matter file must be a list or an object with a 'tasks' list"
+            )
+    if not items:
+        raise ValueError(f"No client matter tasks found in {src}")
+    return [ClientMatterTask.from_dict(item) for item in items]
+
+
 __all__ = [
     "ClientMatterSandbox",
     "ClientMatterTask",
     "MatterDocument",
     "default_client_matter_tasks",
+    "load_client_matter_tasks",
+    "save_client_matter_tasks",
 ]

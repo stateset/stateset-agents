@@ -64,6 +64,12 @@ stateset-agents frontier-rl --list
 # Preview a rank-64 dr_cispo RL blueprint (distributed FSDP+vLLM or Tinker)
 stateset-agents frontier-rl --model beam-1.0 --lora-rank 64 --backend distributed_fsdp_vllm
 
+# Execute rank-64 attention-only LoRA + dr_cispo updates via FrontierRLRunner (supports custom .json/.jsonl --tasks-file)
+stateset-agents frontier-rl --model beam-1.0 --execute --rounds 2 --output-dir outputs/beam_rl
+
+# Or run interactively on Google Colab (AI Ultra H100 / A100 / L4 with T4/CPU fallback):
+# notebooks/controlled_frontier_rl_colab.ipynb
+
 # Validate 5-model study controls, run ClientMatterSandbox Dr. GRPO smoke & export Appendix
 stateset-agents controlled-study --smoke --output-dir outputs/controlled_study
 

@@ -107,11 +107,39 @@ def frontier_rl(
     list_models: bool = typer.Option(
         False, "--list", help="List all 5 audited frontier RL models and exit."
     ),
+    execute: bool = typer.Option(
+        False,
+        "--execute",
+        help="Run live FrontierRLRunner rank-64 RL updates instead of previewing.",
+    ),
+    rounds: int = typer.Option(2, "--rounds", min=1),
+    tasks_file: Path | None = typer.Option(
+        None,
+        "--tasks-file",
+        help="Optional JSON/JSONL file of custom closed-universe client matter tasks.",
+    ),
+    output_dir: Path = typer.Option(
+        Path("outputs/frontier_rl"),
+        "--output-dir",
+        help="Output directory for LoRA checkpoints and frontier_rl_metrics.json.",
+    ),
+    model_path: str | None = typer.Option(
+        None,
+        "--model-path",
+        help="Optional local or HF proxy model override when executing on single-GPU/Colab.",
+    ),
+    lora_regex: str | None = typer.Option(
+        None,
+        "--lora-regex",
+        help="Optional attention LoRA target regex override for proxy models.",
+    ),
 ) -> None:
-    """Preview or export validated rank-64 Dr. GRPO + CISPO RL plans for frontier models."""
+    """Preview or execute rank-64 Dr. GRPO + CISPO RL across all 5 frontier models."""
+    from stateset_agents.core.client_matter_sandbox import load_client_matter_tasks
     from stateset_agents.training.frontier_rl import (
         FRONTIER_RL_MODELS,
         FrontierRLConfig,
+        FrontierRLRunner,
         describe_frontier_rl,
     )
 
@@ -134,6 +162,20 @@ def frontier_rl(
             max_completion_length=max_completion_length,
             sandbox_domain=sandbox_domain,
         )
+        if execute:
+            tasks = (
+                load_client_matter_tasks(tasks_file) if tasks_file is not None else None
+            )
+            runner = FrontierRLRunner(
+                cfg,
+                model_path_override=model_path,
+                lora_target_regex_override=lora_regex,
+            )
+            result = runner.train_client_matters(
+                tasks, rounds=rounds, output_dir=output_dir
+            )
+            typer.echo(json.dumps(result.to_dict(), indent=2))
+            return
         preview = describe_frontier_rl(cfg)
         if write_config is not None:
             write_config.parent.mkdir(parents=True, exist_ok=True)

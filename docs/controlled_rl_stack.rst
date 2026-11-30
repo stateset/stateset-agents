@@ -8,11 +8,19 @@ StateSet Agents ships a controlled closed-universe legal and enterprise RL stack
    # Inspect all 5 audited frontier RL models (zero Torch import)
    stateset-agents frontier-rl --list
 
+   # Execute rank-64 attention-only LoRA + dr_cispo updates via FrontierRLRunner
+   stateset-agents frontier-rl --model beam-1.0 --execute --rounds 2 --output-dir outputs/beam_rl
+
    # Validate 5-model study controls, run ClientMatterSandbox Dr. GRPO smoke & export Appendix
    stateset-agents controlled-study --smoke --output-dir outputs/controlled_study
 
    # Preview online Tinker RL (Inkling 2 Small, rank-64 CISPO + Dr. GRPO)
    stateset-agents tinker-rl --base-model thinkingmachines/Inkling-2-Small --lora-rank 64 --loss-fn cispo --dry-run
+
+Google Colab (AI Ultra) Notebook
+--------------------------------
+
+Open ``notebooks/controlled_frontier_rl_colab.ipynb`` on **Google AI Ultra (H100 / A100 / L4)** (with clean T4/CPU fallback) to run ``ClientMatterSandbox`` + custom ``.jsonl`` matters, real rank-64 LoRA ``dr_cispo`` gradient updates via ``FrontierRLRunner``, the Nemotron 3.5 Super VL sweep + Appendix export, and opt-in live ``TinkerRLRunner`` for Inkling 2 Small.
 
 Audited 5-Model Fine-Tuning Matrix
 ----------------------------------

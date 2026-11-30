@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -800,3 +802,418 @@ def test_frontier_rl_controlled_study_and_tinker_rl_cli_commands(
         text=True,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_client_matter_tasks_json_and_jsonl_roundtrip_and_fail_closed(
+    tmp_path: Path,
+) -> None:
+    from stateset_agents.core.client_matter_sandbox import (
+        default_client_matter_tasks,
+        load_client_matter_tasks,
+        save_client_matter_tasks,
+    )
+
+    tasks = default_client_matter_tasks()
+    json_path = save_client_matter_tasks(tasks, tmp_path / "matters.json")
+    jsonl_path = save_client_matter_tasks(tasks, tmp_path / "matters.jsonl")
+
+    reloaded_json = load_client_matter_tasks(json_path)
+    reloaded_jsonl = load_client_matter_tasks(jsonl_path)
+    assert [t.matter_id for t in reloaded_json] == [t.matter_id for t in tasks]
+    assert [t.matter_id for t in reloaded_jsonl] == [t.matter_id for t in tasks]
+    assert reloaded_jsonl[0].to_dict() == tasks[0].to_dict()
+
+    # Path-traversal filename fails closed during load
+    bad_path = tmp_path / "bad.json"
+    bad_payload = tasks[0].to_dict()
+    bad_payload["documents"][0]["filename"] = "../etc/passwd"
+    bad_path.write_text(json.dumps([bad_payload]), encoding="utf-8")
+    with pytest.raises(ValueError, match="flat basename"):
+        load_client_matter_tasks(bad_path)
+
+
+def test_frontier_rl_runner_real_lora_dr_cispo_training_beam_and_nemotron_vl(
+    tmp_path: Path,
+) -> None:
+    import torch
+    import torch.nn as nn
+
+    from stateset_agents.training.frontier_rl import (
+        FrontierRLConfig,
+        FrontierRLRunner,
+        FrontierRolloutSample,
+    )
+
+    torch.manual_seed(7)
+    vocab = 32
+    dim = 16
+
+    class _BeamBackbone(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = nn.Embedding(vocab, dim)
+            layer = nn.Module()
+            self_attn = nn.Module()
+            self_attn.q_proj = nn.Linear(dim, dim, bias=False)
+            self_attn.k_proj = nn.Linear(dim, dim, bias=False)
+            self_attn.v_proj = nn.Linear(dim, dim, bias=False)
+            self_attn.o_proj = nn.Linear(dim, dim, bias=False)
+            self_attn.gate_proj = nn.Linear(dim, dim, bias=False)
+            mlp = nn.Module()
+            mlp.gate_proj = nn.Linear(dim, dim, bias=False)
+            mlp.experts = nn.ModuleList([nn.Linear(dim, dim, bias=False)])
+            layer.self_attn = self_attn
+            layer.mlp = mlp
+            self.layers = nn.ModuleList([layer])
+
+        def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+            h = self.embed(input_ids)
+            attn = self.layers[0].self_attn
+            q = attn.q_proj(h) + attn.k_proj(h) + attn.v_proj(h)
+            gated = attn.o_proj(q * torch.sigmoid(attn.gate_proj(h)))
+            mlp_out = self.layers[0].mlp.experts[0](self.layers[0].mlp.gate_proj(h))
+            return h + gated + 0.1 * mlp_out
+
+    class _FakeBeamLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = _BeamBackbone()
+            self.lm_head = nn.Linear(dim, vocab, bias=False)
+
+        def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+            return self.lm_head(self.model(input_ids))
+
+    class _NemotronLangBackbone(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = nn.Embedding(vocab, dim)
+            layer = nn.Module()
+            self_attn = nn.Module()
+            self_attn.q_proj = nn.Linear(dim, dim, bias=False)
+            self_attn.k_proj = nn.Linear(dim, dim, bias=False)
+            self_attn.v_proj = nn.Linear(dim, dim, bias=False)
+            self_attn.o_proj = nn.Linear(dim, dim, bias=False)
+            mixer = nn.Module()
+            mixer.in_proj = nn.Linear(dim, dim, bias=False)
+            layer.self_attn = self_attn
+            layer.mixer = mixer
+            self.layers = nn.ModuleList([layer])
+
+        def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+            h = self.embed(input_ids)
+            attn = self.layers[0].self_attn
+            a = attn.o_proj(attn.q_proj(h) + attn.k_proj(h) + attn.v_proj(h))
+            m = self.layers[0].mixer.in_proj(h)
+            return h + a + 0.1 * m
+
+    class _FakeNemotronVL(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.language_model = nn.Module()
+            self.language_model.model = _NemotronLangBackbone()
+            self.language_model.lm_head = nn.Linear(dim, vocab, bias=False)
+            self.vision_model = nn.Module()
+            self.vision_model.q_proj = nn.Linear(dim, dim, bias=False)
+
+        def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+            h = self.language_model.model(input_ids)
+            return self.language_model.lm_head(h)
+
+    def _rollout_hook(
+        model: Any,
+        tokenizer: Any,
+        sandbox: ClientMatterSandbox,
+        round_idx: int,
+        rollout_idx: int,
+    ) -> FrontierRolloutSample:
+        del tokenizer, round_idx
+        sandbox.call_tool("list_matter_files", {})
+        if rollout_idx % 2 == 0:
+            draft = (
+                "Under the First Amendment (2024) Permitted Transfer carve-out, "
+                "landlord consent is not required for the Vertex merger because $62M "
+                "exceeds the $50M tangible net worth threshold. Acme must give 10 "
+                "business days advance written notice and the $5,000 fee is waived. "
+                "Unauthorized assignment has a 15 business days written cure period "
+                "under Section 18.1."
+            )
+            seq = [1, 2, 3, 4, 5, 6, 7, 8]
+        else:
+            draft = "Landlord consent is required under Section 12.2."
+            seq = [1, 2, 3, 9, 10, 11, 12, 13]
+        sandbox.call_tool("draft_work_product", {"content": draft})
+        sandbox.call_tool("signal_complete", {})
+        with torch.no_grad():
+            t = torch.tensor([seq], dtype=torch.long)
+            logits = model(t)
+            lp = (
+                torch.log_softmax(logits[:, :-1, :].float(), dim=-1)
+                .gather(-1, t[:, 1:].unsqueeze(-1))
+                .squeeze(-1)[0]
+            )
+            old_lp = [float(x) for x in lp.tolist()]
+        return FrontierRolloutSample(
+            input_ids=seq,
+            response_mask=[0, 0, 0, 1, 1, 1, 1, 1],
+            old_logprobs=old_lp,
+            deliverable_text=draft,
+            steps_taken=sandbox.steps_taken,
+        )
+
+    task = default_client_matter_tasks()[0]
+
+    # 1. Beam 1.0 real rank-64 attention LoRA + dr_cispo chunked gradient step
+    beam_model = _FakeBeamLM()
+    mlp_before = beam_model.model.layers[0].mlp.gate_proj.weight.detach().clone()
+    expert_before = beam_model.model.layers[0].mlp.experts[0].weight.detach().clone()
+    beam_runner = FrontierRLRunner(
+        FrontierRLConfig(
+            model="beam-1.0",
+            objective="dr_cispo",
+            lora_rank=64,
+            lora_alpha=128,
+            learning_rate=1e-2,
+            rollout_group_size=4,
+            max_completion_length=16,
+        ),
+        model=beam_model,
+        rollout_fn=_rollout_hook,
+    )
+    beam_res = beam_runner.train_client_matters(
+        [task], rounds=2, output_dir=tmp_path / "beam_run"
+    )
+    assert beam_res.matched_module_count == 5
+    assert beam_res.trainable_params > 0
+    assert len(beam_res.rounds) == 2
+    assert all(r.optimizer_steps == 1 for r in beam_res.rounds)
+    assert all(
+        r.kernel_backend in {"torch_chunked", "triton_cuda"} for r in beam_res.rounds
+    )
+    assert all(math.isfinite(r.loss) for r in beam_res.rounds)
+    assert (Path(beam_res.checkpoint_dir) / "adapter_model.safetensors").is_file() or (
+        Path(beam_res.checkpoint_dir) / "adapter_manifest.json"
+    ).is_file()
+    assert Path(beam_res.metrics_path).is_file()
+    assert (tmp_path / "beam_run" / "frontier_rl_summary.json").is_file()
+    # Non-attention MLP & MoE expert weights stayed 100% frozen
+    assert torch.equal(
+        beam_model.model.layers[0].mlp.gate_proj.weight.detach(), mlp_before
+    )
+    assert torch.equal(
+        beam_model.model.layers[0].mlp.experts[0].weight.detach(), expert_before
+    )
+
+    # 2. Nemotron 3.5 Super VL real rank-64 LoRA: attention updates, vision & Mamba frozen
+    nemo_model = _FakeNemotronVL()
+    vision_before = nemo_model.vision_model.q_proj.weight.detach().clone()
+    mamba_before = (
+        nemo_model.language_model.model.layers[0].mixer.in_proj.weight.detach().clone()
+    )
+    nemo_runner = FrontierRLRunner(
+        FrontierRLConfig(
+            model="nemotron-3.5-super-vl",
+            objective="dr_cispo",
+            lora_rank=64,
+            lora_alpha=128,
+            learning_rate=1e-2,
+            rollout_group_size=4,
+            max_completion_length=16,
+        ),
+        model=nemo_model,
+        rollout_fn=_rollout_hook,
+    )
+    nemo_res = nemo_runner.train_client_matters(
+        [task], rounds=1, output_dir=tmp_path / "nemo_run"
+    )
+    assert nemo_res.matched_module_count == 4
+    assert nemo_res.rounds[0].optimizer_steps == 1
+    assert nemo_res.rounds[0].kernel_backend in {"torch_chunked", "triton_cuda"}
+    assert torch.equal(nemo_model.vision_model.q_proj.weight.detach(), vision_before)
+    assert torch.equal(
+        nemo_model.language_model.model.layers[0].mixer.in_proj.weight.detach(),
+        mamba_before,
+    )
+
+
+def test_frontier_rl_runner_dispatches_inkling_2_small_to_tinker_rl(
+    tmp_path: Path,
+) -> None:
+    from stateset_agents.core.client_matter_sandbox import default_client_matter_tasks
+    from stateset_agents.training.frontier_rl import FrontierRLConfig, FrontierRLRunner
+
+    class _Done:
+        def __init__(self, value: Any) -> None:
+            self._v = value
+
+        def result(self) -> Any:
+            return self._v
+
+    class _FakeTokenizer:
+        def encode(self, text: str) -> list[int]:
+            return [10 + (ord(ch) % 20) for ch in text[:12]] or [1, 2]
+
+        def decode(self, tokens: list[int]) -> str:
+            return f"tok:{len(tokens)}"
+
+    class _FakeSampler:
+        def __init__(self) -> None:
+            self.n = 0
+
+        def sample(
+            self, prompt: Any, num_samples: int = 1, sampling_params: Any = None
+        ) -> Any:
+            del prompt, num_samples, sampling_params
+            self.n += 1
+            if self.n % 2 == 1:
+                text = (
+                    '<tool_call>{"name": "draft_work_product", "arguments": {"content": '
+                    '"First Amendment (2024) Permitted Transfer $62M exceeds $50M, '
+                    "no landlord consent required, 10 business days notice, $5,000 fee waived, "
+                    '15 business days cure under Section 18.1."}}</tool_call>'
+                    '<tool_call>{"name": "signal_complete", "arguments": {}}</tool_call>'
+                )
+            else:
+                text = (
+                    '<tool_call>{"name": "draft_work_product", "arguments": {"content": '
+                    '"Consent required."}}</tool_call>'
+                    '<tool_call>{"name": "signal_complete", "arguments": {}}</tool_call>'
+                )
+            return _Done(
+                {
+                    "sequences": [
+                        {
+                            "tokens": [2, 3, 4],
+                            "logprobs": [-0.3, -0.4, -0.5],
+                            "text": text,
+                        }
+                    ]
+                }
+            )
+
+    seen_calls: list[dict[str, Any]] = []
+
+    class _FakeTrainingClient:
+        def get_tokenizer(self) -> Any:
+            return _FakeTokenizer()
+
+        def save_weights_and_get_sampling_client(self, name: str = "") -> Any:
+            del name
+            return _FakeSampler()
+
+        def forward_backward(
+            self,
+            batch: list[Any],
+            *,
+            loss_fn: str,
+            loss_fn_config: dict[str, Any] | None = None,
+        ) -> Any:
+            seen_calls.append(
+                {"batch": len(batch), "loss_fn": loss_fn, "cfg": loss_fn_config}
+            )
+            return _Done({"loss": 0.1})
+
+        def optim_step(self, params: Any) -> Any:
+            del params
+            return _Done({"ok": True})
+
+        def save_weights_for_sampler(self, name: str = "") -> Any:
+            return _Done({"path": f"tinker://inkling-sampler/{name}"})
+
+        def save_state(self, name: str = "") -> Any:
+            return _Done({"path": f"tinker://inkling-state/{name}"})
+
+    class _FakeServiceClient:
+        def create_lora_training_client(self, *, base_model: str, rank: int) -> Any:
+            assert base_model == "thinkingmachines/Inkling-2-Small"
+            assert rank == 64
+            return _FakeTrainingClient()
+
+    class _FakeTinkerMod:
+        class ModelInput:
+            @staticmethod
+            def from_ints(tokens: list[int]) -> dict[str, Any]:
+                return {"tokens": list(tokens)}
+
+        class SamplingParams:
+            def __init__(self, **kwargs: Any) -> None:
+                self.kwargs = kwargs
+
+        class AdamParams:
+            def __init__(self, **kwargs: Any) -> None:
+                self.kwargs = kwargs
+
+        class Datum:
+            def __init__(self, **kwargs: Any) -> None:
+                self.kwargs = kwargs
+
+        class TensorData:
+            @staticmethod
+            def from_torch(tensor: Any) -> Any:
+                return tensor
+
+        types = type(
+            "types",
+            (),
+            {
+                "ModelInput": ModelInput,
+                "SamplingParams": SamplingParams,
+                "AdamParams": AdamParams,
+                "Datum": Datum,
+                "TensorData": TensorData,
+            },
+        )
+
+    runner = FrontierRLRunner(
+        FrontierRLConfig(
+            model="inkling-2-small",
+            backend="tinker",
+            objective="dr_cispo",
+            lora_rank=64,
+            rollout_group_size=2,
+            max_steps=3,
+        ),
+        tinker_service_client=_FakeServiceClient(),
+        tinker_module=_FakeTinkerMod(),
+    )
+    res = runner.train_client_matters(
+        [default_client_matter_tasks()[0]], rounds=1, output_dir=tmp_path / "tinker_out"
+    )
+    assert res.backend == "tinker"
+    assert res.model_key == "inkling-2-small"
+    assert res.tinker_result is not None
+    assert seen_calls and seen_calls[0]["loss_fn"] == "cispo"
+    assert seen_calls[0]["cfg"]["eps_max"] == 6.0
+    assert (tmp_path / "tinker_out" / "tinker_checkpoint.json").is_file()
+    assert (tmp_path / "tinker_out" / "frontier_rl_summary.json").is_file()
+
+
+def test_controlled_frontier_rl_colab_notebook_cells_execute_cleanly(
+    tmp_path: Path,
+) -> None:
+    nb_path = (
+        Path(__file__).resolve().parents[2]
+        / "notebooks"
+        / "controlled_frontier_rl_colab.ipynb"
+    )
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    code_cells = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
+    assert len(code_cells) == 6
+
+    ns: dict[str, Any] = {"__name__": "__main__"}
+    # Execute Cell 1 (imports + detect_colab_runtime), Cell 2 (5-model roster),
+    # Cell 3 (ClientMatterSandbox + JSONL loader), Cell 5 (sweep + Appendix), Cell 6 (Tinker preview).
+    # Skip Cell 4 (live HF Qwen download) to stay deterministic & offline in CI.
+    for idx in (0, 1, 2, 4, 5):
+        src = code_cells[idx].replace(
+            'Path("/content/controlled_rl_out") if Path("/content").exists() else Path("outputs/controlled_rl_colab")',
+            f'Path({str(tmp_path / "nb_out")!r})',
+        )
+        exec(
+            compile(src, f"controlled_frontier_rl_colab.ipynb#cell{idx+1}", "exec"), ns
+        )
+
+    assert ns["controls"]["controls_verified"] is True
+    assert Path(ns["bundle"]["manifest_path"]).is_file()
+    assert Path(ns["bundle"]["appendix_path"]).is_file()
+    assert ns["tinker_cfg"].lora_rank == 64
+    assert ns["tinker_cfg"].loss_fn == "cispo"

@@ -15,13 +15,30 @@ Zero eager ``torch`` or ``peft`` imports.
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
+import json
 import math
 import re
-from dataclasses import asdict, dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 
+from stateset_agents.core.client_matter_sandbox import (
+    ClientMatterSandbox,
+    ClientMatterTask,
+    default_client_matter_tasks,
+)
 from stateset_agents.core.frontier_models import get_frontier_model
+from stateset_agents.core.mcp_rl_env import parse_tool_calls
+from stateset_agents.core.trajectory import ConversationTurn
 from stateset_agents.remote.river_batches import MAX_LORA_RANK as RIVER_MAX_LORA_RANK
+from stateset_agents.rewards.rubric_reward import (
+    DeterministicRubricJudge,
+    RubricJudge,
+    RubricRewardConfig,
+)
 from stateset_agents.training.muse_spark import (
     MUSE_SPARK_LORA_TARGETS,
     MUSE_SPARK_MODEL,
@@ -296,10 +313,13 @@ def describe_frontier_rl(config: FrontierRLConfig) -> dict[str, Any]:
 
 
 def match_frontier_lora_module_names(
-    module_names: list[str], spec: FrontierRLModelSpec
+    module_names: list[str],
+    spec: FrontierRLModelSpec,
+    *,
+    target_regex_override: str | None = None,
 ) -> list[str]:
-    """Return sorted module paths matching ``spec.lora_target_regex``."""
-    pattern = re.compile(spec.lora_target_regex)
+    """Return sorted module paths matching ``spec.lora_target_regex`` (or override)."""
+    pattern = re.compile(target_regex_override or spec.lora_target_regex)
     return sorted(name for name in module_names if pattern.fullmatch(name))
 
 
@@ -310,23 +330,27 @@ def apply_frontier_text_lora(
     lora_rank: int = 64,
     lora_alpha: int = 128,
     lora_dropout: float = 0.0,
+    target_regex_override: str | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Attach attention-only PEFT LoRA adapters matching ``spec.lora_target_regex``.
 
     Freezes vision/audio encoders, Mamba mixers, MTP heads, and MoE experts,
     verifying at least one language-attention module is adapted before returning.
     """
-    if spec.local_hf_training_blocker is not None:
+    if spec.local_hf_training_blocker is not None and target_regex_override is None:
         raise RuntimeError(
             f"{spec.display_name} local PEFT adaptation is blocked: "
             f"{spec.local_hf_training_blocker}"
         )
+    target_regex = target_regex_override or spec.lora_target_regex
     all_names = [name for name, _ in model.named_modules() if name]
-    matched = match_frontier_lora_module_names(all_names, spec)
+    matched = match_frontier_lora_module_names(
+        all_names, spec, target_regex_override=target_regex
+    )
     if not matched:
         raise ValueError(
             f"No modules in {type(model).__name__} matched {spec.key} LoRA regex "
-            f"{spec.lora_target_regex!r}."
+            f"{target_regex!r}."
         )
     from peft import LoraConfig, TaskType, get_peft_model
 
@@ -337,7 +361,7 @@ def apply_frontier_text_lora(
         r=int(lora_rank),
         lora_alpha=int(lora_alpha),
         lora_dropout=float(lora_dropout),
-        target_modules=spec.lora_target_regex,
+        target_modules=target_regex,
         bias="none",
         task_type=task_type,
     )
@@ -350,6 +374,7 @@ def apply_frontier_text_lora(
         "model_key": spec.key,
         "lora_rank": int(lora_rank),
         "lora_alpha": int(lora_alpha),
+        "target_regex": target_regex,
         "matched_module_count": len(matched),
         "matched_modules_sample": matched[:8],
         "trainable_params": trainable_params,
@@ -357,10 +382,818 @@ def apply_frontier_text_lora(
     }
 
 
+@dataclass(frozen=True)
+class FrontierRolloutSample:
+    """Single closed-universe sandbox episode sampled for policy optimization."""
+
+    input_ids: list[int]
+    response_mask: list[int]
+    old_logprobs: list[float]
+    deliverable_text: str = ""
+    reward: float | None = None
+    criteria_pass_rate: float = 0.0
+    issue_group_pass_rate: float = 0.0
+    all_criteria_passed: bool = False
+    steps_taken: int = 0
+
+    def __post_init__(self) -> None:
+        if len(self.input_ids) < 2:
+            raise ValueError("input_ids must contain at least 2 tokens")
+        if len(self.response_mask) != len(self.input_ids):
+            raise ValueError("response_mask must have the same length as input_ids")
+        if len(self.old_logprobs) != len(self.input_ids) - 1:
+            raise ValueError("old_logprobs must have length len(input_ids) - 1")
+
+
+@dataclass
+class FrontierRLRoundSummary:
+    """Per-round RL optimization and sandbox telemetry for :class:`FrontierRLRunner`."""
+
+    round_index: int
+    episodes: int
+    retained_groups: int
+    skipped_constant_groups: int
+    mean_reward: float
+    criteria_pass_rate: float
+    issue_group_pass_rate: float
+    all_pass_rate: float
+    loss: float
+    pg_loss: float
+    clip_fraction: float
+    mean_ratio: float
+    trained_tokens: int
+    optimizer_steps: int
+    kernel_backend: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class FrontierRLResult:
+    """Final artifacts and telemetry produced by :class:`FrontierRLRunner`."""
+
+    model_key: str
+    model_id: str
+    backend: str
+    objective: str
+    lora_rank: int
+    lora_alpha: int
+    learning_rate: float
+    rollout_group_size: int
+    trainable_params: int
+    total_params: int
+    matched_module_count: int
+    checkpoint_dir: str
+    metrics_path: str
+    rounds: list[FrontierRLRoundSummary] = field(default_factory=list)
+    tinker_result: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "model_key": self.model_key,
+            "model_id": self.model_id,
+            "backend": self.backend,
+            "objective": self.objective,
+            "lora_rank": self.lora_rank,
+            "lora_alpha": self.lora_alpha,
+            "learning_rate": self.learning_rate,
+            "rollout_group_size": self.rollout_group_size,
+            "trainable_params": self.trainable_params,
+            "total_params": self.total_params,
+            "matched_module_count": self.matched_module_count,
+            "checkpoint_dir": self.checkpoint_dir,
+            "metrics_path": self.metrics_path,
+            "rounds": [r.to_dict() for r in self.rounds],
+            "tinker_result": self.tinker_result,
+        }
+
+
+FrontierRolloutFn = Callable[
+    [Any, Any, ClientMatterSandbox, int, int], FrontierRolloutSample
+]
+
+
+def _atomic_write_json(path: Path, payload: Any) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
+def _run_coro_sync(coro: Any) -> Any:
+    """Execute an async coroutine safely even inside Jupyter/Colab running loops."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+def _compute_frontier_advantages(
+    rewards: Sequence[float], objective: str
+) -> list[float]:
+    vals = [float(r) for r in rewards]
+    if not vals:
+        return []
+    mean_r = sum(vals) / len(vals)
+    centered = [r - mean_r for r in vals]
+    if objective in {"dr_cispo", "dr_grpo"}:
+        return centered
+    var = sum(c * c for c in centered) / len(centered)
+    std = math.sqrt(var)
+    if std < 1e-8:
+        return [0.0 for _ in centered]
+    return [c / std for c in centered]
+
+
+def _resolve_chunked_parts(model: Any) -> tuple[Any, Any, Any | None] | None:
+    """Resolve ``(backbone, lm_head_weight, lm_head_bias)`` including VL wrappers."""
+    from stateset_agents.training.chunked_rl_loss import extract_lm_head_and_backbone
+
+    parts = extract_lm_head_and_backbone(model)
+    if parts is not None:
+        return parts
+    target = model
+    if hasattr(target, "base_model") and hasattr(target.base_model, "model"):
+        target = target.base_model.model
+    lang = getattr(target, "language_model", None)
+    if lang is not None:
+        return extract_lm_head_and_backbone(lang)
+    return None
+
+
+def _encode_chat_prompt(tokenizer: Any, messages: list[dict[str, str]]) -> list[int]:
+    if hasattr(tokenizer, "apply_chat_template"):
+        ids = tokenizer.apply_chat_template(
+            messages, tokenize=True, add_generation_prompt=True
+        )
+        if isinstance(ids, dict) and "input_ids" in ids:
+            return [int(x) for x in ids["input_ids"]]
+        return [int(x) for x in ids]
+    joined = (
+        "\n".join(f"{m['role']}: {m['content']}" for m in messages) + "\nassistant:"
+    )
+    return [int(x) for x in tokenizer.encode(joined)]
+
+
+def _sandbox_system_prompt(sandbox: ClientMatterSandbox) -> str:
+    tools = ", ".join(t["name"] for t in sandbox.list_tools())
+    return (
+        "You are operating inside a closed-universe StateSet Client Matter Sandbox.\n"
+        f"Available tools: {tools}.\n"
+        'Invoke tools via <tool_call>{"name": "...", "arguments": {...}}</tool_call>.\n'
+        "Search the matter, read key controlling documents, draft a complete work "
+        "product via draft_work_product, and call signal_complete when finished."
+    )
+
+
+class FrontierRLRunner:
+    """Unified rank-64 LoRA + ``dr_cispo`` RL trainer across all 5 frontier models.
+
+    Executes multi-turn **StateSet Sandboxes** (:class:`ClientMatterSandbox`)
+    rollouts graded with :class:`HierarchicalRubricReward` (explicitly zero
+    length penalty), computes **Dr. GRPO** group-mean advantages + constant-length
+    token-sum normalization with **CISPO** clipped importance weights, and updates
+    only attention LoRA weights (leaving vision, Mamba, and MoE experts frozen).
+
+    For ``inkling-2-small`` on ``backend="tinker"``, delegates seamlessly to
+    :class:`~stateset_agents.remote.tinker_rl.TinkerRLRunner`.
+    """
+
+    def __init__(
+        self,
+        config: FrontierRLConfig,
+        *,
+        model: Any | None = None,
+        tokenizer: Any | None = None,
+        model_path_override: str | None = None,
+        reward_config: RubricRewardConfig | None = None,
+        judge: RubricJudge | None = None,
+        rollout_fn: FrontierRolloutFn | None = None,
+        lora_target_regex_override: str | None = None,
+        apply_lora: bool = True,
+        chunk_size: int = 256,
+        use_loss_checkpointing: bool = False,
+        grad_clip_norm: float = 1.0,
+        max_new_tokens_per_turn: int = 256,
+        temperature: float = 0.8,
+        tinker_service_client: Any | None = None,
+        tinker_module: Any | None = None,
+    ) -> None:
+        self.config = config
+        self._model = model
+        self._tokenizer = tokenizer
+        self.model_path_override = model_path_override
+        self.reward_config = reward_config or RubricRewardConfig()
+        self.judge: RubricJudge = judge or DeterministicRubricJudge()
+        self.rollout_fn = rollout_fn
+        self.lora_target_regex_override = lora_target_regex_override
+        self.apply_lora = apply_lora
+        self.chunk_size = int(chunk_size)
+        self.use_loss_checkpointing = bool(use_loss_checkpointing)
+        self.grad_clip_norm = float(grad_clip_norm)
+        self.max_new_tokens_per_turn = int(max_new_tokens_per_turn)
+        self.temperature = float(temperature)
+        self._tinker_service_client = tinker_service_client
+        self._tinker_module = tinker_module
+        self._lora_info: dict[str, Any] = {}
+
+    def _ensure_model_and_tokenizer(self) -> tuple[Any, Any, dict[str, Any]]:
+        if self._model is None:
+            import torch
+            import transformers
+
+            spec = self.config.spec
+            model_id = self.model_path_override or spec.model_id
+            load_kwargs: dict[str, Any] = {
+                "trust_remote_code": spec.trust_remote_code,
+                "attn_implementation": "sdpa",
+            }
+            if self.model_path_override is None:
+                load_kwargs["revision"] = spec.revision
+            if torch.cuda.is_available():
+                load_kwargs["torch_dtype"] = torch.bfloat16
+                load_kwargs["device_map"] = "auto"
+            self._tokenizer = transformers.AutoTokenizer.from_pretrained(
+                model_id,
+                trust_remote_code=spec.trust_remote_code,
+            )
+            if (
+                self._tokenizer.pad_token_id is None
+                and self._tokenizer.eos_token_id is not None
+            ):
+                self._tokenizer.pad_token = self._tokenizer.eos_token
+            is_vl = self.model_path_override is None and spec.architecture in {
+                "MuseSparkForConditionalGeneration",
+                "NemotronH_Omni_Reasoning_V3",
+            }
+            auto_cls = (
+                getattr(transformers, "AutoModelForImageTextToText", None)
+                if is_vl
+                else None
+            ) or transformers.AutoModelForCausalLM
+            self._model = auto_cls.from_pretrained(model_id, **load_kwargs)
+
+        model = self._model
+        if self.apply_lora and not self._lora_info:
+            model, info = apply_frontier_text_lora(
+                model,
+                self.config.spec,
+                lora_rank=self.config.lora_rank,
+                lora_alpha=self.config.lora_alpha,
+                lora_dropout=self.config.lora_dropout,
+                target_regex_override=self.lora_target_regex_override,
+            )
+            self._model = model
+            self._lora_info = info
+        elif not self._lora_info:
+            trainable = sum(
+                int(p.numel()) for p in model.parameters() if p.requires_grad
+            )
+            total = sum(int(p.numel()) for p in model.parameters())
+            self._lora_info = {
+                "model_key": self.config.spec.key,
+                "lora_rank": self.config.lora_rank,
+                "lora_alpha": self.config.lora_alpha,
+                "matched_module_count": 0,
+                "trainable_params": trainable,
+                "total_params": total,
+            }
+        return self._model, self._tokenizer, self._lora_info
+
+    def _model_device(self, model: Any) -> Any:
+        import torch
+
+        try:
+            return next(model.parameters()).device
+        except StopIteration:
+            return torch.device("cpu")
+
+    def _default_rollout_episode(
+        self,
+        model: Any,
+        tokenizer: Any,
+        sandbox: ClientMatterSandbox,
+    ) -> FrontierRolloutSample:
+        """Run a multi-turn ClientMatterSandbox rollout and capture per-token logprobs."""
+        import torch
+        import torch.nn.functional as F
+
+        if tokenizer is None:
+            raise ValueError(
+                "FrontierRLRunner requires a tokenizer or custom rollout_fn"
+            )
+        device = self._model_device(model)
+        messages: list[dict[str, str]] = [
+            {"role": "system", "content": _sandbox_system_prompt(sandbox)},
+            {"role": "user", "content": sandbox.task.instruction},
+        ]
+        last_input_ids: list[int] = []
+        last_mask: list[int] = []
+        last_old_lp: list[float] = []
+        assistant_texts: list[str] = []
+
+        was_training = bool(getattr(model, "training", False))
+        model.eval()
+        try:
+            for _ in range(self.config.max_steps):
+                if sandbox.completed or sandbox.execution_limit_reached:
+                    break
+                prompt_ids = _encode_chat_prompt(tokenizer, messages)
+                if not prompt_ids:
+                    prompt_ids = [int(getattr(tokenizer, "bos_token_id", 1) or 1)]
+                prompt_tensor = torch.tensor(
+                    [prompt_ids], dtype=torch.long, device=device
+                )
+                with torch.no_grad():
+                    if hasattr(model, "generate"):
+                        pad_id = getattr(tokenizer, "pad_token_id", None)
+                        eos_id = getattr(tokenizer, "eos_token_id", None)
+                        gen_kwargs: dict[str, Any] = {
+                            "max_new_tokens": min(
+                                self.max_new_tokens_per_turn,
+                                self.config.max_completion_length,
+                            ),
+                            "do_sample": self.temperature > 0.0,
+                            "pad_token_id": pad_id if pad_id is not None else eos_id,
+                        }
+                        if self.temperature > 0.0:
+                            gen_kwargs["temperature"] = self.temperature
+                        seq = model.generate(prompt_tensor, **gen_kwargs)[0].tolist()
+                        comp_ids = [int(t) for t in seq[len(prompt_ids) :]]
+                    else:
+                        out = model(prompt_tensor)
+                        logits = out.logits if hasattr(out, "logits") else out
+                        next_tok = int(torch.argmax(logits[0, -1]).item())
+                        comp_ids = [next_tok]
+
+                    if not comp_ids:
+                        comp_ids = [int(getattr(tokenizer, "eos_token_id", 1) or 1)]
+                    full_ids = prompt_ids + comp_ids
+                    full_tensor = torch.tensor(
+                        [full_ids], dtype=torch.long, device=device
+                    )
+                    out_full = model(full_tensor)
+                    logits_full = (
+                        out_full.logits if hasattr(out_full, "logits") else out_full
+                    )
+                    log_probs_full = F.log_softmax(
+                        logits_full[:, :-1, :].to(torch.float32), dim=-1
+                    )
+                    targets = full_tensor[:, 1:].unsqueeze(-1)
+                    token_lp = log_probs_full.gather(-1, targets).squeeze(-1)[0]
+                    old_lp = [float(x) for x in token_lp.detach().cpu().tolist()]
+
+                text = (
+                    str(tokenizer.decode(comp_ids, skip_special_tokens=True))
+                    if hasattr(tokenizer, "decode")
+                    else ""
+                )
+                assistant_texts.append(text)
+                messages.append({"role": "assistant", "content": text})
+                last_input_ids = full_ids
+                last_mask = [0] * len(prompt_ids) + [1] * len(comp_ids)
+                last_old_lp = old_lp
+
+                calls = parse_tool_calls(
+                    ConversationTurn(role="assistant", content=text)
+                )
+                if not calls:
+                    break
+                tool_outputs: list[str] = []
+                for call in calls:
+                    res = sandbox.call_tool(
+                        str(call["name"]), dict(call.get("arguments") or {})
+                    )
+                    tool_outputs.append(json.dumps(res, ensure_ascii=False))
+                messages.append({"role": "user", "content": "\n".join(tool_outputs)})
+        finally:
+            if was_training:
+                model.train()
+
+        if not last_input_ids:
+            last_input_ids = [1, 1]
+            last_mask = [0, 1]
+            last_old_lp = [-1.0]
+        deliverable = sandbox.deliverable.strip() or (
+            assistant_texts[-1].strip() if assistant_texts else ""
+        )
+        return FrontierRolloutSample(
+            input_ids=last_input_ids,
+            response_mask=last_mask,
+            old_logprobs=last_old_lp,
+            deliverable_text=deliverable,
+            steps_taken=sandbox.steps_taken,
+        )
+
+    def _grade_sample(
+        self, sandbox: ClientMatterSandbox, sample: FrontierRolloutSample
+    ) -> tuple[float, float, float, bool]:
+        if sample.reward is not None:
+            return (
+                float(sample.reward),
+                float(sample.criteria_pass_rate),
+                float(sample.issue_group_pass_rate),
+                bool(sample.all_criteria_passed),
+            )
+        graded = _run_coro_sync(
+            sandbox.grade_deliverable(
+                judge=self.judge, fallback_text=sample.deliverable_text
+            )
+        )
+        return (
+            float(graded["reward"]),
+            float(graded["criteria_fraction"]),
+            float(graded["issue_group_fraction"]),
+            bool(graded["all_criteria_passed"]),
+        )
+
+    def _rl_step(
+        self,
+        model: Any,
+        optimizer: Any,
+        samples: list[FrontierRolloutSample],
+        advantages: list[float],
+    ) -> dict[str, Any]:
+        """Run one ``dr_cispo`` / chunked policy-gradient backward & optimizer step."""
+        import torch
+        from stateset_agents.training.chunked_rl_loss import chunked_rl_policy_loss
+        from stateset_agents.training.objectives import OBJECTIVES, policy_loss
+        from stateset_agents.training.rl_losses import gather_token_logprobs
+
+        device = self._model_device(model)
+        bsz = len(samples)
+        max_len = max(len(s.input_ids) for s in samples)
+        pad_id = (
+            int(getattr(self._tokenizer, "pad_token_id", 0) or 0)
+            if self._tokenizer is not None
+            else 0
+        )
+
+        input_ids = torch.full((bsz, max_len), pad_id, dtype=torch.long, device=device)
+        response_mask = torch.zeros((bsz, max_len), dtype=torch.float32, device=device)
+        old_logprobs = torch.zeros(
+            (bsz, max_len - 1), dtype=torch.float32, device=device
+        )
+        adv_tensor = torch.tensor(advantages, dtype=torch.float32, device=device)
+        trained_tokens = 0
+
+        for idx, sample in enumerate(samples):
+            seq_len = len(sample.input_ids)
+            input_ids[idx, :seq_len] = torch.tensor(
+                sample.input_ids, dtype=torch.long, device=device
+            )
+            response_mask[idx, :seq_len] = torch.tensor(
+                sample.response_mask, dtype=torch.float32, device=device
+            )
+            old_logprobs[idx, : seq_len - 1] = torch.tensor(
+                sample.old_logprobs, dtype=torch.float32, device=device
+            )
+            trained_tokens += int(sum(sample.response_mask[1:]))
+
+        model.train()
+        optimizer.zero_grad()
+
+        parts = _resolve_chunked_parts(model)
+        if parts is not None:
+            backbone, lm_weight, lm_bias = parts
+            out = backbone(input_ids)
+            hidden = (
+                out.last_hidden_state
+                if hasattr(out, "last_hidden_state")
+                else (out[0] if isinstance(out, tuple) else out)
+            )
+            res = chunked_rl_policy_loss(
+                hidden,
+                lm_weight,
+                input_ids,
+                response_mask,
+                old_logprobs,
+                adv_tensor,
+                algorithm=self.config.objective,
+                lm_head_bias=lm_bias,
+                clip_low=self.config.clip_low,
+                clip_high=self.config.clip_high,
+                kl_coef=self.config.kl_coef,
+                chunk_size=self.chunk_size,
+                use_checkpointing=self.use_loss_checkpointing,
+                max_completion_length=self.config.max_completion_length,
+                cispo_is_cap=self.config.async_is_clip_max,
+            )
+            loss = res["loss"]
+            pg_loss_val = float(res["pg_loss"].item())
+            clip_frac = float(res["clip_fraction"])
+            mean_ratio = float(res["mean_ratio"])
+            kernel_backend = str(res["kernel_backend"])
+        else:
+            out_fb = model(input_ids)
+            logits = out_fb.logits if hasattr(out_fb, "logits") else out_fb
+            cur_lp, eff_mask = gather_token_logprobs(logits, input_ids, response_mask)
+            obj = OBJECTIVES[self.config.objective].with_(
+                clip_low=self.config.clip_low,
+                clip_high=self.config.clip_high,
+                is_cap=self.config.async_is_clip_max,
+                max_completion_length=self.config.max_completion_length,
+            )
+            pl_res = policy_loss(
+                logp_cur=cur_lp,
+                logp_old=old_logprobs,
+                advantages=adv_tensor,
+                mask=eff_mask,
+                objective=obj,
+            )
+            loss = pl_res.loss
+            clip_frac = float(pl_res.metrics.get("clip_frac", 0.0))
+            mean_ratio = float(pl_res.metrics.get("ratio_mean", 1.0))
+            pg_loss_val = float(
+                pl_res.metrics.get("pg_loss", float(pl_res.loss.detach().item()))
+            )
+            kernel_backend = "torch_full_logits"
+
+        loss.backward()
+        trainable_params = [p for p in model.parameters() if p.requires_grad]
+        if trainable_params and self.grad_clip_norm > 0.0:
+            torch.nn.utils.clip_grad_norm_(trainable_params, self.grad_clip_norm)
+        optimizer.step()
+        optimizer.zero_grad()
+
+        return {
+            "loss": float(loss.detach().item()),
+            "pg_loss": pg_loss_val,
+            "clip_fraction": clip_frac,
+            "mean_ratio": mean_ratio,
+            "trained_tokens": trained_tokens,
+            "kernel_backend": kernel_backend,
+        }
+
+    def _save_checkpoint(self, model: Any, checkpoint_dir: Path) -> Path:
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        if hasattr(model, "save_pretrained"):
+            try:
+                model.save_pretrained(str(checkpoint_dir))
+                return checkpoint_dir
+            except Exception:
+                # Plain nn.Module wrapped in PEFT without HF config falls back to safetensors
+                pass
+        adapter_state = {
+            name: param.detach().cpu().contiguous()
+            for name, param in model.named_parameters()
+            if param.requires_grad
+        }
+        try:
+            from safetensors.torch import save_file as save_safetensors
+
+            save_safetensors(
+                adapter_state, str(checkpoint_dir / "adapter_model.safetensors")
+            )
+        except ImportError:
+            _atomic_write_json(
+                checkpoint_dir / "adapter_manifest.json",
+                {
+                    name: {
+                        "shape": list(tensor.shape),
+                        "dtype": str(tensor.dtype),
+                    }
+                    for name, tensor in adapter_state.items()
+                },
+            )
+        return checkpoint_dir
+
+    def train_client_matters(
+        self,
+        tasks: Sequence[ClientMatterTask] | None = None,
+        *,
+        rounds: int = 2,
+        output_dir: str | Path = "outputs/frontier_rl",
+    ) -> FrontierRLResult:
+        """Execute multi-round rank-64 RL over StateSet Client Matter Sandboxes."""
+        if rounds < 1:
+            raise ValueError("rounds must be >= 1")
+        active_tasks = (
+            list(tasks) if tasks is not None else default_client_matter_tasks()
+        )
+        if not active_tasks:
+            raise ValueError("train_client_matters requires at least one task")
+
+        out_root = Path(output_dir)
+        out_root.mkdir(parents=True, exist_ok=True)
+
+        if self.config.resolved_backend == "tinker":
+            from stateset_agents.remote.tinker_rl import TinkerRLConfig, TinkerRLRunner
+
+            tinker_loss = (
+                "cispo"
+                if self.config.objective in {"dr_cispo", "cispo"}
+                else "importance_sampling"
+            )
+            tinker_cfg = TinkerRLConfig(
+                base_model=self.config.spec.model_id,
+                lora_rank=self.config.lora_rank,
+                learning_rate=self.config.learning_rate,
+                rollout_group_size=self.config.rollout_group_size,
+                rounds=rounds,
+                max_tokens=min(self.config.max_completion_length, 4096),
+                max_steps=self.config.max_steps,
+                loss_fn=tinker_loss,
+                advantage_normalization=(
+                    "dr_grpo"
+                    if self.config.objective in {"dr_cispo", "dr_grpo"}
+                    else "group_norm"
+                ),
+                loss_normalization=(
+                    "dr_grpo"
+                    if self.config.objective in {"dr_cispo", "dr_grpo"}
+                    else "token"
+                ),
+                clip_low=self.config.clip_low,
+                clip_high=self.config.clip_high,
+                async_is_clip_max=self.config.async_is_clip_max,
+                seed=self.config.seed,
+            )
+            tinker_runner = TinkerRLRunner(
+                tinker_cfg,
+                reward_config=self.reward_config,
+                judge=self.judge,
+                service_client=self._tinker_service_client,
+                tinker_module=self._tinker_module,
+                tokenizer=self._tokenizer,
+            )
+            t_res = tinker_runner.train_client_matters(
+                output_dir=out_root, tasks=active_tasks
+            )
+            mapped_rounds = [
+                FrontierRLRoundSummary(
+                    round_index=r.round_index,
+                    episodes=r.episodes,
+                    retained_groups=r.retained_groups,
+                    skipped_constant_groups=r.skipped_constant_groups,
+                    mean_reward=r.mean_reward,
+                    criteria_pass_rate=0.0,
+                    issue_group_pass_rate=0.0,
+                    all_pass_rate=r.all_pass_rate,
+                    loss=0.0,
+                    pg_loss=0.0,
+                    clip_fraction=0.0,
+                    mean_ratio=1.0,
+                    trained_tokens=r.trained_tokens,
+                    optimizer_steps=1 if r.trained_datums > 0 else 0,
+                    kernel_backend="tinker_remote",
+                )
+                for r in t_res.rounds
+            ]
+            metrics_path = _atomic_write_json(
+                out_root / "frontier_rl_metrics.json",
+                [r.to_dict() for r in mapped_rounds],
+            )
+            result = FrontierRLResult(
+                model_key=self.config.spec.key,
+                model_id=self.config.spec.model_id,
+                backend="tinker",
+                objective=self.config.objective,
+                lora_rank=self.config.lora_rank,
+                lora_alpha=self.config.lora_alpha,
+                learning_rate=self.config.learning_rate,
+                rollout_group_size=self.config.rollout_group_size,
+                trainable_params=0,
+                total_params=0,
+                matched_module_count=0,
+                checkpoint_dir=t_res.pointer_path,
+                metrics_path=str(metrics_path),
+                rounds=mapped_rounds,
+                tinker_result=t_res.to_dict(),
+            )
+            _atomic_write_json(out_root / "frontier_rl_summary.json", result.to_dict())
+            return result
+
+        import torch
+
+        model, tokenizer, lora_info = self._ensure_model_and_tokenizer()
+        trainable_params = [p for p in model.parameters() if p.requires_grad]
+        if not trainable_params:
+            raise RuntimeError("FrontierRLRunner has zero trainable parameters.")
+        optimizer = torch.optim.AdamW(
+            trainable_params, lr=float(self.config.learning_rate)
+        )
+
+        round_summaries: list[FrontierRLRoundSummary] = []
+        for round_idx in range(rounds):
+            round_rewards: list[float] = []
+            round_crit: list[float] = []
+            round_grp: list[float] = []
+            round_all_pass: list[float] = []
+            retained_groups = 0
+            skipped_groups = 0
+            losses: list[float] = []
+            pg_losses: list[float] = []
+            clip_fracs: list[float] = []
+            ratios: list[float] = []
+            trained_tokens = 0
+            optimizer_steps = 0
+            kernel_backend = "torch_chunked"
+
+            for task in active_tasks:
+                group_samples: list[FrontierRolloutSample] = []
+                group_rewards: list[float] = []
+                for rollout_idx in range(self.config.rollout_group_size):
+                    sandbox = ClientMatterSandbox(
+                        task,
+                        judge=self.judge,
+                        reward_config=self.reward_config,
+                    )
+                    if self.rollout_fn is not None:
+                        sample = self.rollout_fn(
+                            model, tokenizer, sandbox, round_idx, rollout_idx
+                        )
+                    else:
+                        sample = self._default_rollout_episode(
+                            model, tokenizer, sandbox
+                        )
+                    reward, crit_rate, grp_rate, all_ok = self._grade_sample(
+                        sandbox, sample
+                    )
+                    group_samples.append(sample)
+                    group_rewards.append(reward)
+                    round_rewards.append(reward)
+                    round_crit.append(crit_rate)
+                    round_grp.append(grp_rate)
+                    round_all_pass.append(1.0 if all_ok else 0.0)
+
+                advantages = _compute_frontier_advantages(
+                    group_rewards, self.config.objective
+                )
+                if max((abs(a) for a in advantages), default=0.0) < 1e-8:
+                    skipped_groups += 1
+                    continue
+
+                retained_groups += 1
+                step_stats = self._rl_step(model, optimizer, group_samples, advantages)
+                losses.append(float(step_stats["loss"]))
+                pg_losses.append(float(step_stats["pg_loss"]))
+                clip_fracs.append(float(step_stats["clip_fraction"]))
+                ratios.append(float(step_stats["mean_ratio"]))
+                trained_tokens += int(step_stats["trained_tokens"])
+                optimizer_steps += 1
+                kernel_backend = str(step_stats["kernel_backend"])
+
+            n_ep = max(len(round_rewards), 1)
+            n_opt = max(len(losses), 1)
+            round_summaries.append(
+                FrontierRLRoundSummary(
+                    round_index=round_idx,
+                    episodes=len(round_rewards),
+                    retained_groups=retained_groups,
+                    skipped_constant_groups=skipped_groups,
+                    mean_reward=sum(round_rewards) / n_ep,
+                    criteria_pass_rate=sum(round_crit) / n_ep,
+                    issue_group_pass_rate=sum(round_grp) / n_ep,
+                    all_pass_rate=sum(round_all_pass) / n_ep,
+                    loss=sum(losses) / n_opt if losses else 0.0,
+                    pg_loss=sum(pg_losses) / n_opt if pg_losses else 0.0,
+                    clip_fraction=sum(clip_fracs) / n_opt if clip_fracs else 0.0,
+                    mean_ratio=sum(ratios) / n_opt if ratios else 1.0,
+                    trained_tokens=trained_tokens,
+                    optimizer_steps=optimizer_steps,
+                    kernel_backend=kernel_backend,
+                )
+            )
+
+        ckpt_dir = self._save_checkpoint(model, out_root / "lora_adapter")
+        metrics_path = _atomic_write_json(
+            out_root / "frontier_rl_metrics.json",
+            [r.to_dict() for r in round_summaries],
+        )
+        result = FrontierRLResult(
+            model_key=self.config.spec.key,
+            model_id=self.model_path_override or self.config.spec.model_id,
+            backend=self.config.resolved_backend,
+            objective=self.config.objective,
+            lora_rank=self.config.lora_rank,
+            lora_alpha=self.config.lora_alpha,
+            learning_rate=self.config.learning_rate,
+            rollout_group_size=self.config.rollout_group_size,
+            trainable_params=int(lora_info.get("trainable_params", 0)),
+            total_params=int(lora_info.get("total_params", 0)),
+            matched_module_count=int(lora_info.get("matched_module_count", 0)),
+            checkpoint_dir=str(ckpt_dir),
+            metrics_path=str(metrics_path),
+            rounds=round_summaries,
+        )
+        _atomic_write_json(out_root / "frontier_rl_summary.json", result.to_dict())
+        return result
+
+
 __all__ = [
     "FRONTIER_RL_MODELS",
     "FrontierRLConfig",
     "FrontierRLModelSpec",
+    "FrontierRLResult",
+    "FrontierRLRoundSummary",
+    "FrontierRLRunner",
+    "FrontierRolloutFn",
+    "FrontierRolloutSample",
     "VALID_FRONTIER_RL_BACKENDS",
     "VALID_FRONTIER_RL_OBJECTIVES",
     "apply_frontier_text_lora",

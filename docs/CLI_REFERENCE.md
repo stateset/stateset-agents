@@ -2225,12 +2225,13 @@ stateset-agents river-deployments --deployment-id dep_123 --delete
 
 ### `stateset-agents frontier-rl`
 
-List or export validated rank-64 `dr_cispo` RL configurations for the 5 frontier study models (`muse-spark-open`, `nemotron-3.5-super-vl`, `beam-1.0`, `glm5.3`, `inkling-2-small`), enforcing River's `MAX_LORA_RANK = 32` cap and ModelOpt NVFP4 Tinker routing fail-closed.
+List, preview, or execute (`--execute`) rank-64 `dr_cispo` RL across all 5 frontier study models (`muse-spark-open`, `nemotron-3.5-super-vl`, `beam-1.0`, `glm5.3`, `inkling-2-small`) via `FrontierRLRunner` (attention-only LoRA + chunked/Triton LM-head loss for the 4 open-weight models, `TinkerRLRunner` dispatch for `inkling-2-small`), enforcing River's `MAX_LORA_RANK = 32` cap fail-closed and supporting custom `.json`/`.jsonl` closed-universe client matters (`--tasks-file`).
 
 ```bash
 stateset-agents frontier-rl --list
 stateset-agents frontier-rl --model beam-1.0 --lora-rank 64 --objective dr_cispo
 stateset-agents frontier-rl --model nemotron-3.5-super-vl --write-config outputs/nemo_rl.json
+stateset-agents frontier-rl --model beam-1.0 --execute --rounds 2 --tasks-file matters.jsonl --output-dir outputs/beam_rl
 ```
 
 ### `stateset-agents controlled-study`
