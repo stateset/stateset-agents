@@ -18,10 +18,7 @@ from typing import Any
 
 from stateset_agents.evaluation.agent_runs import content_hash
 from stateset_agents.evaluation.case_separation import validate_case_separation
-from stateset_agents.evaluation.support_judge import (
-    JudgeItem,
-    rubric_revision,
-)
+from stateset_agents.evaluation.support_judge import JudgeItem, rubric_revision
 from stateset_agents.rewards.support_judge_reward import checked_judgement
 from stateset_agents.training.promotion import artifact_digest
 

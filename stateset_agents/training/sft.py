@@ -43,9 +43,7 @@ from stateset_agents.core.chat_masking import (
 from stateset_agents.core.lora_targets import (
     NON_TEXT_STACK_MARKERS as _NON_TEXT_STACK_MARKERS,
 )
-from stateset_agents.core.lora_targets import (
-    text_lora_targets,
-)
+from stateset_agents.core.lora_targets import text_lora_targets
 from stateset_agents.core.model_presets import PRESETS
 from stateset_agents.core.transformers_compat import generation_compat_kwargs
 from stateset_agents.data.finetuning import (
@@ -54,10 +52,7 @@ from stateset_agents.data.finetuning import (
 )
 from stateset_agents.data.source import DatasetSourceIdentity, SFTDatasetIdentity
 from stateset_agents.remote.job import WORKER_PREVIEW_EXIT
-from stateset_agents.training.lineage import (
-    AdapterManifest,
-    write_manifest,
-)
+from stateset_agents.training.lineage import AdapterManifest, write_manifest
 
 logger = logging.getLogger("sft_from_curated")
 

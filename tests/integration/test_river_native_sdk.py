@@ -45,9 +45,7 @@ from stateset_agents.core.environments.industry_support_environment import (
 )
 from stateset_agents.core.environments.refund_environment import RefundEnvironment
 from stateset_agents.evaluation.agent_runs import content_hash
-from stateset_agents.evaluation.checkpoint_selection import (
-    require_training_progress,
-)
+from stateset_agents.evaluation.checkpoint_selection import require_training_progress
 from stateset_agents.evaluation.environment_trace import replay_industry_trace
 from stateset_agents.evaluation.refund_trace import (
     audit_refund_traces,

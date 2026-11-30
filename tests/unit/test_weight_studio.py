@@ -804,10 +804,7 @@ def test_v6_custom_eval_arena_sae_attention_and_mcp(tmp_path: Path) -> None:
     from fastapi.testclient import TestClient
     from safetensors.numpy import save_file
 
-    from stateset_agents.mcp_server import (
-        studio_arena_compare,
-        studio_export_lora,
-    )
+    from stateset_agents.mcp_server import studio_arena_compare, studio_export_lora
 
     ws = _make_sample_workspace(tmp_path)
     app = create_studio_app(workspace_root=ws)
@@ -947,10 +944,7 @@ def test_v7_residual_stream_auto_repair_hf_card_sessions_and_mcp(
     """Verify Studio v7 Residual 3D stream, Auto-Repair, HF Model Card, Session Persistence & MCP tools."""
     from fastapi.testclient import TestClient
 
-    from stateset_agents.mcp_server import (
-        studio_residual_stream,
-        studio_save_session,
-    )
+    from stateset_agents.mcp_server import studio_residual_stream, studio_save_session
 
     ws = _make_sample_workspace(tmp_path)
     app = create_studio_app(workspace_root=ws)
@@ -1574,10 +1568,7 @@ def test_v86_live_serving_otlp_traces_calibration_and_mcp_auth_confinement(
 
     from fastapi.testclient import TestClient
 
-    from stateset_agents.weight_studio import (
-        LiveServingBridge,
-        resolve_confined_path,
-    )
+    from stateset_agents.weight_studio import LiveServingBridge, resolve_confined_path
 
     ws = _make_sample_workspace(tmp_path)
 
@@ -1960,18 +1951,14 @@ def test_v88_sqlite_ledger_llm_judge_live_parity_and_ingress_security(
     """Verify SQLite store, PluggableRewardJudge, live Red-Team/Canary parity, MCP parity & ingress limits."""
     from fastapi.testclient import TestClient
 
-    from stateset_agents.weight_studio import (
-        PluggableRewardJudge,
-        create_studio_app,
-    )
+    # 1. Single-source-of-truth MCP parity check between HTTP bridge and stdio server
+    import stateset_agents.mcp_server as stdio_mcp
+    from stateset_agents.weight_studio import PluggableRewardJudge, create_studio_app
     from stateset_agents.weight_studio.live_serving import LiveServingBridge
     from stateset_agents.weight_studio.mcp_bridge import (
         get_canonical_studio_resource_uris,
         get_canonical_studio_tool_names,
     )
-
-    # 1. Single-source-of-truth MCP parity check between HTTP bridge and stdio server
-    import stateset_agents.mcp_server as stdio_mcp
 
     canonical_tools = get_canonical_studio_tool_names()
     canonical_resources = get_canonical_studio_resource_uris()

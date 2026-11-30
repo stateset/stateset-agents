@@ -27,12 +27,7 @@ from .gspo_generation import (
     render_prompt_for_scoring,
     scoring_prompt_length,
 )
-from .gspo_trainer import (
-    GSPOConfig,
-    GSPOTrainer,
-    _GSPOGroup,
-    _require_finite_vector,
-)
+from .gspo_trainer import GSPOConfig, GSPOTrainer, _GSPOGroup, _require_finite_vector
 from .reward_advantages import reward_tensor
 from .runtime_state import _reject_unsupported_resume
 

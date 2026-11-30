@@ -27,11 +27,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .async_rollouts import (
-    AsyncRolloutConfig,
-    AsyncRolloutCoordinator,
-    RolloutRecord,
-)
+from .async_rollouts import AsyncRolloutConfig, AsyncRolloutCoordinator, RolloutRecord
 
 
 @dataclass

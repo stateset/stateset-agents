@@ -810,12 +810,10 @@ from stateset_agents import cli_muse  # noqa: E402, F401 — distributed Muse SF
 from stateset_agents import cli_nemotron  # noqa: E402, F401 — multimodal fine-tuning
 from stateset_agents import cli_remote  # noqa: E402, F401 — train-remote
 from stateset_agents import cli_research  # noqa: E402, F401 — auto-research, fine-tune
-from stateset_agents import (  # noqa: E402, F401 — Weight Studio, heal, redteam, tournament, canary, autopilot, traces, serve-ab
-    cli_studio,
-)
-from stateset_agents import (  # noqa: E402, F401 — grade -> curate -> retrain loop; noqa: E402, F401 — train, qwen3-5-0-8b, kimi-k2-6, gemma-4-31b; noqa: E402, F401 — doctor, preflight, publish-check
+from stateset_agents import (  # noqa: E402, F401 — Weight Studio, heal, redteam, tournament, canary, autopilot, traces, serve-ab; noqa: E402, F401 — grade -> curate -> retrain loop; noqa: E402, F401 — train, qwen3-5-0-8b, kimi-k2-6, gemma-4-31b; noqa: E402, F401 — doctor, preflight, publish-check
     cli_improve,
     cli_meta,
+    cli_studio,
     cli_train,
 )
 

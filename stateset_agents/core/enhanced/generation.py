@@ -21,11 +21,7 @@ from .vector_memory import VectorMemory
 
 if TYPE_CHECKING:
     from ..trajectory import ConversationTurn
-    from .enhanced_agent import (
-        EnhancedMultiTurnAgent,
-        PersonaProfile,
-        ReasoningEngine,
-    )
+    from .enhanced_agent import EnhancedMultiTurnAgent, PersonaProfile, ReasoningEngine
 
 _METADATA_KEY = "stateset_enhancement"
 _RETAINED_BATCHES = 32

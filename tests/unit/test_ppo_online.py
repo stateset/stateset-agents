@@ -12,11 +12,7 @@ import torch
 from stateset_agents.evaluation.agent_runs import content_hash
 from stateset_agents.training import ppo_online
 from stateset_agents.training import ppo_trainer as ppo
-from tests.unit.test_ppo_safety import (
-    CharacterTokenizer,
-    assert_same,
-    snapshot,
-)
+from tests.unit.test_ppo_safety import CharacterTokenizer, assert_same, snapshot
 from tests.unit.test_ppo_safety import trainer as trainer_fixture
 
 

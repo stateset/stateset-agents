@@ -1890,7 +1890,7 @@ def test_frontier_rl_runner_real_lora_dr_cispo_training_muse_spark_and_glm53(
     assert info["matched_module_count"] == 5
 
     # Missing FineGrainedFP8Config fails closed instead of silently loading raw FP8
-    monkeypatch.delattr(transformers, "FineGrainedFP8Config", raising=False)
+    monkeypatch.setattr(transformers, "FineGrainedFP8Config", None, raising=False)
     with pytest.raises(RuntimeError, match="FineGrainedFP8Config"):
         FrontierRLRunner(
             FrontierRLConfig(model="glm5.3", lora_rank=64, rollout_group_size=2)

@@ -9,10 +9,7 @@ import pytest
 from typer.testing import CliRunner
 
 from stateset_agents import cli_finetune as api
-from stateset_agents.finetune_workspace import (
-    check_config_values,
-    read_json,
-)
+from stateset_agents.finetune_workspace import check_config_values, read_json
 from stateset_agents.tui import Studio
 
 

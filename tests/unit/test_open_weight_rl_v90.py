@@ -889,9 +889,7 @@ def test_v95_rl_mcp_tools_cockpit_controls_and_upgraded_shootout(
         studio_run_sandbox_pool,
     )
     from stateset_agents.weight_studio import create_studio_app
-    from stateset_agents.weight_studio.mcp_bridge import (
-        get_canonical_studio_tool_names,
-    )
+    from stateset_agents.weight_studio.mcp_bridge import get_canonical_studio_tool_names
 
     # 1. Canonical MCP tool list includes all 3 new Open-Weight RL tools
     canonical = set(get_canonical_studio_tool_names())

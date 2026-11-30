@@ -1,5 +1,5 @@
 Frontier fine-tuning
-===================
+====================
 
 Pinned checkpoint identities, distributed text SFT, and explicit loader limits
 for MiMo, GLM, Kimi, DeepSeek and Qwen are documented in the

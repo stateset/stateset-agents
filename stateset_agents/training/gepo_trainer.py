@@ -35,10 +35,7 @@ from .runtime_state import (
     validate_training_config,
 )
 from .studio_callback import StudioControlMixin
-from .trainer_runtime import (
-    SharedModelManager,
-    build_group_batch,
-)
+from .trainer_runtime import SharedModelManager, build_group_batch
 from .trainer_utils import (
     clip_parameter_gradients,
     deterministic_scoring,

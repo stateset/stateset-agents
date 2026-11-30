@@ -684,10 +684,7 @@ class FireworksExecutor(RemoteExecutor):
     def _write_manifest(
         self, record: _FireworksJob, output_dir: Path, downloaded: list[str]
     ) -> None:
-        from stateset_agents.training.lineage import (
-            AdapterManifest,
-            write_manifest,
-        )
+        from stateset_agents.training.lineage import AdapterManifest, write_manifest
 
         spec = record.spec
         source = record.dataset_source

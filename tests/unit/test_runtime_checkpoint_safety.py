@@ -482,9 +482,7 @@ async def test_actual_adaptive_ppo_next_update_matches_uninterrupted(
     tmp_path, monkeypatch
 ):
     from stateset_agents.training import ppo_trainer as ppo
-    from tests.unit.test_ppo_safety import (
-        CharacterTokenizer,
-    )
+    from tests.unit.test_ppo_safety import CharacterTokenizer
     from tests.unit.test_ppo_safety import TinyPolicy as TinyPPOPolicy
     from tests.unit.test_ppo_safety import snapshot as ppo_snapshot
 

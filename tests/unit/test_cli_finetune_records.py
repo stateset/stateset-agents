@@ -203,7 +203,7 @@ def test_regular_record_keeps_exact_original_byte_digest(tmp_path):
         ' {\n "nested": {"count": 2, "ok": true},'
         ' "ratios": [1.25, 1e308, -2.5e-4, -0.0],'
         ' "label": "snowman \u2603"\n}\n'
-    ).encode("utf-8")
+    ).encode()
     path.write_bytes(raw)
     value, digest = api._object(path)
     assert value == {
