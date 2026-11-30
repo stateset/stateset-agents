@@ -2241,6 +2241,7 @@ Validate the 5-model controlled closed-universe RL study (`ClientMatterSandbox` 
 
 ```bash
 stateset-agents controlled-study --smoke --output-dir outputs/controlled_study
+stateset-agents controlled-study --output-dir outputs/study_kit --export-bundles --judge-model claude-sonnet-4-6 --vllm-rollout-url http://127.0.0.1:8000/v1
 ```
 
 ### `stateset-agents tinker-rl`

@@ -154,6 +154,11 @@ def frontier_rl(
         "--judge-base-url",
         help="Optional OpenAI-compatible judge base URL (e.g. http://localhost:8000/v1).",
     ),
+    vllm_rollout_url: str | None = typer.Option(
+        None,
+        "--vllm-rollout-url",
+        help="Optional disaggregated vLLM OpenAI-compatible base URL for async rollouts.",
+    ),
 ) -> None:
     """Preview, export cluster launch bundles, or execute rank-64 Dr. GRPO + CISPO RL."""
     from stateset_agents.core.client_matter_sandbox import load_client_matter_tasks
@@ -162,6 +167,7 @@ def frontier_rl(
         FRONTIER_RL_MODELS,
         FrontierRLConfig,
         FrontierRLRunner,
+        create_vllm_rollout_fn,
         describe_frontier_rl,
         export_frontier_rl_launch_bundle,
     )
@@ -193,6 +199,7 @@ def frontier_rl(
                 update_epochs=update_epochs,
                 tasks_file=str(tasks_file) if tasks_file is not None else None,
                 judge_model=judge_model,
+                vllm_rollout_url=vllm_rollout_url,
             )
             typer.echo(json.dumps(bundle, indent=2))
             return
@@ -205,11 +212,21 @@ def frontier_rl(
                 if judge_model
                 else None
             )
+            rollout_fn = (
+                create_vllm_rollout_fn(
+                    base_url=vllm_rollout_url,
+                    model=model_path or cfg.spec.model_id,
+                    max_steps=cfg.max_steps,
+                )
+                if vllm_rollout_url
+                else None
+            )
             runner = FrontierRLRunner(
                 cfg,
                 model_path_override=model_path,
                 lora_target_regex_override=lora_regex,
                 judge=judge,
+                rollout_fn=rollout_fn,
                 update_epochs=update_epochs,
             )
             result = runner.train_client_matters(
@@ -255,31 +272,65 @@ def controlled_study(
         "--smoke",
         help="Run offline closed-universe ClientMatterSandbox Dr. GRPO smoke rollouts.",
     ),
+    export_bundles: bool = typer.Option(
+        False,
+        "--export-bundles",
+        help="Also emit per-model cluster FSDP2+vLLM/Tinker launch bundles and run_all_5_models.sh inside --output-dir.",
+    ),
+    rounds: int = typer.Option(4, "--rounds", min=1),
+    update_epochs: int = typer.Option(2, "--update-epochs", min=1),
+    tasks_file: Path | None = typer.Option(
+        None,
+        "--tasks-file",
+        help="Optional custom JSON/JSONL closed-universe client matter tasks file.",
+    ),
+    judge_model: str | None = typer.Option(
+        None,
+        "--judge-model",
+        help="Shared binary LLM judge model for all 5 models (default: study config).",
+    ),
+    vllm_rollout_url: str | None = typer.Option(
+        None,
+        "--vllm-rollout-url",
+        help="Optional disaggregated vLLM rollout server URL for FSDP bundles.",
+    ),
 ) -> None:
-    """Validate the 5-model controlled RL study controls and export its Appendix bundle."""
+    """Validate the 5-model controlled RL study controls and export its Appendix/cluster kit."""
+    from stateset_agents.core.client_matter_sandbox import load_client_matter_tasks
     from stateset_agents.training.controlled_study import (
         ControlledStudyConfig,
         OptimizationStackConfig,
         build_controlled_run_plans,
         default_frontier_study_models,
         export_study_bundle,
+        export_study_launch_bundles,
         run_offline_sandbox_stack_smoke_sync,
         validate_study_controls,
     )
 
     try:
-        cfg = ControlledStudyConfig(
-            models=default_frontier_study_models(
+        custom_tasks = (
+            tuple(load_client_matter_tasks(tasks_file))
+            if tasks_file is not None
+            else None
+        )
+        cfg_kwargs: dict[str, object] = {
+            "models": default_frontier_study_models(
                 primary_training_backend=primary_backend,
                 pre_release_backend=pre_release_backend,
             ),
-            optimization=OptimizationStackConfig(
+            "optimization": OptimizationStackConfig(
                 lora_rank=lora_rank,
                 lora_alpha=lora_rank * 2,
                 learning_rate=learning_rate,
                 rollout_group_size=group_size,
             ),
-        )
+        }
+        if judge_model:
+            cfg_kwargs["judge_model"] = judge_model
+        if custom_tasks is not None:
+            cfg_kwargs["tasks"] = custom_tasks
+        cfg = ControlledStudyConfig(**cfg_kwargs)  # type: ignore[arg-type]
         plans = build_controlled_run_plans(cfg)
         controls = validate_study_controls(plans)
         payload: dict[str, object] = {
@@ -289,8 +340,22 @@ def controlled_study(
         }
         if smoke:
             payload["sandbox_smoke"] = run_offline_sandbox_stack_smoke_sync(cfg)
+        if export_bundles and output_dir is None:
+            raise ValueError("--export-bundles requires --output-dir")
         if output_dir is not None:
-            payload["bundle"] = export_study_bundle(output_dir, cfg, plans)
+            if export_bundles:
+                payload["bundle"] = export_study_launch_bundles(
+                    output_dir,
+                    cfg,
+                    plans,
+                    rounds=rounds,
+                    update_epochs=update_epochs,
+                    tasks_file=str(tasks_file) if tasks_file is not None else None,
+                    judge_model=judge_model,
+                    vllm_rollout_url=vllm_rollout_url,
+                )
+            else:
+                payload["bundle"] = export_study_bundle(output_dir, cfg, plans)
         typer.echo(json.dumps(payload, indent=2))
     except (ValueError, RuntimeError, OSError) as exc:
         raise typer.BadParameter(str(exc)) from exc

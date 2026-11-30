@@ -27,6 +27,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from stateset_agents.core.client_matter_sandbox import (
     ClientMatterSandbox,
@@ -1231,6 +1232,189 @@ class FrontierRLRunner:
         return result
 
 
+def _validate_vllm_url(base_url: str) -> str:
+    parsed = urlparse(base_url.strip())
+    if parsed.scheme not in {"https", "http"} or not parsed.netloc:
+        raise ValueError(
+            f"Invalid vLLM rollout base_url {base_url!r}; expected https:// or http://localhost"
+        )
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "http" and host not in {"localhost", "127.0.0.1", "::1"}:
+        raise ValueError(
+            f"Plaintext http:// vLLM endpoint {base_url!r} is only allowed for localhost; use https://"
+        )
+    root = base_url.rstrip("/")
+    return root if root.endswith("/chat/completions") else f"{root}/chat/completions"
+
+
+def create_vllm_rollout_fn(
+    *,
+    base_url: str,
+    model: str,
+    tokenizer: Any | None = None,
+    api_key: str | None = None,
+    api_key_env: str = "VLLM_API_KEY",
+    temperature: float = 0.8,
+    top_p: float = 1.0,
+    max_tokens: int = 512,
+    max_steps: int = 12,
+    timeout_seconds: float = 60.0,
+    transport_fn: (
+        Callable[[str, dict[str, str], dict[str, Any], float], dict[str, Any]] | None
+    ) = None,
+) -> FrontierRolloutFn:
+    """Create a disaggregated async vLLM rollout worker driving :class:`ClientMatterSandbox`.
+
+    Queries a vLLM OpenAI-compatible ``/v1/chat/completions`` endpoint with
+    ``logprobs=True`` across multi-turn StateSet Sandbox tool calls, returning
+    per-token behavior ``old_logprobs`` for off-policy CISPO importance clipping.
+    """
+    endpoint = _validate_vllm_url(base_url)
+    model_name = model.strip()
+    if not model_name:
+        raise ValueError("model must be non-empty")
+    if max_tokens < 1 or max_steps < 1:
+        raise ValueError("max_tokens and max_steps must be >= 1")
+    if timeout_seconds <= 0.0:
+        raise ValueError("timeout_seconds must be > 0")
+    token = (
+        api_key if api_key is not None else os.environ.get(api_key_env, "")
+    ).strip()
+
+    def _post(payload: dict[str, Any]) -> dict[str, Any]:
+        headers = {"content-type": "application/json"}
+        if token:
+            headers["authorization"] = f"Bearer {token}"
+        req_timeout = float(timeout_seconds)
+        if transport_fn is not None:
+            return dict(transport_fn(endpoint, headers, payload, req_timeout))
+        import httpx
+
+        with httpx.Client(timeout=req_timeout) as client:
+            resp = client.post(
+                endpoint, headers=headers, json=payload, timeout=req_timeout
+            )
+            resp.raise_for_status()
+            return dict(resp.json())
+
+    def _encode_fallback(tok: Any, text: str) -> list[int]:
+        if tok is not None and hasattr(tok, "encode"):
+            ids = tok.encode(text)
+            return [int(x) for x in ids] if ids else [1]
+        data = text.encode("utf-8")
+        return [int(b) for b in data] if data else [1]
+
+    def _rollout(
+        _model: Any,
+        runner_tokenizer: Any,
+        sandbox: ClientMatterSandbox,
+        round_idx: int,
+        rollout_idx: int,
+    ) -> FrontierRolloutSample:
+        del _model, round_idx, rollout_idx
+        active_tok = tokenizer or runner_tokenizer
+        messages: list[dict[str, str]] = [
+            {"role": "system", "content": _sandbox_system_prompt(sandbox)},
+            {"role": "user", "content": sandbox.task.instruction},
+        ]
+        last_input_ids: list[int] = []
+        last_mask: list[int] = []
+        last_old_lp: list[float] = []
+        assistant_texts: list[str] = []
+
+        for _ in range(int(max_steps)):
+            if sandbox.completed or sandbox.execution_limit_reached:
+                break
+            prompt_ids = (
+                _encode_chat_prompt(active_tok, messages)
+                if active_tok is not None
+                else _encode_fallback(
+                    None,
+                    "\n".join(f"{m['role']}: {m['content']}" for m in messages),
+                )
+            )
+            if not prompt_ids:
+                prompt_ids = [1]
+
+            data = _post(
+                {
+                    "model": model_name,
+                    "messages": messages,
+                    "temperature": float(temperature),
+                    "top_p": float(top_p),
+                    "max_tokens": int(max_tokens),
+                    "logprobs": True,
+                }
+            )
+            choices = data.get("choices") or []
+            if not choices or not isinstance(choices[0], dict):
+                break
+            choice = choices[0]
+            msg = choice.get("message") or {}
+            text = str(msg.get("content", "")) if isinstance(msg, dict) else ""
+
+            lp_block = choice.get("logprobs") or {}
+            lp_entries = (
+                lp_block.get("content") if isinstance(lp_block, dict) else None
+            ) or []
+            comp_ids: list[int] = []
+            comp_lps: list[float] = []
+            for entry in lp_entries:
+                if not isinstance(entry, dict):
+                    continue
+                lp_val = float(entry.get("logprob", 0.0))
+                if "token_id" in entry and entry["token_id"] is not None:
+                    comp_ids.append(int(entry["token_id"]))
+                    comp_lps.append(lp_val)
+                else:
+                    tok_str = str(entry.get("token", ""))
+                    sub_ids = _encode_fallback(active_tok, tok_str)
+                    comp_ids.append(int(sub_ids[0]))
+                    comp_lps.append(lp_val)
+
+            if not comp_ids:
+                comp_ids = _encode_fallback(active_tok, text)
+                comp_lps = [-1.0] * len(comp_ids)
+
+            full_ids = prompt_ids + comp_ids
+            # Prompt token logprobs are masked out (response_mask == 0), so pad with 0.0
+            prompt_pad = max(0, len(prompt_ids) - 1)
+            old_lp = ([0.0] * prompt_pad + comp_lps)[-(len(full_ids) - 1) :]
+            last_input_ids = full_ids
+            last_mask = [0] * len(prompt_ids) + [1] * len(comp_ids)
+            last_old_lp = old_lp
+
+            assistant_texts.append(text)
+            messages.append({"role": "assistant", "content": text})
+            calls = parse_tool_calls(ConversationTurn(role="assistant", content=text))
+            if not calls:
+                break
+            tool_outputs: list[str] = []
+            for call in calls:
+                res = sandbox.call_tool(
+                    str(call["name"]), dict(call.get("arguments") or {})
+                )
+                tool_outputs.append(json.dumps(res, ensure_ascii=False))
+            messages.append({"role": "user", "content": "\n".join(tool_outputs)})
+
+        if not last_input_ids:
+            last_input_ids = [1, 1]
+            last_mask = [0, 1]
+            last_old_lp = [-1.0]
+        deliverable = sandbox.deliverable.strip() or (
+            assistant_texts[-1].strip() if assistant_texts else ""
+        )
+        return FrontierRolloutSample(
+            input_ids=last_input_ids,
+            response_mask=last_mask,
+            old_logprobs=last_old_lp,
+            deliverable_text=deliverable,
+            steps_taken=sandbox.steps_taken,
+        )
+
+    return _rollout
+
+
 _RECOMMENDED_CLUSTER_NODES: dict[str, int] = {
     "muse-spark-open": 16,
     "nemotron-3.5-super-vl": 2,
@@ -1251,6 +1435,7 @@ def export_frontier_rl_launch_bundle(
     update_epochs: int = 2,
     tasks_file: str | None = None,
     judge_model: str | None = None,
+    vllm_rollout_url: str | None = None,
 ) -> dict[str, Any]:
     """Export cluster-ready FSDP2+vLLM or Tinker launch files for a frontier RL run."""
     if gpus_per_node < 1:
@@ -1383,6 +1568,8 @@ def export_frontier_rl_launch_bundle(
             cmd_parts.extend(["--tasks-file", shlex.quote(tasks_file)])
         if judge_model:
             cmd_parts.extend(["--judge-model", shlex.quote(judge_model)])
+        if vllm_rollout_url:
+            cmd_parts.extend(["--vllm-rollout-url", shlex.quote(vllm_rollout_url)])
         launch_script = (
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
@@ -1420,6 +1607,7 @@ __all__ = [
     "VALID_FRONTIER_RL_BACKENDS",
     "VALID_FRONTIER_RL_OBJECTIVES",
     "apply_frontier_text_lora",
+    "create_vllm_rollout_fn",
     "describe_frontier_rl",
     "export_frontier_rl_launch_bundle",
     "match_frontier_lora_module_names",

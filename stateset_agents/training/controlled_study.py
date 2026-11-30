@@ -29,6 +29,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
+import shlex
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
@@ -852,6 +854,86 @@ def export_study_bundle(
     }
 
 
+def export_study_launch_bundles(
+    output_dir: str | Path,
+    config: ControlledStudyConfig,
+    plans: list[ControlledModelRunPlan],
+    *,
+    selection: SweepSelection | None = None,
+    rounds: int = 4,
+    update_epochs: int = 2,
+    tasks_file: str | None = None,
+    judge_model: str | None = None,
+    vllm_rollout_url: str | None = None,
+) -> dict[str, Any]:
+    """Export study manifest, Appendix, and verified launch bundles for all 5 models."""
+    from stateset_agents.training.frontier_rl import (
+        FrontierRLConfig,
+        export_frontier_rl_launch_bundle,
+        resolve_frontier_rl_model,
+    )
+
+    out_root = Path(output_dir)
+    study_bundle = export_study_bundle(out_root, config, plans, selection=selection)
+
+    # Order sweep anchor first, then remaining models in declared order
+    ordered_plans = sorted(
+        plans, key=lambda p: (0 if p.model.is_sweep_anchor else 1, p.model.display_name)
+    )
+    model_bundles: dict[str, dict[str, Any]] = {}
+    runner_lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        f"# Controlled 5-Model Closed-Universe RL Study: {config.study_name}",
+        f"# Manifest SHA-256: {study_bundle['manifest_sha256']}",
+        "",
+    ]
+
+    for plan in ordered_plans:
+        spec = resolve_frontier_rl_model(plan.model.model_id)
+        rl_cfg = FrontierRLConfig(
+            model=spec.key,
+            backend=plan.model.training_backend,
+            objective=plan.optimization.objective_preset,
+            lora_rank=plan.optimization.lora_rank,
+            lora_alpha=plan.optimization.lora_alpha,
+            lora_dropout=plan.optimization.lora_dropout,
+            learning_rate=plan.optimization.learning_rate,
+            rollout_group_size=plan.optimization.rollout_group_size,
+            max_completion_length=plan.optimization.max_completion_length,
+            clip_low=plan.optimization.clip_low,
+            clip_high=plan.optimization.clip_high,
+            async_is_clip_max=plan.optimization.async_is_clip_max,
+            kl_coef=plan.optimization.kl_coef,
+            max_steps=plan.max_steps,
+            seed=plan.seed,
+        )
+        b_dir = out_root / "bundles" / spec.key
+        info = export_frontier_rl_launch_bundle(
+            rl_cfg,
+            b_dir,
+            rounds=rounds,
+            update_epochs=update_epochs,
+            tasks_file=tasks_file,
+            judge_model=judge_model or plan.judge_model,
+            vllm_rollout_url=vllm_rollout_url,
+        )
+        model_bundles[spec.key] = info
+        runner_lines.append(
+            f'echo "=== Launching {spec.display_name} ({spec.key} / {rl_cfg.resolved_backend}) ==="'
+        )
+        runner_lines.append(f"bash {shlex.quote(str(b_dir / 'launch.sh'))}")
+
+    master_script = out_root / "run_all_5_models.sh"
+    master_script.write_text("\n".join(runner_lines) + "\n", encoding="utf-8")
+    os.chmod(master_script, 0o700)
+    return {
+        **study_bundle,
+        "bundles": model_bundles,
+        "master_launch_script": str(master_script),
+    }
+
+
 def run_offline_sandbox_stack_smoke_sync(
     config: ControlledStudyConfig | None = None,
 ) -> dict[str, Any]:
@@ -877,6 +959,7 @@ __all__ = [
     "compute_dr_grpo_group_advantages",
     "default_frontier_study_models",
     "export_study_bundle",
+    "export_study_launch_bundles",
     "render_appendix_markdown",
     "run_anchor_hyperparameter_sweep",
     "run_offline_sandbox_stack_smoke",

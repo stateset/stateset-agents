@@ -1562,3 +1562,117 @@ def test_client_matter_7th_domain_in_stdio_mcp_and_weight_studio_mcp() -> None:
     http_eps = {ep["episode_id"]: ep for ep in (structured.get("episodes") or [])}
     assert http_eps["client_matter-ok"]["reward"] == pytest.approx(1.0)
     assert http_eps["client_matter-fail"]["reward"] == pytest.approx(0.0)
+
+
+def test_create_vllm_rollout_fn_multi_turn_client_matter_and_security() -> None:
+    from stateset_agents.training.frontier_rl import create_vllm_rollout_fn
+
+    turns = [
+        '<tool_call>{"name": "list_matter_files", "arguments": {}}</tool_call>',
+        (
+            '<tool_call>{"name": "draft_work_product", "arguments": {"content": '
+            '"Master Lease Section 12.2 deems a merger an assignment requiring consent, '
+            "but First Amendment Section 3 creates a Permitted Transfer carve-out because "
+            "Vertex ($62M) exceeds the $50M tangible net worth threshold. Deliver written "
+            "notice and certified financial statements at least 15 days prior to closing "
+            "with the reduced $1,500 fee (Section 4). Section 18.1 provides a 15 business "
+            'days cure period; per Harborview counsel October 2026 email, send immediately."}}'
+            '</tool_call><tool_call>{"name": "signal_complete", "arguments": {}}</tool_call>'
+        ),
+    ]
+    seen_reqs: list[dict[str, Any]] = []
+
+    def _fake_vllm(
+        url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float
+    ) -> dict[str, Any]:
+        del headers, timeout
+        assert url == "http://127.0.0.1:8000/v1/chat/completions"
+        assert payload["logprobs"] is True
+        idx = min(len(seen_reqs), len(turns) - 1)
+        seen_reqs.append(payload)
+        return {
+            "choices": [
+                {
+                    "message": {"role": "assistant", "content": turns[idx]},
+                    "logprobs": {
+                        "content": [
+                            {"token": "a", "token_id": 11, "logprob": -0.25},
+                            {"token": "b", "token_id": 12, "logprob": -0.35},
+                            {"token": "c", "token_id": 13, "logprob": -0.45},
+                        ]
+                    },
+                }
+            ]
+        }
+
+    rollout_fn = create_vllm_rollout_fn(
+        base_url="http://127.0.0.1:8000/v1",
+        model="reflection/Beam-1.0-501B-A23B",
+        transport_fn=_fake_vllm,
+    )
+    sb = ClientMatterSandbox(default_client_matter_tasks()[0])
+    sample = rollout_fn(None, None, sb, 0, 0)
+    assert len(seen_reqs) == 2
+    assert sb.completed is True
+    assert len(sample.old_logprobs) == len(sample.input_ids) - 1
+    assert sum(sample.response_mask) == 3
+    reward, details = sb.verify(None)
+    assert reward == pytest.approx(1.0)
+    assert details["all_criteria_passed"] is True
+
+    # Remote plaintext HTTP fails closed
+    with pytest.raises(ValueError, match="Plaintext http://"):
+        create_vllm_rollout_fn(
+            base_url="http://vllm.example.com/v1",
+            model="reflection/Beam-1.0-501B-A23B",
+        )
+
+
+def test_controlled_study_export_all_5_model_launch_bundles_cli(
+    tmp_path: Path,
+) -> None:
+    from typer.testing import CliRunner
+
+    from stateset_agents.cli import app
+
+    out_dir = tmp_path / "study_kit"
+    res = CliRunner().invoke(
+        app,
+        [
+            "controlled-study",
+            "--output-dir",
+            str(out_dir),
+            "--export-bundles",
+            "--lora-rank",
+            "64",
+            "--learning-rate",
+            "1e-4",
+            "--group-size",
+            "8",
+            "--judge-model",
+            "claude-sonnet-4-6",
+            "--vllm-rollout-url",
+            "http://127.0.0.1:8000/v1",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.stdout)
+    assert data["controls"]["controls_verified"] is True
+    bundles = data["bundle"]["bundles"]
+    assert set(bundles.keys()) == {
+        "muse-spark-open",
+        "nemotron-3.5-super-vl",
+        "beam-1.0",
+        "glm5.3",
+        "inkling-2-small",
+    }
+    for key in ("muse-spark-open", "nemotron-3.5-super-vl", "beam-1.0", "glm5.3"):
+        assert Path(bundles[key]["fsdp_config_path"]).is_file()
+        sh_txt = Path(bundles[key]["launch_script_path"]).read_text(encoding="utf-8")
+        assert "--vllm-rollout-url http://127.0.0.1:8000/v1" in sh_txt
+        assert "claude-sonnet-4-6" in sh_txt
+    assert bundles["inkling-2-small"]["fsdp_config_path"] is None
+    master_sh = Path(data["bundle"]["master_launch_script"]).read_text(encoding="utf-8")
+    # Nemotron 3.5 Super VL sweep anchor is ordered first
+    assert master_sh.index("nemotron-3.5-super-vl") < master_sh.index("beam-1.0")
+    assert "inkling-2-small" in master_sh

@@ -76,6 +76,9 @@ stateset-agents frontier-rl --model beam-1.0 --export-bundle outputs/beam_cluste
 # Validate 5-model study controls, run ClientMatterSandbox Dr. GRPO smoke & export Appendix
 stateset-agents controlled-study --smoke --output-dir outputs/controlled_study
 
+# Export the complete 5-model controlled study cluster kit (all 5 launch bundles + run_all_5_models.sh)
+stateset-agents controlled-study --output-dir outputs/study_kit --export-bundles --judge-model claude-sonnet-4-6 --vllm-rollout-url http://127.0.0.1:8000/v1
+
 # Preview online Tinker RL (Inkling 2 Small, rank-64 CISPO + Dr. GRPO)
 stateset-agents tinker-rl --base-model thinkingmachines/Inkling-2-Small --lora-rank 64 --loss-fn cispo --dry-run
 
