@@ -6,8 +6,9 @@ Demonstrates:
 2. Hierarchical Issue-Group Binary Rubric Reward (zero explicit length penalty)
 3. Rank-64 LoRA + CISPO + Dr. GRPO (`dr_cispo`) optimization controls
 4. Nemotron 3.5 Super VL anchor hyperparameter sweep transferred to Muse Spark Open,
-   Beam 1.0, GLM-5.3 (River) and Inkling 2 Small (Tinker) on StateSet Sandboxes
-5. Exporting a SHA-256 study manifest and Markdown Training Configuration Appendix
+   Beam 1.0, GLM-5.3 (distributed FSDP+vLLM) and Inkling 2 Small (Tinker) on StateSet Sandboxes
+5. Running ControlledStudyRunner + exporting SHA-256 study manifest, Appendix A-D,
+   and per-model cluster launch bundles
 """
 
 from __future__ import annotations
@@ -16,12 +17,14 @@ import json
 from pathlib import Path
 
 from stateset_agents.training.controlled_study import (
+    ControlledModelRunPlan,
     ControlledStudyConfig,
+    ControlledStudyRunner,
+    ModelStudyOutcome,
     StudyModelSpec,
     SweepTrialResult,
     build_controlled_run_plans,
-    export_study_bundle,
-    run_anchor_hyperparameter_sweep,
+    export_study_launch_bundles,
     run_offline_sandbox_stack_smoke_sync,
 )
 
@@ -44,30 +47,55 @@ def _offline_sweep_evaluator(
     )
 
 
+def _offline_model_evaluator(plan: ControlledModelRunPlan) -> ModelStudyOutcome:
+    """Deterministic offline evaluation summary for the example script."""
+    base_scores = {
+        "Muse Spark Open": 0.88,
+        "Nemotron 3.5 Super VL": 0.85,
+        "Beam 1.0": 0.90,
+        "GLM-5.3": 0.86,
+        "Inkling 2 Small": 0.87,
+    }
+    score = base_scores.get(plan.model.display_name, 0.84)
+    return ModelStudyOutcome(
+        display_name=plan.model.display_name,
+        model_id=plan.model.model_id,
+        training_backend=plan.model.training_backend,
+        learning_rate=plan.optimization.learning_rate,
+        rollout_group_size=plan.optimization.rollout_group_size,
+        mean_reward=score,
+        criteria_pass_rate=score,
+        issue_group_pass_rate=round(score - 0.03, 4),
+        all_pass_rate=round(score - 0.10, 4),
+        mean_completion_tokens=410.0,
+        episodes_evaluated=len(plan.matter_ids) * plan.optimization.rollout_group_size,
+    )
+
+
 def main() -> None:
     cfg = ControlledStudyConfig()
-    selection = run_anchor_hyperparameter_sweep(cfg, _offline_sweep_evaluator)
-    plans = build_controlled_run_plans(cfg, selection)
-    smoke = run_offline_sandbox_stack_smoke_sync(cfg)
-
     out_dir = Path("outputs/controlled_legal_rl_stack")
-    bundle = export_study_bundle(out_dir, cfg, plans, selection=selection)
+    study = ControlledStudyRunner(cfg).run(
+        sweep_evaluator=_offline_sweep_evaluator,
+        model_runner=_offline_model_evaluator,
+        output_dir=out_dir,
+    )
+    smoke = run_offline_sandbox_stack_smoke_sync(cfg)
+    plans = build_controlled_run_plans(cfg)
+    cluster_kit = export_study_launch_bundles(out_dir / "cluster_kit", cfg, plans)
 
     print("=== Controlled Multi-Model RL Stack Smoke ===")
     print(
         json.dumps(
             {
-                "anchor_sweep_winner": {
-                    "anchor_model": selection.anchor_model,
-                    "learning_rate": selection.selected_learning_rate,
-                    "rollout_group_size": selection.selected_rollout_group_size,
-                    "validation_reward": selection.selected_validation_reward,
-                },
+                "anchor_sweep_winner": study["sweep_selection"],
+                "leaderboard_top": study["leaderboard"][0],
                 "sandbox_smoke": {
                     "strong_beats_partial": smoke["strong_beats_partial"],
                     "group_advantages": smoke["group_advantages"],
                 },
-                "bundle": bundle,
+                "master_launch_script": cluster_kit["master_launch_script"],
+                "results_path": study["results_path"],
             },
             indent=2,
         )

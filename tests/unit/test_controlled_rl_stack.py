@@ -1676,3 +1676,222 @@ def test_controlled_study_export_all_5_model_launch_bundles_cli(
     # Nemotron 3.5 Super VL sweep anchor is ordered first
     assert master_sh.index("nemotron-3.5-super-vl") < master_sh.index("beam-1.0")
     assert "inkling-2-small" in master_sh
+
+
+def test_frontier_rl_runner_real_lora_dr_cispo_training_muse_spark_and_glm53(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import torch
+    import torch.nn as nn
+    import transformers
+
+    from stateset_agents.training.frontier_rl import (
+        FrontierRLConfig,
+        FrontierRLRunner,
+        FrontierRolloutSample,
+    )
+
+    torch.manual_seed(19)
+    vocab, dim = 24, 16
+
+    class _MuseLangBackbone(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = nn.Embedding(vocab, dim)
+            layer = nn.Module()
+            attn = nn.Module()
+            attn.q_proj = nn.Linear(dim, dim, bias=False)
+            attn.k_proj = nn.Linear(dim, dim, bias=False)
+            attn.v_proj = nn.Linear(dim, dim, bias=False)
+            attn.o_proj = nn.Linear(dim, dim, bias=False)
+            experts = nn.ModuleList([nn.Linear(dim, dim, bias=False)])
+            layer.self_attn = attn
+            layer.experts = experts
+            self.layers = nn.ModuleList([layer])
+
+        def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+            h = self.embed(input_ids)
+            a = self.layers[0].self_attn
+            e = self.layers[0].experts[0](h)
+            return h + a.o_proj(a.q_proj(h) + a.k_proj(h) + a.v_proj(h)) + 0.1 * e
+
+    class _FakeMuseSpark(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = nn.Module()
+            self.model.language_model = _MuseLangBackbone()
+            self.model.vision_encoder = nn.Module()
+            self.model.vision_encoder.q_proj = nn.Linear(dim, dim, bias=False)
+            self.model.audio_encoder = nn.Module()
+            self.model.audio_encoder.q_proj = nn.Linear(dim, dim, bias=False)
+            self.lm_head = nn.Linear(dim, vocab, bias=False)
+
+        def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+            return self.lm_head(self.model.language_model(input_ids))
+
+    class _GlmBackbone(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = nn.Embedding(vocab, dim)
+            layer = nn.Module()
+            attn = nn.Module()
+            attn.q_a_proj = nn.Linear(dim, dim, bias=False)
+            attn.q_b_proj = nn.Linear(dim, dim, bias=False)
+            attn.kv_a_proj_with_mqa = nn.Linear(dim, dim, bias=False)
+            attn.kv_b_proj = nn.Linear(dim, dim, bias=False)
+            attn.o_proj = nn.Linear(dim, dim, bias=False)
+            mlp = nn.Module()
+            mlp.experts = nn.ModuleList([nn.Linear(dim, dim, bias=False)])
+            layer.self_attn = attn
+            layer.mlp = mlp
+            self.layers = nn.ModuleList([layer])
+
+        def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+            h = self.embed(input_ids)
+            a = self.layers[0].self_attn
+            q = a.q_b_proj(a.q_a_proj(h))
+            kv = a.kv_b_proj(a.kv_a_proj_with_mqa(h))
+            e = self.layers[0].mlp.experts[0](h)
+            return h + a.o_proj(q + kv) + 0.1 * e
+
+    class _FakeGlm53(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = _GlmBackbone()
+            self.lm_head = nn.Linear(dim, vocab, bias=False)
+
+        def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+            return self.lm_head(self.model(input_ids))
+
+    def _rollout(
+        m: Any, tok: Any, sb: ClientMatterSandbox, r_idx: int, g_idx: int
+    ) -> FrontierRolloutSample:
+        del tok, r_idx
+        seq = [1, 2, 3, 4, 5, 6] if g_idx % 2 == 0 else [1, 2, 7, 8, 9, 10]
+        draft = (
+            "Master Lease Section 12.2 deems a merger an assignment requiring consent, "
+            "but First Amendment Section 3 creates a Permitted Transfer carve-out because "
+            "Vertex ($62M) exceeds $50M net worth. Deliver written notice and certified "
+            "financial statements 15 days prior to closing with the $1,500 fee (Section 4). "
+            "Section 18.1 grants a 15 business days cure period; per Harborview counsel "
+            "October 2026 email, send notice immediately."
+            if g_idx % 2 == 0
+            else "Consent required."
+        )
+        sb.call_tool("draft_work_product", {"content": draft})
+        sb.call_tool("signal_complete", {})
+        with torch.no_grad():
+            t = torch.tensor([seq], dtype=torch.long)
+            lp = (
+                torch.log_softmax(m(t)[:, :-1, :].float(), dim=-1)
+                .gather(-1, t[:, 1:].unsqueeze(-1))
+                .squeeze(-1)[0]
+                .tolist()
+            )
+        return FrontierRolloutSample(
+            input_ids=seq,
+            response_mask=[0, 0, 1, 1, 1, 1],
+            old_logprobs=[float(x) for x in lp],
+            deliverable_text=draft,
+        )
+
+    task = default_client_matter_tasks()[0]
+
+    # 1. Muse Spark Open: language attention LoRA trains; vision, audio & MoE experts frozen
+    muse_model = _FakeMuseSpark()
+    vis_before = muse_model.model.vision_encoder.q_proj.weight.detach().clone()
+    aud_before = muse_model.model.audio_encoder.q_proj.weight.detach().clone()
+    exp_before = (
+        muse_model.model.language_model.layers[0].experts[0].weight.detach().clone()
+    )
+    muse_res = FrontierRLRunner(
+        FrontierRLConfig(
+            model="muse-spark-open",
+            objective="dr_cispo",
+            lora_rank=64,
+            learning_rate=2e-2,
+            rollout_group_size=4,
+            max_completion_length=16,
+        ),
+        model=muse_model,
+        rollout_fn=_rollout,
+    ).train_client_matters([task], rounds=1, output_dir=tmp_path / "muse_rl")
+    assert muse_res.matched_module_count == 4
+    assert muse_res.rounds[0].optimizer_steps == 1
+    assert muse_res.rounds[0].kernel_backend in {"torch_chunked", "triton_cuda"}
+    assert torch.equal(
+        muse_model.model.vision_encoder.q_proj.weight.detach(), vis_before
+    )
+    assert torch.equal(
+        muse_model.model.audio_encoder.q_proj.weight.detach(), aud_before
+    )
+    assert torch.equal(
+        muse_model.model.language_model.layers[0].experts[0].weight.detach(), exp_before
+    )
+
+    # 2. GLM-5.3: sparse attention LoRA trains; MoE experts frozen
+    glm_model = _FakeGlm53()
+    glm_exp_before = glm_model.model.layers[0].mlp.experts[0].weight.detach().clone()
+    glm_res = FrontierRLRunner(
+        FrontierRLConfig(
+            model="glm5.3",
+            objective="dr_cispo",
+            lora_rank=64,
+            learning_rate=2e-2,
+            rollout_group_size=4,
+            max_completion_length=16,
+        ),
+        model=glm_model,
+        rollout_fn=_rollout,
+    ).train_client_matters([task], rounds=1, output_dir=tmp_path / "glm_rl")
+    assert glm_res.matched_module_count == 5
+    assert glm_res.rounds[0].optimizer_steps == 1
+    assert glm_res.rounds[0].kernel_backend in {"torch_chunked", "triton_cuda"}
+    assert torch.equal(
+        glm_model.model.layers[0].mlp.experts[0].weight.detach(), glm_exp_before
+    )
+
+    # 3. GLM-5.3 HF loader enforces FineGrainedFP8Config(dequantize=True) fail-closed
+    seen_load_kwargs: dict[str, Any] = {}
+
+    class _FakeFP8Cfg:
+        def __init__(self, *, dequantize: bool) -> None:
+            self.dequantize = dequantize
+
+    class _FakeTok:
+        pad_token_id = 0
+        eos_token_id = 0
+
+    class _FakeGlmLoader:
+        @staticmethod
+        def from_pretrained(model_id: str, **kwargs: Any) -> Any:
+            seen_load_kwargs["model_id"] = model_id
+            seen_load_kwargs.update(kwargs)
+            return _FakeGlm53()
+
+    monkeypatch.setattr(
+        transformers, "FineGrainedFP8Config", _FakeFP8Cfg, raising=False
+    )
+    monkeypatch.setattr(
+        transformers, "GlmMoeDsaForCausalLM", _FakeGlmLoader, raising=False
+    )
+    monkeypatch.setattr(
+        transformers.AutoTokenizer,
+        "from_pretrained",
+        staticmethod(lambda *a, **kw: _FakeTok()),
+    )
+    glm_loader_runner = FrontierRLRunner(
+        FrontierRLConfig(model="glm5.3", lora_rank=64, rollout_group_size=2),
+        rollout_fn=_rollout,
+    )
+    _, _, info = glm_loader_runner._ensure_model_and_tokenizer()
+    assert seen_load_kwargs["model_id"] == "zai-org/GLM-5.3"
+    assert seen_load_kwargs["quantization_config"].dequantize is True
+    assert info["matched_module_count"] == 5
+
+    # Missing FineGrainedFP8Config fails closed instead of silently loading raw FP8
+    monkeypatch.delattr(transformers, "FineGrainedFP8Config", raising=False)
+    with pytest.raises(RuntimeError, match="FineGrainedFP8Config"):
+        FrontierRLRunner(
+            FrontierRLConfig(model="glm5.3", lora_rank=64, rollout_group_size=2)
+        )._ensure_model_and_tokenizer()

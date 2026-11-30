@@ -519,16 +519,29 @@ def _resolve_chunked_parts(model: Any) -> tuple[Any, Any, Any | None] | None:
     """Resolve ``(backbone, lm_head_weight, lm_head_bias)`` including VL wrappers."""
     from stateset_agents.training.chunked_rl_loss import extract_lm_head_and_backbone
 
-    parts = extract_lm_head_and_backbone(model)
-    if parts is not None:
-        return parts
     target = model
     if hasattr(target, "base_model") and hasattr(target.base_model, "model"):
         target = target.base_model.model
+    # Muse Spark Open layout: target.model.language_model + target.lm_head
+    inner_model = getattr(target, "model", None)
+    nested_lang = (
+        getattr(inner_model, "language_model", None)
+        if inner_model is not None
+        else None
+    )
+    if nested_lang is not None:
+        lm_head = getattr(target, "lm_head", None) or getattr(
+            nested_lang, "lm_head", None
+        )
+        if lm_head is not None and hasattr(lm_head, "weight"):
+            return (nested_lang, lm_head.weight, getattr(lm_head, "bias", None))
+    # Nemotron VL layout: target.language_model.{model, lm_head}
     lang = getattr(target, "language_model", None)
     if lang is not None:
-        return extract_lm_head_and_backbone(lang)
-    return None
+        lang_parts = extract_lm_head_and_backbone(lang)
+        if lang_parts is not None:
+            return lang_parts
+    return extract_lm_head_and_backbone(model)
 
 
 def _encode_chat_prompt(tokenizer: Any, messages: list[dict[str, str]]) -> list[int]:
@@ -624,6 +637,15 @@ class FrontierRLRunner:
             }
             if self.model_path_override is None:
                 load_kwargs["revision"] = spec.revision
+                if spec.dequantize_fp8_to_bf16:
+                    fp8_cfg_cls = getattr(transformers, "FineGrainedFP8Config", None)
+                    if fp8_cfg_cls is None:
+                        raise RuntimeError(
+                            f"{spec.display_name} ({spec.model_id}) is an FP8 checkpoint "
+                            "requiring transformers.FineGrainedFP8Config(dequantize=True); "
+                            "upgrade transformers before running RL."
+                        )
+                    load_kwargs["quantization_config"] = fp8_cfg_cls(dequantize=True)
             if torch.cuda.is_available():
                 load_kwargs["torch_dtype"] = torch.bfloat16
                 load_kwargs["device_map"] = "auto"
@@ -640,11 +662,20 @@ class FrontierRLRunner:
                 "MuseSparkForConditionalGeneration",
                 "NemotronH_Omni_Reasoning_V3",
             }
-            auto_cls = (
-                getattr(transformers, "AutoModelForImageTextToText", None)
-                if is_vl
+            explicit_cls = (
+                getattr(transformers, spec.architecture, None)
+                if self.model_path_override is None
                 else None
-            ) or transformers.AutoModelForCausalLM
+            )
+            auto_cls = (
+                explicit_cls
+                or (
+                    getattr(transformers, "AutoModelForImageTextToText", None)
+                    if is_vl
+                    else None
+                )
+                or transformers.AutoModelForCausalLM
+            )
             self._model = auto_cls.from_pretrained(model_id, **load_kwargs)
 
         model = self._model
