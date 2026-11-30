@@ -693,3 +693,110 @@ def test_tinker_online_rl_runner_and_executor_cispo_dr_grpo(tmp_path: Path) -> N
     assert ex.status(handle) is JobStatus.SUCCEEDED
     assert calls["forward_backward"][-1][1] == "cispo"
     assert calls["forward_backward"][-1][2] == {"eps_max": 6.0}
+
+
+def test_frontier_rl_controlled_study_and_tinker_rl_cli_commands(
+    tmp_path: Path,
+) -> None:
+    from typer.testing import CliRunner
+
+    from stateset_agents.cli import app
+
+    runner = CliRunner()
+
+    # 1. frontier-rl --list returns all 5 audited frontier RL models
+    list_res = runner.invoke(app, ["frontier-rl", "--list"])
+    assert list_res.exit_code == 0, list_res.output
+    listed = json.loads(list_res.stdout)
+    assert len(listed) == 5
+    assert {row["key"] for row in listed} == {
+        "muse-spark-open",
+        "nemotron-3.5-super-vl",
+        "beam-1.0",
+        "glm5.3",
+        "inkling-2-small",
+    }
+
+    # 2. frontier-rl --model beam-1.0 --write-config writes rank-64 dr_cispo preview
+    cfg_path = tmp_path / "beam_rl.json"
+    beam_res = runner.invoke(
+        app,
+        [
+            "frontier-rl",
+            "--model",
+            "beam-1.0",
+            "--lora-rank",
+            "64",
+            "--objective",
+            "dr_cispo",
+            "--write-config",
+            str(cfg_path),
+        ],
+    )
+    assert beam_res.exit_code == 0, beam_res.output
+    written = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert written["model"]["model_id"] == "reflection/Beam-1.0-501B-A23B"
+    assert written["lora"]["rank"] == 64
+
+    # River rank-cap guard fails closed from CLI
+    bad_river = runner.invoke(
+        app,
+        [
+            "frontier-rl",
+            "--model",
+            "beam-1.0",
+            "--backend",
+            "river",
+            "--lora-rank",
+            "64",
+        ],
+    )
+    assert bad_river.exit_code != 0
+    assert "32" in bad_river.output
+
+    # 3. controlled-study --smoke --output-dir exports SHA-256 manifest + Appendix
+    study_dir = tmp_path / "study_out"
+    study_res = runner.invoke(
+        app,
+        ["controlled-study", "--smoke", "--output-dir", str(study_dir)],
+    )
+    assert study_res.exit_code == 0, study_res.output
+    study_payload = json.loads(study_res.stdout)
+    assert study_payload["controls"]["controls_verified"] is True
+    assert study_payload["sandbox_smoke"]["strong_beats_partial"] is True
+    assert (study_dir / "study_manifest.json").is_file()
+    assert (study_dir / "appendix_training_config.md").is_file()
+
+    # 4. tinker-rl --dry-run previews Inkling 2 Small rank-64 CISPO + Dr. GRPO config
+    tinker_res = runner.invoke(
+        app,
+        [
+            "tinker-rl",
+            "--base-model",
+            "thinkingmachines/Inkling-2-Small",
+            "--lora-rank",
+            "64",
+            "--loss-fn",
+            "cispo",
+            "--dry-run",
+        ],
+    )
+    assert tinker_res.exit_code == 0, tinker_res.output
+    tinker_payload = json.loads(tinker_res.stdout)
+    assert tinker_payload["dry_run"] is True
+    assert tinker_payload["config"]["lora_rank"] == 64
+    assert tinker_payload["loss_fn_config"]["eps_max"] == 6.0
+
+    # 5. CLI commands keep zero eager torch/transformers/peft imports
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from stateset_agents.cli import app; from typer.testing import CliRunner; "
+            "r=CliRunner().invoke(app,['frontier-rl','--list']); assert r.exit_code==0; "
+            "assert not {'torch','transformers','peft','tinker'} & set(sys.modules)",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr

@@ -76,3 +76,200 @@ def frontier_sft(
         typer.echo(json.dumps(report, indent=2))
     except (ValueError, RuntimeError, OSError) as exc:
         raise typer.BadParameter(str(exc)) from exc
+
+
+@app.command("frontier-rl")
+def frontier_rl(
+    model: str | None = typer.Option(
+        None,
+        "--model",
+        help="Frontier RL model key, display name, or HF ID (omit or use --list to list all 5).",
+    ),
+    backend: str | None = typer.Option(
+        None,
+        "--backend",
+        help="Training backend override (distributed_fsdp_vllm, tinker, river, runpod).",
+    ),
+    objective: str = typer.Option(
+        "dr_cispo",
+        "--objective",
+        help="RL objective preset (dr_cispo, cispo, dr_grpo, gspo, dapo, grpo).",
+    ),
+    lora_rank: int = typer.Option(64, "--lora-rank", min=1, max=256),
+    lora_alpha: int = typer.Option(128, "--lora-alpha", min=1),
+    learning_rate: float = typer.Option(1e-4, "--learning-rate"),
+    group_size: int = typer.Option(8, "--group-size", min=2),
+    max_completion_length: int = typer.Option(4096, "--max-completion-length", min=1),
+    sandbox_domain: str = typer.Option("client_matter", "--sandbox-domain"),
+    write_config: Path | None = typer.Option(
+        None, "--write-config", help="Write validated RL preview JSON to a file."
+    ),
+    list_models: bool = typer.Option(
+        False, "--list", help="List all 5 audited frontier RL models and exit."
+    ),
+) -> None:
+    """Preview or export validated rank-64 Dr. GRPO + CISPO RL plans for frontier models."""
+    from stateset_agents.training.frontier_rl import (
+        FRONTIER_RL_MODELS,
+        FrontierRLConfig,
+        describe_frontier_rl,
+    )
+
+    try:
+        if list_models or model is None:
+            typer.echo(
+                json.dumps(
+                    [spec.to_dict() for spec in FRONTIER_RL_MODELS.values()], indent=2
+                )
+            )
+            return
+        cfg = FrontierRLConfig(
+            model=model,
+            backend=backend,
+            objective=objective,
+            lora_rank=lora_rank,
+            lora_alpha=lora_alpha,
+            learning_rate=learning_rate,
+            rollout_group_size=group_size,
+            max_completion_length=max_completion_length,
+            sandbox_domain=sandbox_domain,
+        )
+        preview = describe_frontier_rl(cfg)
+        if write_config is not None:
+            write_config.parent.mkdir(parents=True, exist_ok=True)
+            write_config.write_text(
+                json.dumps(preview, indent=2) + "\n", encoding="utf-8"
+            )
+            typer.echo(str(write_config))
+            return
+        typer.echo(json.dumps(preview, indent=2))
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+@app.command("controlled-study")
+def controlled_study(
+    output_dir: Path | None = typer.Option(
+        None,
+        "--output-dir",
+        help="Optional directory to write study_manifest.json and appendix_training_config.md.",
+    ),
+    primary_backend: str = typer.Option(
+        "distributed_fsdp_vllm",
+        "--primary-backend",
+        help="Backend for Muse Spark Open, Nemotron 3.5 Super VL, Beam 1.0, and GLM-5.3.",
+    ),
+    pre_release_backend: str = typer.Option(
+        "tinker",
+        "--pre-release-backend",
+        help="Backend for Inkling 2 Small (supports fine-tuning prior to weight release).",
+    ),
+    lora_rank: int = typer.Option(64, "--lora-rank", min=1, max=256),
+    learning_rate: float = typer.Option(1e-4, "--learning-rate"),
+    group_size: int = typer.Option(8, "--group-size", min=2),
+    smoke: bool = typer.Option(
+        False,
+        "--smoke",
+        help="Run offline closed-universe ClientMatterSandbox Dr. GRPO smoke rollouts.",
+    ),
+) -> None:
+    """Validate the 5-model controlled RL study controls and export its Appendix bundle."""
+    from stateset_agents.training.controlled_study import (
+        ControlledStudyConfig,
+        OptimizationStackConfig,
+        build_controlled_run_plans,
+        default_frontier_study_models,
+        export_study_bundle,
+        run_offline_sandbox_stack_smoke_sync,
+        validate_study_controls,
+    )
+
+    try:
+        cfg = ControlledStudyConfig(
+            models=default_frontier_study_models(
+                primary_training_backend=primary_backend,
+                pre_release_backend=pre_release_backend,
+            ),
+            optimization=OptimizationStackConfig(
+                lora_rank=lora_rank,
+                lora_alpha=lora_rank * 2,
+                learning_rate=learning_rate,
+                rollout_group_size=group_size,
+            ),
+        )
+        plans = build_controlled_run_plans(cfg)
+        controls = validate_study_controls(plans)
+        payload: dict[str, object] = {
+            "study_name": cfg.study_name,
+            "controls": controls,
+            "models": [p.model.to_dict() for p in plans],
+        }
+        if smoke:
+            payload["sandbox_smoke"] = run_offline_sandbox_stack_smoke_sync(cfg)
+        if output_dir is not None:
+            payload["bundle"] = export_study_bundle(output_dir, cfg, plans)
+        typer.echo(json.dumps(payload, indent=2))
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+@app.command("tinker-rl")
+def tinker_rl(
+    base_model: str = typer.Option(
+        "thinkingmachines/Inkling-2-Small",
+        "--base-model",
+        help="Tinker base model ID (default: thinkingmachines/Inkling-2-Small).",
+    ),
+    lora_rank: int = typer.Option(64, "--lora-rank", min=1, max=256),
+    learning_rate: float = typer.Option(1e-4, "--learning-rate"),
+    group_size: int = typer.Option(8, "--group-size", min=2),
+    rounds: int = typer.Option(4, "--rounds", min=1),
+    max_tokens: int = typer.Option(1024, "--max-tokens", min=1),
+    max_steps: int = typer.Option(12, "--max-steps", min=1),
+    loss_fn: str = typer.Option(
+        "cispo", "--loss-fn", help="Tinker RL loss (cispo, importance_sampling, ppo)."
+    ),
+    output_dir: Path = typer.Option(
+        Path("outputs/tinker_rl"),
+        "--output-dir",
+        help="Directory for tinker_checkpoint.json and round metrics.",
+    ),
+    dry_run: bool = typer.Option(
+        True,
+        "--dry-run/--no-dry-run",
+        help="Preview validated config (default) or execute live TinkerRLRunner.",
+    ),
+) -> None:
+    """Preview or execute online Tinker RL (Inkling 2 Small, r=64 CISPO + Dr. GRPO)."""
+    from stateset_agents.remote.tinker_rl import TinkerRLConfig, TinkerRLRunner
+
+    try:
+        cfg = TinkerRLConfig(
+            base_model=base_model,
+            lora_rank=lora_rank,
+            learning_rate=learning_rate,
+            rollout_group_size=group_size,
+            rounds=rounds,
+            max_tokens=max_tokens,
+            max_steps=max_steps,
+            loss_fn=loss_fn,
+        )
+        if dry_run:
+            typer.echo(
+                json.dumps(
+                    {
+                        "dry_run": True,
+                        "provider": "tinker",
+                        "rollout_backend": "stateset_sandboxes",
+                        "config": cfg.to_dict(),
+                        "loss_fn_config": cfg.loss_fn_config(),
+                    },
+                    indent=2,
+                )
+            )
+            return
+        runner = TinkerRLRunner(cfg)
+        result = runner.train_client_matters(output_dir=output_dir)
+        typer.echo(json.dumps(result.to_dict(), indent=2))
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from exc

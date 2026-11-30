@@ -1,11 +1,11 @@
 # Controlled Multi-Model Closed-Universe RL Stack
 
 This guide documents the complete fine-tuning & controlled closed-universe legal/enterprise RL stack built into `stateset-agents`:
-- **Environments:** [client_matter_sandbox.py](file:///home/dom/stateset-agents/stateset_agents/core/client_matter_sandbox.py) (7th domain in `MultiDomainSandboxPool` and `river_mcp_sandbox_factory`)
-- **Reward:** [rubric_reward.py](file:///home/dom/stateset-agents/stateset_agents/rewards/rubric_reward.py) (`HierarchicalRubricReward`, `LLMRubricJudge`, `DeterministicRubricJudge`, enforced `length_penalty = 0.0`)
-- **Optimization:** Rank-64 LoRA + **`dr_cispo`** (`CISPO` per-token clipped importance weights + `Dr. GRPO` unscaled group-mean advantage & constant-length token-sum loss normalization) in [objectives.py](file:///home/dom/stateset-agents/stateset_agents/training/objectives.py), [chunked_rl_loss.py](file:///home/dom/stateset-agents/stateset_agents/training/chunked_rl_loss.py), and [river_rl.py](file:///home/dom/stateset-agents/stateset_agents/remote/river_rl.py)
-- **5-Model Frontier Fine-Tuning (SFT + RL):** [frontier_rl.py](file:///home/dom/stateset-agents/stateset_agents/training/frontier_rl.py), [frontier_models.py](file:///home/dom/stateset-agents/stateset_agents/core/frontier_models.py), [muse_spark.py](file:///home/dom/stateset-agents/stateset_agents/training/muse_spark.py), [nemotron_vl.py](file:///home/dom/stateset-agents/stateset_agents/training/nemotron_vl.py), [tinker.py](file:///home/dom/stateset-agents/stateset_agents/remote/tinker.py), and [tinker_rl.py](file:///home/dom/stateset-agents/stateset_agents/remote/tinker_rl.py)
-- **Controlled Study, Sweep & Appendix:** [controlled_study.py](file:///home/dom/stateset-agents/stateset_agents/training/controlled_study.py)
+- **Environments:** [client_matter_sandbox.py](../stateset_agents/core/client_matter_sandbox.py) (7th domain in `MultiDomainSandboxPool` and `river_mcp_sandbox_factory`)
+- **Reward:** [rubric_reward.py](../stateset_agents/rewards/rubric_reward.py) (`HierarchicalRubricReward`, `LLMRubricJudge`, `DeterministicRubricJudge`, enforced `length_penalty = 0.0`)
+- **Optimization:** Rank-64 LoRA + **`dr_cispo`** (`CISPO` per-token clipped importance weights + `Dr. GRPO` unscaled group-mean advantage & constant-length token-sum loss normalization) in [objectives.py](../stateset_agents/training/objectives.py), [chunked_rl_loss.py](../stateset_agents/training/chunked_rl_loss.py), and [river_rl.py](../stateset_agents/remote/river_rl.py)
+- **5-Model Frontier Fine-Tuning (SFT + RL):** [frontier_rl.py](../stateset_agents/training/frontier_rl.py), [frontier_models.py](../stateset_agents/core/frontier_models.py), [muse_spark.py](../stateset_agents/training/muse_spark.py), [nemotron_vl.py](../stateset_agents/training/nemotron_vl.py), [tinker.py](../stateset_agents/remote/tinker.py), and [tinker_rl.py](../stateset_agents/remote/tinker_rl.py)
+- **Controlled Study, Sweep & Appendix:** [controlled_study.py](../stateset_agents/training/controlled_study.py)
 
 ## 1. Environments — Closed-Universe Client Matter Sandboxes
 
@@ -58,6 +58,18 @@ All five models execute rollouts inside **StateSet Sandboxes** under the `lab_de
 ## Quickstart
 
 ```bash
+# Inspect all 5 audited frontier RL models (zero Torch import)
+stateset-agents frontier-rl --list
+
+# Preview a rank-64 dr_cispo RL blueprint (distributed FSDP+vLLM or Tinker)
+stateset-agents frontier-rl --model beam-1.0 --lora-rank 64 --backend distributed_fsdp_vllm
+
+# Validate 5-model study controls, run ClientMatterSandbox Dr. GRPO smoke & export Appendix
+stateset-agents controlled-study --smoke --output-dir outputs/controlled_study
+
+# Preview online Tinker RL (Inkling 2 Small, rank-64 CISPO + Dr. GRPO)
+stateset-agents tinker-rl --base-model thinkingmachines/Inkling-2-Small --lora-rank 64 --loss-fn cispo --dry-run
+
 # Run offline controlled study, Nemotron 3.5 Super VL sweep, ClientMatterSandbox rollouts & Appendix export
 python examples/controlled_legal_rl_stack.py
 

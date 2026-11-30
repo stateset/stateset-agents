@@ -2222,3 +2222,29 @@ stateset-agents river-deployments --deployment-id dep_123 --usage
 stateset-agents river-deployments --deployment-id dep_123 --scale-unified 2
 stateset-agents river-deployments --deployment-id dep_123 --delete
 ```
+
+### `stateset-agents frontier-rl`
+
+List or export validated rank-64 `dr_cispo` RL configurations for the 5 frontier study models (`muse-spark-open`, `nemotron-3.5-super-vl`, `beam-1.0`, `glm5.3`, `inkling-2-small`), enforcing River's `MAX_LORA_RANK = 32` cap and ModelOpt NVFP4 Tinker routing fail-closed.
+
+```bash
+stateset-agents frontier-rl --list
+stateset-agents frontier-rl --model beam-1.0 --lora-rank 64 --objective dr_cispo
+stateset-agents frontier-rl --model nemotron-3.5-super-vl --write-config outputs/nemo_rl.json
+```
+
+### `stateset-agents controlled-study`
+
+Validate the 5-model controlled closed-universe RL study (`ClientMatterSandbox` + `HierarchicalRubricReward` with zero length penalty + `dr_cispo` + StateSet Sandboxes), optionally run offline Dr. GRPO smoke rollouts, and export a SHA-256 `study_manifest.json` + Markdown Appendix.
+
+```bash
+stateset-agents controlled-study --smoke --output-dir outputs/controlled_study
+```
+
+### `stateset-agents tinker-rl`
+
+Preview (`--dry-run`, default) or run online Thinking Machines Tinker RL (`TinkerRLRunner`) with rank-64 LoRA, `cispo` per-token clipped importance weights, and Dr. GRPO normalization against StateSet `ClientMatterSandbox` workspaces for `thinkingmachines/Inkling-2-Small`.
+
+```bash
+stateset-agents tinker-rl --base-model thinkingmachines/Inkling-2-Small --lora-rank 64 --loss-fn cispo --dry-run
+```
