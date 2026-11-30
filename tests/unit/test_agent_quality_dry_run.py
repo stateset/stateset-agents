@@ -51,13 +51,16 @@ from benchmarks.agent_quality_upstream import (
     load_pins,
     verify_manifest,
 )
-from benchmarks.run_agent_quality_matrix import AgentQualityRunnerError, load_manifest
-from benchmarks.run_agent_quality_matrix import main as matrix_main
 from benchmarks.run_agent_quality_matrix import (
+    AgentQualityRunnerError,
+    load_manifest,
+    main,
     validate_budget,
     validate_execution_ready,
 )
 from stateset_agents import __version__ as PACKAGE_VERSION
+
+matrix_main = main
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "tests" / "fixtures" / "agent_quality"

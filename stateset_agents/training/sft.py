@@ -37,9 +37,9 @@ from typing import Any
 
 from stateset_agents.core.chat_masking import assistant_token_mask
 from stateset_agents.core.lora_targets import (
-    NON_TEXT_STACK_MARKERS as _NON_TEXT_STACK_MARKERS,
+    NON_TEXT_STACK_MARKERS,
+    text_lora_targets,
 )
-from stateset_agents.core.lora_targets import text_lora_targets
 from stateset_agents.core.model_presets import PRESETS
 from stateset_agents.core.transformers_compat import generation_compat_kwargs
 from stateset_agents.training.lineage import (
@@ -49,6 +49,7 @@ from stateset_agents.training.lineage import (
 )
 
 logger = logging.getLogger("sft_from_curated")
+_NON_TEXT_STACK_MARKERS = NON_TEXT_STACK_MARKERS
 
 
 def _package_version() -> str | None:

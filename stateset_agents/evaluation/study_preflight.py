@@ -17,9 +17,11 @@ from stateset_agents.evaluation.agent_runs import content_hash
 from stateset_agents.evaluation.agent_study import StudyConfig, build_plan
 from stateset_agents.remote.river_rl import exclusive_run
 from stateset_agents.remote.river_runtime import (
-    inspect_native_runtime as _runtime_checks,
+    inspect_native_runtime,
+    native_runtime_issues,
 )
-from stateset_agents.remote.river_runtime import native_runtime_issues
+
+_runtime_checks = inspect_native_runtime
 
 
 def _load_plan(directory: Path) -> tuple[dict[str, Any], StudyConfig]:
