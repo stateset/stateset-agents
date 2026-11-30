@@ -1217,3 +1217,348 @@ def test_controlled_frontier_rl_colab_notebook_cells_execute_cleanly(
     assert Path(ns["bundle"]["appendix_path"]).is_file()
     assert ns["tinker_cfg"].lora_rank == 64
     assert ns["tinker_cfg"].loss_fn == "cispo"
+
+
+def test_create_llm_rubric_judge_anthropic_openai_vllm_and_security_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from stateset_agents.rewards.rubric_reward import (
+        RubricCriterion,
+        create_llm_rubric_judge,
+    )
+
+    criterion = RubricCriterion(
+        criterion_id="c1",
+        issue_group="consent",
+        description="States landlord consent is not required under the 2024 amendment.",
+    )
+
+    # 1. Anthropic Messages API transport + T=0.0 + fail-closed JSON parse
+    anthropic_calls: list[tuple[str, dict[str, str], dict[str, Any]]] = []
+
+    async def _fake_anthropic(
+        url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float
+    ) -> dict[str, Any]:
+        del timeout
+        anthropic_calls.append((url, headers, payload))
+        return {
+            "content": [
+                {
+                    "type": "text",
+                    "text": '{"passed": true, "rationale": "Cites 2024 amendment."}',
+                }
+            ]
+        }
+
+    anth_judge = create_llm_rubric_judge(
+        "claude-sonnet-4-6",
+        api_key="test-anth-key",
+        transport_fn=_fake_anthropic,
+    )
+    verdicts = asyncio.run(
+        anth_judge.evaluate_criteria(
+            [criterion], "No consent required per 2024 amendment."
+        )
+    )
+    assert verdicts[0].passed is True
+    assert anthropic_calls[0][0] == "https://api.anthropic.com/v1/messages"
+    assert anthropic_calls[0][1]["x-api-key"] == "test-anth-key"
+    assert anthropic_calls[0][2]["temperature"] == 0.0
+
+    # 2. OpenAI Chat Completions API transport
+    openai_calls: list[tuple[str, dict[str, str], dict[str, Any]]] = []
+
+    def _fake_openai(
+        url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float
+    ) -> dict[str, Any]:
+        del timeout
+        openai_calls.append((url, headers, payload))
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": '{"passed": false, "rationale": "Missing amendment."}'
+                    }
+                }
+            ]
+        }
+
+    oa_judge = create_llm_rubric_judge(
+        "gpt-4.1",
+        api_key="test-oa-key",
+        transport_fn=_fake_openai,
+    )
+    oa_verdicts = asyncio.run(
+        oa_judge.evaluate_criteria([criterion], "Consent needed.")
+    )
+    assert oa_verdicts[0].passed is False
+    assert openai_calls[0][0] == "https://api.openai.com/v1/chat/completions"
+    assert openai_calls[0][1]["authorization"] == "Bearer test-oa-key"
+    assert openai_calls[0][2]["response_format"] == {"type": "json_object"}
+
+    # 3. Localhost vLLM OpenAI-compatible endpoint works without API key
+    vllm_judge = create_llm_rubric_judge(
+        "Qwen/Qwen3-32B",
+        base_url="http://127.0.0.1:8000/v1",
+        transport_fn=_fake_openai,
+    )
+    assert vllm_judge.judge_model == "Qwen/Qwen3-32B"
+
+    # 4. Security guards: reject remote plaintext HTTP and missing remote API key
+    with pytest.raises(ValueError, match="Plaintext http://"):
+        create_llm_rubric_judge(
+            "Qwen/Qwen3-32B", base_url="http://remote.example.com/v1"
+        )
+
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    with pytest.raises(ValueError, match="ANTHROPIC_API_KEY"):
+        create_llm_rubric_judge("claude-sonnet-4-6")
+
+
+def test_frontier_rl_runner_multi_epoch_async_cispo_and_launch_bundle_export(
+    tmp_path: Path,
+) -> None:
+    import torch
+    import torch.nn as nn
+    from typer.testing import CliRunner
+
+    from stateset_agents.cli import app
+    from stateset_agents.training.frontier_rl import (
+        FrontierRLConfig,
+        FrontierRLRunner,
+        FrontierRolloutSample,
+        export_frontier_rl_launch_bundle,
+    )
+
+    torch.manual_seed(11)
+    vocab, dim = 24, 16
+
+    class _TinyBeamBackbone(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = nn.Embedding(vocab, dim)
+            layer = nn.Module()
+            attn = nn.Module()
+            attn.q_proj = nn.Linear(dim, dim, bias=False)
+            attn.k_proj = nn.Linear(dim, dim, bias=False)
+            attn.v_proj = nn.Linear(dim, dim, bias=False)
+            attn.o_proj = nn.Linear(dim, dim, bias=False)
+            attn.gate_proj = nn.Linear(dim, dim, bias=False)
+            layer.self_attn = attn
+            self.layers = nn.ModuleList([layer])
+
+        def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+            h = self.embed(input_ids)
+            a = self.layers[0].self_attn
+            return h + a.o_proj(
+                (a.q_proj(h) + a.k_proj(h) + a.v_proj(h))
+                * torch.sigmoid(a.gate_proj(h))
+            )
+
+    class _TinyBeam(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = _TinyBeamBackbone()
+            self.lm_head = nn.Linear(dim, vocab, bias=False)
+
+        def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+            return self.lm_head(self.model(input_ids))
+
+    model = _TinyBeam()
+
+    def _hook(
+        m: Any, tok: Any, sb: ClientMatterSandbox, r_idx: int, g_idx: int
+    ) -> FrontierRolloutSample:
+        del tok, r_idx
+        seq = [1, 2, 3, 4, 5, 6] if g_idx % 2 == 0 else [1, 2, 7, 8, 9, 10]
+        draft = (
+            "First Amendment (2024) Permitted Transfer $62M exceeds $50M, no landlord consent, "
+            "10 business days notice, $5,000 fee waived, 15 business days cure Section 18.1."
+            if g_idx % 2 == 0
+            else "Consent required."
+        )
+        sb.call_tool("draft_work_product", {"content": draft})
+        sb.call_tool("signal_complete", {})
+        with torch.no_grad():
+            t = torch.tensor([seq], dtype=torch.long)
+            lp = (
+                torch.log_softmax(m(t)[:, :-1, :].float(), dim=-1)
+                .gather(-1, t[:, 1:].unsqueeze(-1))
+                .squeeze(-1)[0]
+                .tolist()
+            )
+        return FrontierRolloutSample(
+            input_ids=seq,
+            response_mask=[0, 0, 1, 1, 1, 1],
+            old_logprobs=[float(x) for x in lp],
+            deliverable_text=draft,
+        )
+
+    runner = FrontierRLRunner(
+        FrontierRLConfig(
+            model="beam-1.0",
+            objective="dr_cispo",
+            lora_rank=64,
+            learning_rate=5e-2,
+            rollout_group_size=4,
+            max_completion_length=16,
+        ),
+        model=model,
+        rollout_fn=_hook,
+        update_epochs=3,
+    )
+    res = runner.train_client_matters(
+        [default_client_matter_tasks()[0]], rounds=1, output_dir=tmp_path / "async_rl"
+    )
+    assert res.rounds[0].optimizer_steps == 3
+    assert math.isfinite(res.rounds[0].max_ratio)
+    assert math.isfinite(res.rounds[0].approx_kl)
+    # Multi-epoch updates shift policy away from frozen behavior logprobs
+    assert abs(res.rounds[0].max_ratio - 1.0) > 1e-4
+
+    # Cluster launch bundles: Beam 1.0 FSDP2+vLLM via CLI & Inkling 2 Small Tinker
+    cli_runner = CliRunner()
+    beam_bundle_dir = tmp_path / "beam_bundle"
+    cli_out = cli_runner.invoke(
+        app,
+        [
+            "frontier-rl",
+            "--model",
+            "beam-1.0",
+            "--lora-rank",
+            "64",
+            "--update-epochs",
+            "2",
+            "--judge-model",
+            "claude-sonnet-4-6",
+            "--export-bundle",
+            str(beam_bundle_dir),
+        ],
+    )
+    assert cli_out.exit_code == 0, cli_out.output
+    beam_bundle = json.loads(cli_out.stdout)
+    assert Path(beam_bundle["config_path"]).is_file()
+    assert Path(beam_bundle["fsdp_config_path"]).is_file()
+    assert Path(beam_bundle["launch_script_path"]).is_file()
+    assert "torchrun" in Path(beam_bundle["launch_script_path"]).read_text(
+        encoding="utf-8"
+    )
+    assert "claude-sonnet-4-6" in Path(beam_bundle["launch_script_path"]).read_text(
+        encoding="utf-8"
+    )
+
+    tinker_bundle = export_frontier_rl_launch_bundle(
+        FrontierRLConfig(model="inkling-2-small", backend="tinker", lora_rank=64),
+        tmp_path / "inkling_bundle",
+        judge_model="claude-sonnet-4-6",
+    )
+    assert tinker_bundle["fsdp_config_path"] is None
+    tinker_sh = Path(tinker_bundle["launch_script_path"]).read_text(encoding="utf-8")
+    assert "tinker-rl" in tinker_sh and "TINKER_API_KEY" in tinker_sh
+
+
+def test_controlled_study_runner_end_to_end_leaderboard_and_appendix_d(
+    tmp_path: Path,
+) -> None:
+    from stateset_agents.training.controlled_study import (
+        ControlledStudyConfig,
+        ControlledStudyRunner,
+        ModelStudyOutcome,
+        SweepTrialResult,
+    )
+
+    cfg = ControlledStudyConfig()
+    scores_by_model = {
+        "Muse Spark Open": 0.89,
+        "Nemotron 3.5 Super VL": 0.84,
+        "Beam 1.0": 0.91,
+        "GLM-5.3": 0.86,
+        "Inkling 2 Small": 0.88,
+    }
+
+    def _sweep_eval(model_spec: Any, lr: float, gs: int) -> SweepTrialResult:
+        val = 0.85 - abs(lr - 1e-4) * 200.0 - abs(gs - 8) * 0.005
+        return SweepTrialResult(
+            anchor_model=model_spec.display_name,
+            learning_rate=lr,
+            rollout_group_size=gs,
+            validation_reward=val,
+            criteria_pass_rate=val,
+            issue_group_pass_rate=val * 0.95,
+            all_pass_rate=val * 0.8,
+        )
+
+    def _run_model(plan: Any) -> ModelStudyOutcome:
+        score = scores_by_model[plan.model.display_name]
+        return ModelStudyOutcome(
+            display_name=plan.model.display_name,
+            model_id=plan.model.model_id,
+            training_backend=plan.model.training_backend,
+            learning_rate=plan.optimization.learning_rate,
+            rollout_group_size=plan.optimization.rollout_group_size,
+            mean_reward=score,
+            criteria_pass_rate=score,
+            issue_group_pass_rate=score - 0.03,
+            all_pass_rate=score - 0.10,
+            mean_completion_tokens=420.0,
+            episodes_evaluated=24,
+        )
+
+    out_dir = tmp_path / "full_study"
+    result = ControlledStudyRunner(cfg).run(
+        sweep_evaluator=_sweep_eval,
+        model_runner=_run_model,
+        output_dir=out_dir,
+    )
+    assert result["controls"]["controls_verified"] is True
+    assert len(result["leaderboard"]) == 5
+    assert result["leaderboard"][0]["display_name"] == "Beam 1.0"
+    assert (out_dir / "study_results.json").is_file()
+    appendix_md = (out_dir / "appendix_training_config.md").read_text(encoding="utf-8")
+    assert (
+        "## Appendix D — Controlled Multi-Model Results (Zero Length Penalty)"
+        in appendix_md
+    )
+    assert "Beam 1.0" in appendix_md and "Inkling 2 Small" in appendix_md
+
+
+def test_client_matter_7th_domain_in_stdio_mcp_and_weight_studio_mcp() -> None:
+    from stateset_agents.mcp_server import (
+        _get_mcp_studio_runtime,
+        studio_run_sandbox_pool,
+    )
+    from stateset_agents.weight_studio.mcp_bridge import handle_mcp_jsonrpc
+
+    stdio_res = studio_run_sandbox_pool(
+        domains=["client_matter"], include_failure_pairs=True
+    )
+    episodes = stdio_res.get("episodes") or []
+    assert len(episodes) == 2
+    by_id = {ep["episode_id"]: ep for ep in episodes}
+    assert by_id["client_matter-ok"]["reward"] == pytest.approx(1.0)
+    assert by_id["client_matter-fail"]["reward"] == pytest.approx(0.0)
+
+    # Streamable HTTP MCP JSON-RPC bridge parity
+    rt = _get_mcp_studio_runtime("")
+    rpc = handle_mcp_jsonrpc(
+        rt,
+        {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "studio_run_sandbox_pool",
+                "arguments": {
+                    "domains": ["client_matter"],
+                    "include_failure_pairs": True,
+                },
+            },
+        },
+    )
+    assert rpc is not None and "result" in rpc
+    structured = rpc["result"].get("structuredContent") or json.loads(
+        rpc["result"]["content"][0]["text"]
+    )
+    http_eps = {ep["episode_id"]: ep for ep in (structured.get("episodes") or [])}
+    assert http_eps["client_matter-ok"]["reward"] == pytest.approx(1.0)
+    assert http_eps["client_matter-fail"]["reward"] == pytest.approx(0.0)

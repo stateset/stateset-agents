@@ -113,6 +113,12 @@ def frontier_rl(
         help="Run live FrontierRLRunner rank-64 RL updates instead of previewing.",
     ),
     rounds: int = typer.Option(2, "--rounds", min=1),
+    update_epochs: int = typer.Option(
+        1,
+        "--update-epochs",
+        min=1,
+        help="Off-policy CISPO optimizer epochs per rollout group (default 1).",
+    ),
     tasks_file: Path | None = typer.Option(
         None,
         "--tasks-file",
@@ -122,6 +128,11 @@ def frontier_rl(
         Path("outputs/frontier_rl"),
         "--output-dir",
         help="Output directory for LoRA checkpoints and frontier_rl_metrics.json.",
+    ),
+    export_bundle: Path | None = typer.Option(
+        None,
+        "--export-bundle",
+        help="Export cluster FSDP2+vLLM or Tinker launch bundle (rl_config.json, launch.sh).",
     ),
     model_path: str | None = typer.Option(
         None,
@@ -133,14 +144,26 @@ def frontier_rl(
         "--lora-regex",
         help="Optional attention LoRA target regex override for proxy models.",
     ),
+    judge_model: str | None = typer.Option(
+        None,
+        "--judge-model",
+        help="Optional live binary LLM judge model (e.g. claude-sonnet-4-6, gpt-4.1).",
+    ),
+    judge_base_url: str | None = typer.Option(
+        None,
+        "--judge-base-url",
+        help="Optional OpenAI-compatible judge base URL (e.g. http://localhost:8000/v1).",
+    ),
 ) -> None:
-    """Preview or execute rank-64 Dr. GRPO + CISPO RL across all 5 frontier models."""
+    """Preview, export cluster launch bundles, or execute rank-64 Dr. GRPO + CISPO RL."""
     from stateset_agents.core.client_matter_sandbox import load_client_matter_tasks
+    from stateset_agents.rewards.rubric_reward import create_llm_rubric_judge
     from stateset_agents.training.frontier_rl import (
         FRONTIER_RL_MODELS,
         FrontierRLConfig,
         FrontierRLRunner,
         describe_frontier_rl,
+        export_frontier_rl_launch_bundle,
     )
 
     try:
@@ -162,14 +185,32 @@ def frontier_rl(
             max_completion_length=max_completion_length,
             sandbox_domain=sandbox_domain,
         )
+        if export_bundle is not None:
+            bundle = export_frontier_rl_launch_bundle(
+                cfg,
+                export_bundle,
+                rounds=rounds,
+                update_epochs=update_epochs,
+                tasks_file=str(tasks_file) if tasks_file is not None else None,
+                judge_model=judge_model,
+            )
+            typer.echo(json.dumps(bundle, indent=2))
+            return
         if execute:
             tasks = (
                 load_client_matter_tasks(tasks_file) if tasks_file is not None else None
+            )
+            judge = (
+                create_llm_rubric_judge(judge_model, base_url=judge_base_url)
+                if judge_model
+                else None
             )
             runner = FrontierRLRunner(
                 cfg,
                 model_path_override=model_path,
                 lora_target_regex_override=lora_regex,
+                judge=judge,
+                update_epochs=update_epochs,
             )
             result = runner.train_client_matters(
                 tasks, rounds=rounds, output_dir=output_dir
@@ -276,6 +317,16 @@ def tinker_rl(
         "--output-dir",
         help="Directory for tinker_checkpoint.json and round metrics.",
     ),
+    judge_model: str | None = typer.Option(
+        None,
+        "--judge-model",
+        help="Optional live binary LLM judge model (e.g. claude-sonnet-4-6, gpt-4.1).",
+    ),
+    judge_base_url: str | None = typer.Option(
+        None,
+        "--judge-base-url",
+        help="Optional OpenAI-compatible judge base URL (e.g. http://localhost:8000/v1).",
+    ),
     dry_run: bool = typer.Option(
         True,
         "--dry-run/--no-dry-run",
@@ -284,6 +335,7 @@ def tinker_rl(
 ) -> None:
     """Preview or execute online Tinker RL (Inkling 2 Small, r=64 CISPO + Dr. GRPO)."""
     from stateset_agents.remote.tinker_rl import TinkerRLConfig, TinkerRLRunner
+    from stateset_agents.rewards.rubric_reward import create_llm_rubric_judge
 
     try:
         cfg = TinkerRLConfig(
@@ -303,6 +355,7 @@ def tinker_rl(
                         "dry_run": True,
                         "provider": "tinker",
                         "rollout_backend": "stateset_sandboxes",
+                        "judge_model": judge_model or "deterministic",
                         "config": cfg.to_dict(),
                         "loss_fn_config": cfg.loss_fn_config(),
                     },
@@ -310,7 +363,12 @@ def tinker_rl(
                 )
             )
             return
-        runner = TinkerRLRunner(cfg)
+        judge = (
+            create_llm_rubric_judge(judge_model, base_url=judge_base_url)
+            if judge_model
+            else None
+        )
+        runner = TinkerRLRunner(cfg, judge=judge)
         result = runner.train_client_matters(output_dir=output_dir)
         typer.echo(json.dumps(result.to_dict(), indent=2))
     except (ValueError, RuntimeError, OSError) as exc:

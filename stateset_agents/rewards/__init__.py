@@ -70,6 +70,7 @@ from .rubric_reward import (
     RubricCriterion,
     RubricJudge,
     RubricRewardConfig,
+    create_llm_rubric_judge,
     score_rubric_verdicts,
 )
 
@@ -127,6 +128,7 @@ __all__.extend(
         "RubricCriterion",
         "RubricJudge",
         "RubricRewardConfig",
+        "create_llm_rubric_judge",
         "score_rubric_verdicts",
     ]
 )

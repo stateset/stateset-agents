@@ -2231,7 +2231,8 @@ List, preview, or execute (`--execute`) rank-64 `dr_cispo` RL across all 5 front
 stateset-agents frontier-rl --list
 stateset-agents frontier-rl --model beam-1.0 --lora-rank 64 --objective dr_cispo
 stateset-agents frontier-rl --model nemotron-3.5-super-vl --write-config outputs/nemo_rl.json
-stateset-agents frontier-rl --model beam-1.0 --execute --rounds 2 --tasks-file matters.jsonl --output-dir outputs/beam_rl
+stateset-agents frontier-rl --model beam-1.0 --export-bundle outputs/beam_cluster --judge-model claude-sonnet-4-6
+stateset-agents frontier-rl --model beam-1.0 --execute --rounds 2 --update-epochs 2 --tasks-file matters.jsonl --judge-model claude-sonnet-4-6 --output-dir outputs/beam_rl
 ```
 
 ### `stateset-agents controlled-study`

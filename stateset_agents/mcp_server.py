@@ -1429,6 +1429,27 @@ def studio_run_sandbox_pool(
                             max_turns=6,
                         )
                     )
+            elif d == "client_matter":
+                specs.append(
+                    SandboxEpisodeSpec(
+                        "client_matter-ok",
+                        "client_matter",
+                        {"matter_id": "matter_acme_assignment"},
+                        max_turns=6,
+                    )
+                )
+                if include_failure_pairs:
+                    specs.append(
+                        SandboxEpisodeSpec(
+                            "client_matter-fail",
+                            "client_matter",
+                            {
+                                "matter_id": "matter_acme_assignment",
+                                "simulate_fail": True,
+                            },
+                            max_turns=6,
+                        )
+                    )
             else:
                 raise ValueError(f"Unsupported sandbox domain: {d!r}")
 
@@ -1507,6 +1528,26 @@ def studio_run_sandbox_pool(
                     )
                 return ConversationTurn(
                     role="assistant", content="Submitted RMA-ORD-77701."
+                )
+            if dom == "client_matter":
+                if turn_idx == 0:
+                    return ConversationTurn(
+                        role="assistant",
+                        content='<tool_call>{"name": "list_matter_files", "arguments": {}}</tool_call>',
+                    )
+                if turn_idx == 1:
+                    return ConversationTurn(
+                        role="assistant",
+                        content='<tool_call>{"name": "read_document", "arguments": {"filename": "first_amendment_2024.txt"}}</tool_call>',
+                    )
+                if turn_idx == 2:
+                    return ConversationTurn(
+                        role="assistant",
+                        content='<tool_call>{"name": "draft_work_product", "arguments": {"content": "Master Lease Section 12.2 deems a merger an assignment requiring consent, but First Amendment Section 3 creates a Permitted Transfer carve-out eliminating prior consent because Vertex Automation Corp. ($62M) exceeds the $50M tangible net worth threshold. Acme must deliver written notice and certified financial statements at least 15 days prior to closing and pay the reduced $1,500 fee under First Amendment Section 4. Under Section 18.1, unauthorized closing triggers non-monetary default remedies with a 15 business days cure period after written notice; per Harborview counsel October 2026 email, deliver the notice package immediately."}}</tool_call>',
+                    )
+                return ConversationTurn(
+                    role="assistant",
+                    content='<tool_call>{"name": "signal_complete", "arguments": {"summary": "Lease assignment memo complete."}}</tool_call>',
                 )
             if turn_idx == 0:
                 return ConversationTurn(

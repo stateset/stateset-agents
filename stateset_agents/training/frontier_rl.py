@@ -17,9 +17,12 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import hashlib
 import json
 import math
+import os
 import re
+import shlex
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -424,6 +427,8 @@ class FrontierRLRoundSummary:
     trained_tokens: int
     optimizer_steps: int
     kernel_backend: str
+    max_ratio: float = 1.0
+    approx_kl: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -580,9 +585,12 @@ class FrontierRLRunner:
         grad_clip_norm: float = 1.0,
         max_new_tokens_per_turn: int = 256,
         temperature: float = 0.8,
+        update_epochs: int = 1,
         tinker_service_client: Any | None = None,
         tinker_module: Any | None = None,
     ) -> None:
+        if update_epochs < 1:
+            raise ValueError("update_epochs must be >= 1")
         self.config = config
         self._model = model
         self._tokenizer = tokenizer
@@ -597,6 +605,7 @@ class FrontierRLRunner:
         self.grad_clip_norm = float(grad_clip_norm)
         self.max_new_tokens_per_turn = int(max_new_tokens_per_turn)
         self.temperature = float(temperature)
+        self.update_epochs = int(update_epochs)
         self._tinker_service_client = tinker_service_client
         self._tinker_module = tinker_module
         self._lora_info: dict[str, Any] = {}
@@ -888,6 +897,20 @@ class FrontierRLRunner:
             clip_frac = float(res["clip_fraction"])
             mean_ratio = float(res["mean_ratio"])
             kernel_backend = str(res["kernel_backend"])
+            with torch.no_grad():
+                cur_lp_det = res["token_logprobs"].detach()
+                m_det = res["mask"].detach()
+                log_ratio = (cur_lp_det - old_logprobs).clamp(-20.0, 20.0)
+                active = m_det > 0.5
+                max_ratio = (
+                    float(torch.exp(log_ratio[active]).max().item())
+                    if bool(active.any().item())
+                    else 1.0
+                )
+                approx_kl = float(
+                    ((old_logprobs - cur_lp_det) * m_det).sum().item()
+                    / max(float(m_det.sum().item()), 1.0)
+                )
         else:
             out_fb = model(input_ids)
             logits = out_fb.logits if hasattr(out_fb, "logits") else out_fb
@@ -912,6 +935,18 @@ class FrontierRLRunner:
                 pl_res.metrics.get("pg_loss", float(pl_res.loss.detach().item()))
             )
             kernel_backend = "torch_full_logits"
+            with torch.no_grad():
+                log_ratio = (cur_lp.detach() - old_logprobs).clamp(-20.0, 20.0)
+                active = eff_mask > 0.5
+                max_ratio = (
+                    float(torch.exp(log_ratio[active]).max().item())
+                    if bool(active.any().item())
+                    else 1.0
+                )
+                approx_kl = float(
+                    ((old_logprobs - cur_lp.detach()) * eff_mask).sum().item()
+                    / max(float(eff_mask.sum().item()), 1.0)
+                )
 
         loss.backward()
         trainable_params = [p for p in model.parameters() if p.requires_grad]
@@ -925,6 +960,8 @@ class FrontierRLRunner:
             "pg_loss": pg_loss_val,
             "clip_fraction": clip_frac,
             "mean_ratio": mean_ratio,
+            "max_ratio": max_ratio,
+            "approx_kl": approx_kl,
             "trained_tokens": trained_tokens,
             "kernel_backend": kernel_backend,
         }
@@ -1090,6 +1127,8 @@ class FrontierRLRunner:
             pg_losses: list[float] = []
             clip_fracs: list[float] = []
             ratios: list[float] = []
+            max_ratios: list[float] = []
+            approx_kls: list[float] = []
             trained_tokens = 0
             optimizer_steps = 0
             kernel_backend = "torch_chunked"
@@ -1129,14 +1168,19 @@ class FrontierRLRunner:
                     continue
 
                 retained_groups += 1
-                step_stats = self._rl_step(model, optimizer, group_samples, advantages)
-                losses.append(float(step_stats["loss"]))
-                pg_losses.append(float(step_stats["pg_loss"]))
-                clip_fracs.append(float(step_stats["clip_fraction"]))
-                ratios.append(float(step_stats["mean_ratio"]))
-                trained_tokens += int(step_stats["trained_tokens"])
-                optimizer_steps += 1
-                kernel_backend = str(step_stats["kernel_backend"])
+                for _epoch in range(self.update_epochs):
+                    step_stats = self._rl_step(
+                        model, optimizer, group_samples, advantages
+                    )
+                    losses.append(float(step_stats["loss"]))
+                    pg_losses.append(float(step_stats["pg_loss"]))
+                    clip_fracs.append(float(step_stats["clip_fraction"]))
+                    ratios.append(float(step_stats["mean_ratio"]))
+                    max_ratios.append(float(step_stats["max_ratio"]))
+                    approx_kls.append(float(step_stats["approx_kl"]))
+                    trained_tokens += int(step_stats["trained_tokens"])
+                    optimizer_steps += 1
+                    kernel_backend = str(step_stats["kernel_backend"])
 
             n_ep = max(len(round_rewards), 1)
             n_opt = max(len(losses), 1)
@@ -1154,6 +1198,8 @@ class FrontierRLRunner:
                     pg_loss=sum(pg_losses) / n_opt if pg_losses else 0.0,
                     clip_fraction=sum(clip_fracs) / n_opt if clip_fracs else 0.0,
                     mean_ratio=sum(ratios) / n_opt if ratios else 1.0,
+                    max_ratio=max(max_ratios) if max_ratios else 1.0,
+                    approx_kl=sum(approx_kls) / n_opt if approx_kls else 0.0,
                     trained_tokens=trained_tokens,
                     optimizer_steps=optimizer_steps,
                     kernel_backend=kernel_backend,
@@ -1185,6 +1231,183 @@ class FrontierRLRunner:
         return result
 
 
+_RECOMMENDED_CLUSTER_NODES: dict[str, int] = {
+    "muse-spark-open": 16,
+    "nemotron-3.5-super-vl": 2,
+    "beam-1.0": 8,
+    "glm5.3": 8,
+    "inkling-2-small": 0,
+}
+
+
+def export_frontier_rl_launch_bundle(
+    config: FrontierRLConfig,
+    output_dir: str | Path,
+    *,
+    num_nodes: int | None = None,
+    gpus_per_node: int = 8,
+    vllm_rollout_gpus: int = 8,
+    rounds: int = 4,
+    update_epochs: int = 2,
+    tasks_file: str | None = None,
+    judge_model: str | None = None,
+) -> dict[str, Any]:
+    """Export cluster-ready FSDP2+vLLM or Tinker launch files for a frontier RL run."""
+    if gpus_per_node < 1:
+        raise ValueError("gpus_per_node must be >= 1")
+    if rounds < 1 or update_epochs < 1:
+        raise ValueError("rounds and update_epochs must be >= 1")
+
+    spec = config.spec
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    nodes = (
+        int(num_nodes)
+        if num_nodes is not None
+        else _RECOMMENDED_CLUSTER_NODES.get(spec.key, 4)
+    )
+    backend = config.resolved_backend
+
+    preview = describe_frontier_rl(config)
+    bundle_cfg: dict[str, Any] = {
+        **preview,
+        "execution": {
+            "rounds": int(rounds),
+            "update_epochs": int(update_epochs),
+            "tasks_file": tasks_file,
+            "judge_model": judge_model or "deterministic",
+            "cluster": {
+                "num_nodes": nodes,
+                "gpus_per_node": int(gpus_per_node) if backend != "tinker" else 0,
+                "total_learner_gpus": (
+                    nodes * int(gpus_per_node) if backend != "tinker" else 0
+                ),
+                "vllm_rollout_gpus": (
+                    int(vllm_rollout_gpus) if backend != "tinker" else 0
+                ),
+            },
+        },
+    }
+    digest = hashlib.sha256(
+        json.dumps(bundle_cfg, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    bundle_cfg["config_sha256"] = digest
+    config_path = _atomic_write_json(out / "rl_config.json", bundle_cfg)
+
+    fsdp_path: Path | None = None
+    if backend == "tinker":
+        cmd_parts = [
+            "stateset-agents",
+            "tinker-rl",
+            "--base-model",
+            shlex.quote(spec.model_id),
+            "--lora-rank",
+            str(config.lora_rank),
+            "--learning-rate",
+            str(config.learning_rate),
+            "--group-size",
+            str(config.rollout_group_size),
+            "--rounds",
+            str(rounds),
+            "--loss-fn",
+            (
+                "cispo"
+                if config.objective in {"dr_cispo", "cispo"}
+                else "importance_sampling"
+            ),
+            "--output-dir",
+            shlex.quote(str(out / "checkpoints")),
+            "--no-dry-run",
+        ]
+        if judge_model:
+            cmd_parts.extend(["--judge-model", shlex.quote(judge_model)])
+        launch_script = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            ': "${TINKER_API_KEY:?Set TINKER_API_KEY before launching Inkling 2 Small RL}"\n'
+            + " ".join(cmd_parts)
+            + "\n"
+        )
+    else:
+        fsdp_path = out / "fsdp_accelerate_config.yaml"
+        fsdp_yaml = "\n".join(
+            [
+                "compute_environment: LOCAL_MACHINE",
+                "distributed_type: FSDP",
+                f"num_machines: {max(1, nodes)}",
+                f"num_processes: {max(1, nodes) * int(gpus_per_node)}",
+                "mixed_precision: bf16",
+                "fsdp_config:",
+                "  fsdp_version: 2",
+                "  fsdp_sharding_strategy: FULL_SHARD",
+                "  fsdp_auto_wrap_policy: TRANSFORMER_BASED_WRAP",
+                "  fsdp_activation_checkpointing: true",
+                "  fsdp_cpu_ram_efficient_loading: true",
+                "  fsdp_use_orig_params: true",
+                f"  # Model: {spec.model_id}@{spec.revision[:12]} ({spec.checkpoint_format})",
+                f"  # Attention-only LoRA regex: {spec.lora_target_regex}",
+                "",
+            ]
+        )
+        fsdp_path.write_text(fsdp_yaml, encoding="utf-8")
+        cmd_parts = [
+            "torchrun",
+            f"--nnodes={max(1, nodes)}",
+            f"--nproc_per_node={int(gpus_per_node)}",
+            "-m",
+            "stateset_agents.cli",
+            "frontier-rl",
+            "--model",
+            shlex.quote(spec.key),
+            "--backend",
+            shlex.quote(backend),
+            "--objective",
+            shlex.quote(config.objective),
+            "--lora-rank",
+            str(config.lora_rank),
+            "--lora-alpha",
+            str(config.lora_alpha),
+            "--learning-rate",
+            str(config.learning_rate),
+            "--group-size",
+            str(config.rollout_group_size),
+            "--rounds",
+            str(rounds),
+            "--update-epochs",
+            str(update_epochs),
+            "--output-dir",
+            shlex.quote(str(out / "checkpoints")),
+            "--execute",
+        ]
+        if tasks_file:
+            cmd_parts.extend(["--tasks-file", shlex.quote(tasks_file)])
+        if judge_model:
+            cmd_parts.extend(["--judge-model", shlex.quote(judge_model)])
+        launch_script = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            f"# Model: {spec.display_name} ({spec.model_id}@{spec.revision[:12]})\n"
+            f"# Recommended cluster: {max(1, nodes)}x{int(gpus_per_node)} learner GPUs"
+            f" + {int(vllm_rollout_gpus)} vLLM rollout GPUs\n"
+            "export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True\n"
+            + " ".join(cmd_parts)
+            + "\n"
+        )
+
+    launch_path = out / "launch.sh"
+    launch_path.write_text(launch_script, encoding="utf-8")
+    os.chmod(launch_path, 0o700)
+    return {
+        "model_key": spec.key,
+        "backend": backend,
+        "config_path": str(config_path),
+        "fsdp_config_path": str(fsdp_path) if fsdp_path is not None else None,
+        "launch_script_path": str(launch_path),
+        "config_sha256": digest,
+        "recommended_nodes": nodes,
+    }
+
+
 __all__ = [
     "FRONTIER_RL_MODELS",
     "FrontierRLConfig",
@@ -1198,6 +1421,7 @@ __all__ = [
     "VALID_FRONTIER_RL_OBJECTIVES",
     "apply_frontier_text_lora",
     "describe_frontier_rl",
+    "export_frontier_rl_launch_bundle",
     "match_frontier_lora_module_names",
     "resolve_frontier_rl_model",
 ]

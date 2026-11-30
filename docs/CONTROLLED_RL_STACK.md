@@ -64,8 +64,11 @@ stateset-agents frontier-rl --list
 # Preview a rank-64 dr_cispo RL blueprint (distributed FSDP+vLLM or Tinker)
 stateset-agents frontier-rl --model beam-1.0 --lora-rank 64 --backend distributed_fsdp_vllm
 
-# Execute rank-64 attention-only LoRA + dr_cispo updates via FrontierRLRunner (supports custom .json/.jsonl --tasks-file)
-stateset-agents frontier-rl --model beam-1.0 --execute --rounds 2 --output-dir outputs/beam_rl
+# Execute rank-64 attention-only LoRA + dr_cispo updates via FrontierRLRunner (supports custom .json/.jsonl --tasks-file and live --judge-model)
+stateset-agents frontier-rl --model beam-1.0 --execute --rounds 2 --update-epochs 2 --judge-model claude-sonnet-4-6 --output-dir outputs/beam_rl
+
+# Export a ready-to-run multi-node FSDP2+vLLM or Tinker cluster launch bundle (rl_config.json, fsdp_accelerate_config.yaml, launch.sh)
+stateset-agents frontier-rl --model beam-1.0 --export-bundle outputs/beam_cluster --judge-model claude-sonnet-4-6
 
 # Or run interactively on Google Colab (AI Ultra H100 / A100 / L4 with T4/CPU fallback):
 # notebooks/controlled_frontier_rl_colab.ipynb

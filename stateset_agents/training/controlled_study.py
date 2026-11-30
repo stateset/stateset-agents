@@ -560,6 +560,7 @@ def render_appendix_markdown(
     plans: list[ControlledModelRunPlan],
     *,
     selection: SweepSelection | None = None,
+    outcomes: list[ModelStudyOutcome] | None = None,
 ) -> str:
     """Render the publication-ready Stack overview & Training Configuration Appendix."""
     controls = validate_study_controls(plans)
@@ -684,8 +685,131 @@ def render_appendix_markdown(
                 f"`{t.all_pass_rate:.3f}` | {'✅' if is_best else ''} |"
             )
 
+    if outcomes:
+        ranked = sorted(
+            outcomes,
+            key=lambda o: (
+                -float(o.mean_reward),
+                -float(o.all_pass_rate),
+                o.display_name,
+            ),
+        )
+        lines.extend(
+            [
+                "",
+                "## Appendix D — Controlled Multi-Model Results (Zero Length Penalty)",
+                "",
+                "| Rank | Model | Backend | Mean Reward | Criteria Pass | Issue Groups Full | All-Pass Rate | Mean Tokens (Diagnostic Only) |",
+                "| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for rank, item in enumerate(ranked, 1):
+            lines.append(
+                f"| {rank} | {item.display_name} | `{item.training_backend}` | "
+                f"`{item.mean_reward:.4f}` | `{item.criteria_pass_rate:.3f}` | "
+                f"`{item.issue_group_pass_rate:.3f}` | `{item.all_pass_rate:.3f}` | "
+                f"`{item.mean_completion_tokens:.1f}` |"
+            )
+
     lines.append("")
     return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class ModelStudyOutcome:
+    """Controlled evaluation outcome for one model under shared study controls."""
+
+    display_name: str
+    model_id: str
+    training_backend: str
+    learning_rate: float
+    rollout_group_size: int
+    mean_reward: float
+    criteria_pass_rate: float
+    issue_group_pass_rate: float
+    all_pass_rate: float
+    mean_completion_tokens: float = 0.0
+    checkpoint_ref: str = ""
+    episodes_evaluated: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+ModelRunnerFn = Callable[[ControlledModelRunPlan], ModelStudyOutcome]
+
+
+class ControlledStudyRunner:
+    """End-to-end 5-model controlled study coordinator (sweep -> transfer -> train -> Appendix)."""
+
+    def __init__(self, config: ControlledStudyConfig | None = None) -> None:
+        self.config = config or ControlledStudyConfig()
+
+    def run(
+        self,
+        *,
+        sweep_evaluator: SweepEvaluatorFn,
+        model_runner: ModelRunnerFn,
+        output_dir: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Execute anchor sweep, verify 5-model controls, run all models, and export Appendix."""
+        selection = run_anchor_hyperparameter_sweep(self.config, sweep_evaluator)
+        plans = build_controlled_run_plans(self.config, selection=selection)
+        controls = validate_study_controls(plans)
+
+        outcomes: list[ModelStudyOutcome] = []
+        for plan in plans:
+            outcome = model_runner(plan)
+            if outcome.display_name != plan.model.display_name:
+                raise ValueError(
+                    f"Model runner returned {outcome.display_name!r}, "
+                    f"expected {plan.model.display_name!r}"
+                )
+            if not math.isfinite(outcome.mean_reward):
+                raise ValueError(f"Non-finite mean_reward for {outcome.display_name!r}")
+            outcomes.append(outcome)
+
+        leaderboard = [
+            item.to_dict()
+            for item in sorted(
+                outcomes,
+                key=lambda o: (
+                    -float(o.mean_reward),
+                    -float(o.all_pass_rate),
+                    o.display_name,
+                ),
+            )
+        ]
+
+        result: dict[str, Any] = {
+            "study_name": self.config.study_name,
+            "controls": controls,
+            "sweep_selection": selection.to_dict(),
+            "leaderboard": leaderboard,
+        }
+        if output_dir is not None:
+            out_path = Path(output_dir)
+            bundle = export_study_bundle(
+                out_path,
+                self.config,
+                plans,
+                selection=selection,
+                outcomes=outcomes,
+            )
+            results_path = out_path / "study_results.json"
+            digest = hashlib.sha256(
+                json.dumps(result, sort_keys=True, separators=(",", ":")).encode(
+                    "utf-8"
+                )
+            ).hexdigest()
+            results_payload = {**result, "results_sha256": digest}
+            results_path.write_text(
+                json.dumps(results_payload, indent=2) + "\n", encoding="utf-8"
+            )
+            result["bundle"] = bundle
+            result["results_path"] = str(results_path)
+            result["results_sha256"] = digest
+        return result
 
 
 def export_study_bundle(
@@ -694,6 +818,7 @@ def export_study_bundle(
     plans: list[ControlledModelRunPlan],
     *,
     selection: SweepSelection | None = None,
+    outcomes: list[ModelStudyOutcome] | None = None,
 ) -> dict[str, Any]:
     """Write ``study_manifest.json`` (SHA-256 attested) and ``appendix_training_config.md``."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -705,6 +830,7 @@ def export_study_bundle(
         "controls": controls,
         "sweep_selection": selection.to_dict() if selection is not None else None,
         "plans": [p.to_dict() for p in plans],
+        "outcomes": [o.to_dict() for o in outcomes] if outcomes else None,
     }
     digest = hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -714,7 +840,9 @@ def export_study_bundle(
     manifest_path = output_dir / "study_manifest.json"
     appendix_path = output_dir / "appendix_training_config.md"
     manifest_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    appendix_md = render_appendix_markdown(config, plans, selection=selection)
+    appendix_md = render_appendix_markdown(
+        config, plans, selection=selection, outcomes=outcomes
+    )
     appendix_path.write_text(appendix_md, encoding="utf-8")
     return {
         "manifest_path": str(manifest_path),
@@ -736,7 +864,10 @@ def run_offline_sandbox_stack_smoke_sync(
 __all__ = [
     "ControlledModelRunPlan",
     "ControlledStudyConfig",
+    "ControlledStudyRunner",
     "HyperparameterSweepGrid",
+    "ModelRunnerFn",
+    "ModelStudyOutcome",
     "OptimizationStackConfig",
     "StudyModelSpec",
     "SweepEvaluatorFn",

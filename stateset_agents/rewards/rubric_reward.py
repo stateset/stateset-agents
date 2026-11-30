@@ -20,10 +20,12 @@ import asyncio
 import inspect
 import json
 import math
+import os
 import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any, Protocol
+from urllib.parse import urlparse
 
 from stateset_agents.core.reward_base import RewardFunction, RewardResult, RewardType
 from stateset_agents.core.trajectory import ConversationTurn
@@ -351,6 +353,159 @@ class LLMRubricJudge:
         )
 
 
+def _validate_judge_endpoint(url: str) -> str:
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in {"https", "http"} or not parsed.netloc:
+        raise ValueError(
+            f"Invalid LLM judge base URL {url!r}; must use https:// or localhost http://"
+        )
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "http" and host not in {"localhost", "127.0.0.1", "::1"}:
+        raise ValueError(
+            f"Plaintext http:// judge endpoint {url!r} is only allowed for localhost; use https://"
+        )
+    return url.rstrip("/")
+
+
+def create_llm_rubric_judge(
+    model: str,
+    *,
+    provider: str = "auto",
+    base_url: str | None = None,
+    api_key: str | None = None,
+    api_key_env: str | None = None,
+    temperature: float = 0.0,
+    max_tokens: int = 256,
+    timeout_seconds: float = 30.0,
+    max_concurrency: int = 8,
+    strict_fail_closed: bool = True,
+    transport_fn: (
+        Callable[
+            [str, dict[str, str], dict[str, Any], float], Awaitable[dict[str, Any]]
+        ]
+        | Callable[[str, dict[str, str], dict[str, Any], float], dict[str, Any]]
+        | None
+    ) = None,
+) -> LLMRubricJudge:
+    """Create a provider-backed binary :class:`LLMRubricJudge` (Anthropic, OpenAI, or vLLM).
+
+    Defaults to temperature ``0.0`` and fail-closed JSON verdict parsing.
+    """
+    model_name = model.strip()
+    if not model_name:
+        raise ValueError("model must be non-empty")
+    if not math.isfinite(temperature) or temperature < 0.0:
+        raise ValueError("temperature must be finite and >= 0.0")
+    if max_tokens < 1:
+        raise ValueError("max_tokens must be >= 1")
+    if timeout_seconds <= 0.0:
+        raise ValueError("timeout_seconds must be > 0")
+
+    resolved_provider = provider.strip().lower()
+    if resolved_provider == "auto":
+        if base_url:
+            resolved_provider = "openai_compat"
+        elif "claude" in model_name.lower():
+            resolved_provider = "anthropic"
+        else:
+            resolved_provider = "openai"
+    if resolved_provider not in {"anthropic", "openai", "openai_compat"}:
+        raise ValueError(
+            f"Unsupported LLM judge provider {provider!r}; "
+            "expected 'auto', 'anthropic', 'openai', or 'openai_compat'"
+        )
+
+    if resolved_provider == "anthropic":
+        env_var = api_key_env or "ANTHROPIC_API_KEY"
+        endpoint = (
+            _validate_judge_endpoint(base_url or "https://api.anthropic.com/v1")
+            + "/messages"
+        )
+    else:
+        env_var = api_key_env or "OPENAI_API_KEY"
+        root = _validate_judge_endpoint(base_url or "https://api.openai.com/v1")
+        endpoint = (
+            root if root.endswith("/chat/completions") else f"{root}/chat/completions"
+        )
+
+    token = (api_key if api_key is not None else os.environ.get(env_var, "")).strip()
+    is_localhost = (urlparse(endpoint).hostname or "").lower() in {
+        "localhost",
+        "127.0.0.1",
+        "::1",
+    }
+    if not token and not is_localhost and transport_fn is None:
+        raise ValueError(
+            f"Missing API key for {resolved_provider} LLM judge; set {env_var} or pass api_key."
+        )
+
+    async def _post_json(
+        url: str, headers: dict[str, str], payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        if transport_fn is not None:
+            res = transport_fn(url, headers, payload, float(timeout_seconds))
+            return dict(await res if inspect.isawaitable(res) else res)
+        import httpx
+
+        req_timeout = float(timeout_seconds)
+        async with httpx.AsyncClient(timeout=req_timeout) as client:
+            resp = await client.post(
+                url,
+                headers=headers,
+                json=payload,
+                timeout=req_timeout,
+            )
+            resp.raise_for_status()
+            return dict(resp.json())
+
+    async def _complete(prompt: str) -> str:
+        if resolved_provider == "anthropic":
+            headers = {
+                "x-api-key": token,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            }
+            payload: dict[str, Any] = {
+                "model": model_name,
+                "max_tokens": int(max_tokens),
+                "temperature": float(temperature),
+                "messages": [{"role": "user", "content": prompt}],
+            }
+            data = await _post_json(endpoint, headers, payload)
+            blocks = data.get("content") or []
+            parts = [
+                str(b.get("text", ""))
+                for b in blocks
+                if isinstance(b, dict) and b.get("type") == "text"
+            ]
+            return "\n".join(parts)
+
+        headers = {"content-type": "application/json"}
+        if token:
+            headers["authorization"] = f"Bearer {token}"
+        payload = {
+            "model": model_name,
+            "temperature": float(temperature),
+            "max_tokens": int(max_tokens),
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        if resolved_provider == "openai":
+            payload["response_format"] = {"type": "json_object"}
+        data = await _post_json(endpoint, headers, payload)
+        choices = data.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            return ""
+        msg = choices[0].get("message") or {}
+        return str(msg.get("content", "")) if isinstance(msg, dict) else ""
+
+    return LLMRubricJudge(
+        _complete,
+        judge_model=model_name,
+        max_concurrency=max_concurrency,
+        strict_fail_closed=strict_fail_closed,
+    )
+
+
 def score_rubric_verdicts(
     verdicts: Sequence[CriterionVerdict],
     config: RubricRewardConfig | None = None,
@@ -553,5 +708,6 @@ __all__ = [
     "RubricCriterion",
     "RubricJudge",
     "RubricRewardConfig",
+    "create_llm_rubric_judge",
     "score_rubric_verdicts",
 ]
