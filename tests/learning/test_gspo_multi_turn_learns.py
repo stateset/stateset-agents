@@ -52,9 +52,7 @@ def _second_turn_contexts(agent: Any) -> list[str]:
 def _train(seed: int, *, sign: float) -> tuple[float, float, list[Any], list[Any]]:
     import torch
 
-    from stateset_agents.core.conversation_environment import (
-        ConversationEnvironment,
-    )
+    from stateset_agents.core.conversation_environment import ConversationEnvironment
     from stateset_agents.training.config import TrainingConfig
     from stateset_agents.training.multi_turn_trainer import MultiTurnGRPOTrainer
 

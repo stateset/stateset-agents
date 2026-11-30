@@ -51,10 +51,7 @@ from benchmarks.agent_quality_upstream import (
     load_pins,
     verify_manifest,
 )
-from benchmarks.run_agent_quality_matrix import (
-    AgentQualityRunnerError,
-    load_manifest,
-)
+from benchmarks.run_agent_quality_matrix import AgentQualityRunnerError, load_manifest
 from benchmarks.run_agent_quality_matrix import main as matrix_main
 from benchmarks.run_agent_quality_matrix import (
     validate_budget,

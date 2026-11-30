@@ -20,9 +20,7 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
-from benchmarks.agent_quality_evidence import (  # noqa: E402
-    SUPPORTED_SUITES,
-)
+from benchmarks.agent_quality_evidence import SUPPORTED_SUITES  # noqa: E402
 
 
 class OfficialResultError(ValueError):

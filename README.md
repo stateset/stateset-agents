@@ -139,7 +139,7 @@ and retained evidence lives in the [proof ledger](docs/PROOFS.md).
   CoreWeave, and Nebius reports now carry the exact clean harness commit and
   framework version. Historical schema-v1 or unrelated fresh canaries cannot
   satisfy the A+ gate.
-- **Current Python release:** `stateset-agents==0.99.1`, published from the
+- **Current Python release:** `stateset-agents==1.0.0`, published from the
   annotated release tag with build attestation and an isolated wheel smoke test.
 - **Node client:** the typed, zero-runtime-dependency `@stateset/agents`
   package is tested and release-wired in [`npm/`](npm/). Its first registry
@@ -395,7 +395,11 @@ coverage, live hardware attempts, and successful inference by provider.
 
 ## What's new
 
-**v0.99.1 (latest release; publication triggered by tag):**
+**v1.0.0 (latest release; publication triggered by tag):**
+
+- TODO: describe this release.
+
+**v0.99.1:**
 
 - **Zero-CVE Supply Chain (`0 / 0` `pip-audit`)**: Patched `black>=26.10.1`, `filelock>=4.2.1`, `msgpack==1.2.4`, and isolated `semgrep>=1.173.0` into `[sast]` so core and dev lockfiles report zero `pip-audit` advisories without waiving any CVE.
 - **6-Domain Enterprise Verifiable RL Sandboxes & 3-Seed Ablation Evidence**: Added `BrowserDOMSandbox` (`web_agent`), `RESTAPISandbox`, and `DockerCodeSandbox` alongside `commerce`, `coding`, and `sql`, unified `DisaggregatedRLRuntime.run_adaptive_sandbox_loop(...)`, real multi-turn PRM credit, and retained 3-seed Step-0 CAA + Chunked GSPO/FP8 TIS/MoE ablation evidence (`benchmark_results/open_weight_rl/ablation_v1_rc.json`).
@@ -1469,8 +1473,8 @@ asyncio.run(main())
 ### Core (lightweight, stub‑ready)
 
 ```bash
-pip install "stateset-agents==0.99.1" # current stable release
-pip install "stateset-agents @ git+https://github.com/stateset/stateset-agents.git@v0.99.1"
+pip install "stateset-agents==1.0.0" # current stable release
+pip install "stateset-agents @ git+https://github.com/stateset/stateset-agents.git@v1.0.0"
 ```
 
 That's enough for the [five-minute demo](#the-improvement-loop), the stub
@@ -2321,7 +2325,7 @@ For complex runs prefer the Python API and the examples folder.
 - [`docs/COOKBOOK.md`](docs/COOKBOOK.md) — copy-paste recipes for 8 common workflows (look up what you need).
 - [`notebooks/README.md`](notebooks/README.md) — a map of the **ten bundled Colab notebooks**: which to open when.
 - [`benchmark_results/whitepaper_v1/`](benchmark_results/whitepaper_v1/) — first-party result artifacts including the §11.7 canonical positive result.
-- [`CHANGELOG.md`](CHANGELOG.md) — what changed in each release (latest release `v0.82.0`).
+- [`CHANGELOG.md`](CHANGELOG.md) — what changed in each release (latest release `v1.0.0`).
 - [`docs/RELEASE_EVIDENCE.md`](docs/RELEASE_EVIDENCE.md) — exact test,
   provider, GPU, cleanup, and publication claims for the current release.
 

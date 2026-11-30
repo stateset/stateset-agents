@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-11-30 — Open-Weight RL Leadership Suite, 3D Weight Studio & River AI 0.11 GA
+
+### Added
+
+- **`v1.0.0` General Availability Milestone**: promoted the verified `v0.99.1` Release Candidate to General Availability under the frozen `contracts/public_api_v1.json` stability contract, shipping the Open-Weight RL Leadership Suite (4-trainer chunked/Triton GSPO/DAPO/GEPO/VAPO, MoE+FP8 TIS/IcePop, disaggregated async runtime, 6-domain enterprise verifiable MCP sandboxes, Step-0 PyTorch CAA warm-start), WebGL2 3D Weight Studio & Live RL Cockpit, 39-tool MCP control plane, `@stateset/agents@1.0.0` TypeScript SDK, full-lifecycle River AI `0.11` training/RL/serving integration, 4 flagship Google Colab (AI Ultra H100/A100/L4) notebooks with `stateset_agents.utils.colab` + `cloud="colab"` blueprints, and zero-CVE dependency lockfiles.
+
 ## [0.99.1] - 2026-11-23 — Zero-CVE Supply Chain (`0 / 0` `pip-audit`), `BrowserDOMSandbox` (6th Enterprise Verifier), 3-Seed Ablation Evidence & `82%+` Coverage Push
 
 ### Security

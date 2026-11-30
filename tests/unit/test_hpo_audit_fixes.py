@@ -341,9 +341,7 @@ def test_wandb_honours_log_scale():
 
 @pytest.mark.asyncio
 async def test_auto_research_missing_baseline_metric_is_a_crash():
-    from stateset_agents.training.auto_research.experiment_loop import (
-        AutoResearchLoop,
-    )
+    from stateset_agents.training.auto_research.experiment_loop import AutoResearchLoop
 
     loop = AutoResearchLoop.__new__(AutoResearchLoop)
     loop.config = SimpleNamespace(objective_metric="eval_accuracy")
@@ -363,9 +361,7 @@ async def test_auto_research_missing_baseline_metric_is_a_crash():
 
 @pytest.mark.asyncio
 async def test_auto_research_missing_experiment_metric_is_a_crash():
-    from stateset_agents.training.auto_research.experiment_loop import (
-        AutoResearchLoop,
-    )
+    from stateset_agents.training.auto_research.experiment_loop import AutoResearchLoop
 
     loop = AutoResearchLoop.__new__(AutoResearchLoop)
     loop.config = SimpleNamespace(objective_metric="eval_accuracy")

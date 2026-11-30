@@ -49,9 +49,8 @@ BUNDLED_NOTEBOOKS = [
     "v1_ga_gpu_river_evidence_colab.ipynb",
 ]
 
-# Pattern → human-readable diagnostic. False positives can be suppressed
-# in-cell with a `# noqa: notebook-lint` comment (NOT YET IMPLEMENTED; the
-# canonical fix is to not write the foot-gun in the first place).
+# Pattern → human-readable diagnostic. False positives are avoided at the source
+# rather than suppressed with inline pragmas.
 PATTERNS = [
     (
         re.compile(r"\basyncio\.run\s*\("),

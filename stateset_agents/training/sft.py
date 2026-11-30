@@ -39,9 +39,7 @@ from stateset_agents.core.chat_masking import assistant_token_mask
 from stateset_agents.core.lora_targets import (
     NON_TEXT_STACK_MARKERS as _NON_TEXT_STACK_MARKERS,
 )
-from stateset_agents.core.lora_targets import (
-    text_lora_targets,
-)
+from stateset_agents.core.lora_targets import text_lora_targets
 from stateset_agents.core.model_presets import PRESETS
 from stateset_agents.core.transformers_compat import generation_compat_kwargs
 from stateset_agents.training.lineage import (

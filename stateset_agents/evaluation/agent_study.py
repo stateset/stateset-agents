@@ -29,9 +29,7 @@ from stateset_agents.evaluation.agent_runs import (
     content_hash,
     validate_report,
 )
-from stateset_agents.evaluation.checkpoint_selection import (
-    require_training_progress,
-)
+from stateset_agents.evaluation.checkpoint_selection import require_training_progress
 from stateset_agents.evaluation.implementation import package_implementation
 from stateset_agents.evaluation.refund_trace import (
     audit_refund_traces,

@@ -39,9 +39,7 @@ async def traced_refund_trajectory(
     from stateset_agents.data.refund_demonstrations import (
         reference_refund_demonstration,
     )
-    from stateset_agents.remote.river_environment import (
-        river_environment_factory,
-    )
+    from stateset_agents.remote.river_environment import river_environment_factory
 
     with patch.dict(
         sys.modules, {"river_client": SimpleNamespace(rl=SimpleNamespace(Env=object))}

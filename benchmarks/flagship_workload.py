@@ -318,9 +318,7 @@ def support_environment_cls() -> type:
     script (or ``max_turns``) is exhausted -- never because a reply happened
     to contain a farewell word, which the base class treats as an exit.
     """
-    from stateset_agents.core.conversation_environment import (
-        ConversationEnvironment,
-    )
+    from stateset_agents.core.conversation_environment import ConversationEnvironment
 
     class SupportConversationEnvironment(ConversationEnvironment):
         async def get_initial_prompt(

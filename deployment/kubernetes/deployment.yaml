@@ -17,7 +17,7 @@ spec:
     spec:
       containers:
       - name: grpo-framework
-        image: grpo-framework:0.99.1
+        image: grpo-framework:1.0.0
         ports:
         - containerPort: 8001
           name: http

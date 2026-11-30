@@ -16,10 +16,7 @@ import torch
 
 from stateset_agents.core.agent import AgentConfig, MultiTurnAgent
 from stateset_agents.core.environment import ConversationEnvironment
-from stateset_agents.core.trajectory import (
-    ConversationTurn,
-    MultiTurnTrajectory,
-)
+from stateset_agents.core.trajectory import ConversationTurn, MultiTurnTrajectory
 from stateset_agents.training.config import TrainingConfig
 from stateset_agents.training.trl_grpo_trainer import (
     ModelManager,

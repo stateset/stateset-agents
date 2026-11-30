@@ -19,9 +19,7 @@ from stateset_agents.remote.river_rl import exclusive_run
 from stateset_agents.remote.river_runtime import (
     inspect_native_runtime as _runtime_checks,
 )
-from stateset_agents.remote.river_runtime import (
-    native_runtime_issues,
-)
+from stateset_agents.remote.river_runtime import native_runtime_issues
 
 
 def _load_plan(directory: Path) -> tuple[dict[str, Any], StudyConfig]:
