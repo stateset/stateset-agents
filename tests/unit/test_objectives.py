@@ -56,6 +56,7 @@ def test_presets_exist_and_are_frozen():
             "rloo",
             "reinforce_pp_baseline",
             "cispo",
+            "dr_cispo",
             "ppo",
         ]
     )

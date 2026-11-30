@@ -211,7 +211,7 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
   await client.studio.postRlTelemetry({ run_name: "gspo-1", step: 1, reward: 0.9 });
   await client.studio.controlRlRun({ action: "pause", reason: "guard" });
   await client.studio.planRlRun({ model: "Qwen/Qwen3-8B", algorithm: "dapo", cloud: "modal" });
-  await client.studio.runSandboxPool({ domains: ["commerce", "coding", "sql"] });
+  await client.studio.runSandboxPool({ domains: ["commerce", "coding", "sql", "client_matter"] });
   await client.studio.recordRlTrajectory({ trajectory_id: "t-1", domain: "commerce", verified: true });
   await client.studio.queryRlTrajectories({ domain: "commerce", failed_only: true, limit: 10 });
 

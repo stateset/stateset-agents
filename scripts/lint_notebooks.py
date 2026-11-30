@@ -47,6 +47,7 @@ BUNDLED_NOTEBOOKS = [
     "river_ai_full_lifecycle_colab.ipynb",
     "weight_studio_3d_colab.ipynb",
     "v1_ga_gpu_river_evidence_colab.ipynb",
+    "controlled_frontier_rl_colab.ipynb",
 ]
 
 # Pattern → human-readable diagnostic. False positives are avoided at the source

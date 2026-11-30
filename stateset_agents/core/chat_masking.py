@@ -18,6 +18,17 @@ from typing import Any
 Render = Callable[[list[dict[str, Any]], bool], "str | None"]
 
 
+def truncates_weighted_target(
+    messages: Sequence[dict[str, Any]], token_weights: Sequence[float], max_length: int
+) -> bool:
+    """Check whether a prefix cutoff discards a loss token in a weighted chat row."""
+    return (
+        len(token_weights) > max_length
+        and any(m.get("role") == "assistant" and "weight" in m for m in messages)
+        and any(token_weights[i] > 0 for i in range(max_length, len(token_weights)))
+    )
+
+
 def assistant_char_spans(
     render: Render, messages: Sequence[dict[str, Any]]
 ) -> tuple[str, list[tuple[int, int]]] | None:
@@ -146,4 +157,9 @@ def _mask_by_prefix_encoding(
     return ids, mask
 
 
-__all__ = ["assistant_char_spans", "assistant_token_mask", "chat_template_render"]
+__all__ = [
+    "assistant_char_spans",
+    "assistant_token_mask",
+    "chat_template_render",
+    "truncates_weighted_target",
+]

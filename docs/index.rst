@@ -66,6 +66,7 @@ Run the maintained smoke-tested example with ``python examples/quick_start.py``.
    installation
    quickstart
    open_weight_rl
+   controlled_rl_stack
    weight_studio
    river_provider
    platform_tour

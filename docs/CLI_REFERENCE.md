@@ -1956,3 +1956,48 @@ stateset-agents river-deployments --deployment-id dep_123 --usage
 stateset-agents river-deployments --deployment-id dep_123 --scale-unified 2
 stateset-agents river-deployments --deployment-id dep_123 --delete
 ```
+
+### `stateset-agents frontier-models`
+
+List audited frontier open-weight checkpoints (`FRONTIER_MODELS`) with pinned Hugging Face revisions, checkpoint formats, attention-only LoRA targets, and known training blockers.
+
+```bash
+stateset-agents frontier-models
+```
+
+### `stateset-agents frontier-sft`
+
+Preview or launch distributed FSDP/attention-only LoRA SFT for audited frontier open-weight models (`glm5.3`, `glm5.3-flash`, `qwen3.8-2.4t-a95b`, `qwen3.8-flash-next`, `deepseek-v4.1-flash-1017`, `beam-1.0`).
+
+```bash
+stateset-agents frontier-sft --model beam-1.0 --dataset train.jsonl --output-dir outputs/beam_sft --dry-run
+```
+
+### `stateset-agents frontier-rl`
+
+List, preview, or execute (`--execute`) rank-64 `dr_cispo` RL across all 5 frontier study models (`muse-spark-open`, `nemotron-3.5-super-vl`, `beam-1.0`, `glm5.3`, `inkling-2-small`) via `FrontierRLRunner` (attention-only LoRA + chunked/Triton LM-head loss for the 4 open-weight models, `TinkerRLRunner` dispatch for `inkling-2-small`), enforcing River's `MAX_LORA_RANK = 32` cap fail-closed and supporting custom `.json`/`.jsonl` closed-universe client matters (`--tasks-file`).
+
+```bash
+stateset-agents frontier-rl --list
+stateset-agents frontier-rl --model beam-1.0 --lora-rank 64 --objective dr_cispo
+stateset-agents frontier-rl --model nemotron-3.5-super-vl --write-config outputs/nemo_rl.json
+stateset-agents frontier-rl --model beam-1.0 --export-bundle outputs/beam_cluster --judge-model claude-sonnet-4-6
+stateset-agents frontier-rl --model beam-1.0 --execute --rounds 2 --update-epochs 2 --tasks-file matters.jsonl --judge-model claude-sonnet-4-6 --output-dir outputs/beam_rl
+```
+
+### `stateset-agents controlled-study`
+
+Validate the 5-model controlled closed-universe RL study (`ClientMatterSandbox` + `HierarchicalRubricReward` with zero length penalty + `dr_cispo` + StateSet Sandboxes), optionally run offline Dr. GRPO smoke rollouts, and export a SHA-256 `study_manifest.json` + Markdown Appendix.
+
+```bash
+stateset-agents controlled-study --smoke --output-dir outputs/controlled_study
+stateset-agents controlled-study --output-dir outputs/study_kit --export-bundles --judge-model claude-sonnet-4-6 --vllm-rollout-url http://127.0.0.1:8000/v1
+```
+
+### `stateset-agents tinker-rl`
+
+Preview (`--dry-run`, default) or run online Thinking Machines Tinker RL (`TinkerRLRunner`) with rank-64 LoRA, `cispo` per-token clipped importance weights, and Dr. GRPO normalization against StateSet `ClientMatterSandbox` workspaces for `thinkingmachines/Inkling-2-Small`.
+
+```bash
+stateset-agents tinker-rl --base-model thinkingmachines/Inkling-2-Small --lora-rank 64 --loss-fn cispo --dry-run
+```

@@ -11,6 +11,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Literal, TypedDict
 
+from stateset_agents.core.frontier_models import FRONTIER_MODELS
+
 SupportTier = Literal["default", "frontier-preview", "compatibility"]
 CertificationStage = Literal[
     "configured",
@@ -74,6 +76,45 @@ class ModelSupport:
 _H100 = "NVIDIA H100 80GB HBM3"
 
 MODEL_CATALOG: tuple[ModelSupport, ...] = (
+    ModelSupport(
+        model="thinkingmachines/Inkling-2-Small",
+        aliases=("Inkling 2 Small", "inkling-2-small"),
+        tier="frontier-preview",
+        certification="configured",
+        recommended_provider="tinker",
+    ),
+    ModelSupport(
+        model="meta-models/Muse-Spark-Open-816B-A42B",
+        aliases=("Muse Spark Open", "muse-spark-open"),
+        tier="frontier-preview",
+        certification="configured",
+        recommended_provider="runpod",
+    ),
+    ModelSupport(
+        model="nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16",
+        aliases=(
+            "Nemotron 3.5 Super VL",
+            "nemotron-3.5-super-vl",
+            "nvidia/NVIDIA-Nemotron-3.5-Super-VL",
+        ),
+        tier="frontier-preview",
+        certification="configured",
+        recommended_provider="runpod",
+    ),
+    ModelSupport(
+        model="reflection/Beam-1.0-501B-A23B",
+        aliases=("Beam 1.0", "beam-1.0"),
+        tier="frontier-preview",
+        certification="configured",
+        recommended_provider="runpod",
+    ),
+    ModelSupport(
+        model="zai-org/GLM-5.3",
+        aliases=("GLM-5.3", "glm5.3"),
+        tier="frontier-preview",
+        certification="configured",
+        recommended_provider="runpod",
+    ),
     ModelSupport(
         model="thinkingmachines/Inkling-Small",
         tier="frontier-preview",
@@ -215,6 +256,19 @@ MODEL_CATALOG: tuple[ModelSupport, ...] = (
         certification="smoke-tested",
         recommended_provider="runpod",
     ),
+)
+
+
+# New checkpoint entries intentionally carry no invented single-node capacity.
+MODEL_CATALOG += tuple(
+    ModelSupport(
+        model=spec.model_id,
+        tier="frontier-preview",
+        certification="configured",
+        recommended_provider="runpod",
+    )
+    for spec in FRONTIER_MODELS
+    if not any(row.model == spec.model_id for row in MODEL_CATALOG)
 )
 
 
