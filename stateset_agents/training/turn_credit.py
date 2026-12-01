@@ -14,6 +14,7 @@ Zero eager ``torch`` imports (works on pure Python lists and optional PyTorch te
 
 from __future__ import annotations
 
+import hashlib
 import math
 from dataclasses import dataclass
 from typing import Any
@@ -28,6 +29,26 @@ class TurnCreditResult:
     turn_advantages: tuple[float, ...]
     terminal_reward: float
     mean_advantage: float
+
+
+@dataclass(frozen=True)
+class GigpoCreditBatchResult:
+    """Batch-level GiGPO macro + micro anchor-state credit attribution."""
+
+    episodes: tuple[TurnCreditResult, ...]
+    episode_advantages: tuple[float, ...]
+    step_advantages: tuple[tuple[float, ...], ...]
+    anchor_group_count: int
+    shared_step_fraction: float
+    rust_accelerated: bool
+
+
+def hash_anchor_state(state_repr: str | int) -> int:
+    """Return a deterministic unsigned 64-bit anchor state ID for GiGPO grouping."""
+    if isinstance(state_repr, int) and not isinstance(state_repr, bool):
+        return int(state_repr) & 0xFFFFFFFFFFFFFFFF
+    digest = hashlib.blake2b(str(state_repr).encode("utf-8"), digest_size=8).digest()
+    return int.from_bytes(digest, byteorder="little", signed=False)
 
 
 def compute_discounted_turn_returns(
@@ -108,8 +129,102 @@ def compute_turn_level_advantages(
     return results
 
 
+def compute_gigpo_turn_advantages(
+    episodes: list[dict[str, Any]],
+    *,
+    episode_weight: float = 1.0,
+    step_weight: float = 0.5,
+    gamma: float = 0.98,
+    normalize_std: bool = False,
+) -> GigpoCreditBatchResult:
+    """Compute GiGPO (Group-in-Group Policy Optimization) macro + anchor-state step credit.
+
+    Each episode dict expects:
+    - ``terminal_reward``: ``float`` (episode-level verifiable outcome reward)
+    - ``turn_process_rewards``: ``list[float]`` (per-turn step/PRM signal)
+    - ``turn_state_hashes`` (optional): ``list[int | str]`` (canonical anchor state per turn;
+      defaults to turn index ``0 .. T-1`` so trajectories align by turn position if unset)
+
+    Auto-dispatches to Rust ``stateset_rl_core.compute_gigpo_step_advantages`` when installed.
+    """
+    from stateset_agents.core import rust_accelerator
+
+    if not episodes:
+        return GigpoCreditBatchResult(
+            episodes=(),
+            episode_advantages=(),
+            step_advantages=(),
+            anchor_group_count=0,
+            shared_step_fraction=0.0,
+            rust_accelerated=rust_accelerator.is_rust_available(),
+        )
+
+    ep_rewards: list[float] = []
+    step_rewards: list[list[float]] = []
+    anchor_ids: list[list[int]] = []
+
+    for ep in episodes:
+        term = float(ep.get("terminal_reward", 0.0))
+        prms = [float(x) for x in (ep.get("turn_process_rewards") or [])]
+        if not prms:
+            prms = [term]
+        raw_anchors = ep.get("turn_state_hashes")
+        if raw_anchors and len(raw_anchors) >= len(prms):
+            anchors = [hash_anchor_state(a) for a in raw_anchors[: len(prms)]]
+        else:
+            anchors = [hash_anchor_state(f"turn:{t}") for t in range(len(prms))]
+        ep_rewards.append(term)
+        step_rewards.append(prms)
+        anchor_ids.append(anchors)
+
+    raw = rust_accelerator.compute_gigpo_step_advantages(
+        ep_rewards,
+        step_rewards,
+        anchor_ids,
+        episode_weight=episode_weight,
+        step_weight=step_weight,
+        gamma=gamma,
+        normalize_std=normalize_std,
+    )
+
+    turn_results: list[TurnCreditResult] = []
+    for idx, (rets, advs, term) in enumerate(
+        zip(
+            raw["step_returns"],
+            raw["turn_advantages"],
+            ep_rewards,
+            strict=True,
+        )
+    ):
+        rounded_rets = tuple(round(float(v), 6) for v in rets)
+        rounded_advs = tuple(round(float(v), 6) for v in advs)
+        mean_adv = (
+            round(sum(rounded_advs) / len(rounded_advs), 6) if rounded_advs else 0.0
+        )
+        turn_results.append(
+            TurnCreditResult(
+                episode_index=idx,
+                turn_returns=rounded_rets,
+                turn_advantages=rounded_advs,
+                terminal_reward=term,
+                mean_advantage=mean_adv,
+            )
+        )
+
+    return GigpoCreditBatchResult(
+        episodes=tuple(turn_results),
+        episode_advantages=tuple(round(float(v), 6) for v in raw["episode_advantages"]),
+        step_advantages=tuple(
+            tuple(round(float(v), 6) for v in row) for row in raw["step_advantages"]
+        ),
+        anchor_group_count=int(raw["anchor_group_count"]),
+        shared_step_fraction=round(float(raw["shared_step_fraction"]), 6),
+        rust_accelerated=bool(raw["rust_accelerated"]),
+    )
+
+
 def expand_turn_advantages_to_tokens(
-    turn_advantages: list[tuple[float, ...]],
+    turn_advantages: list[tuple[float, ...]] | list[list[float]],
     turn_token_spans: list[list[tuple[int, int]]],
     seq_len: int,
     *,
@@ -119,29 +234,28 @@ def expand_turn_advantages_to_tokens(
 
     ``turn_token_spans[b][t] = (start_idx, end_idx)`` gives the half-open
     response token span for assistant turn ``t`` in batch row ``b``.
+    Auto-dispatches onto Rust ``stateset_rl_core.batch_expand_turn_advantages``
+    when available for Rayon-parallel expansion.
     """
-    bsz = len(turn_advantages)
-    grid: list[list[float]] = [[0.0] * seq_len for _ in range(bsz)]
-    for b in range(bsz):
-        advs = turn_advantages[b]
-        spans = turn_token_spans[b] if b < len(turn_token_spans) else []
-        for adv, (s, e) in zip(advs, spans, strict=False):
-            lo = max(0, min(seq_len, int(s)))
-            hi = max(lo, min(seq_len, int(e)))
-            for pos in range(lo, hi):
-                grid[b][pos] = float(adv)
+    from stateset_agents.core import rust_accelerator
 
+    arr = rust_accelerator.batch_expand_turn_advantages(
+        turn_advantages, turn_token_spans, int(seq_len)
+    )
     if as_torch:
         from .trainer_utils import get_torch, require_torch
 
         torch = get_torch() or require_torch()
-        return torch.tensor(grid, dtype=torch.float32)
-    return grid
+        return torch.tensor(arr, dtype=torch.float32)
+    return arr.tolist()
 
 
 __all__ = [
+    "GigpoCreditBatchResult",
     "TurnCreditResult",
     "compute_discounted_turn_returns",
+    "compute_gigpo_turn_advantages",
     "compute_turn_level_advantages",
     "expand_turn_advantages_to_tokens",
+    "hash_anchor_state",
 ]

@@ -1698,6 +1698,8 @@ def studio_rl_benchmark(
     include_poisoned_stress_test: bool = True,
     include_rust_kernel_bench: bool = True,
     workspace: str = "",
+    *,
+    include_turn_credit_ablation: bool = True,
 ) -> dict[str, Any]:
     """Run a controlled multi-algorithm RL benchmark scorecard (dr_cispo vs gspo vs dapo vs grpo)."""
     rt = None
@@ -1726,11 +1728,71 @@ def studio_rl_benchmark(
             include_poisoned_stress_test=bool(include_poisoned_stress_test),
             include_rust_kernel_bench=bool(include_rust_kernel_bench),
             rust_bench_repeats=2,
+            include_turn_credit_ablation=bool(include_turn_credit_ablation),
         )
         scorecard = run_rl_benchmark(cfg)
         payload = scorecard.to_dict()
         payload["markdown"] = scorecard.render_markdown()
         rt.last_rl_benchmark = payload
+        return payload
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
+def studio_turn_credit_audit(
+    episodes: list[dict[str, Any]],
+    episode_weight: float = 1.0,
+    step_weight: float = 0.5,
+    gamma: float = 0.98,
+    normalize_std: bool = False,
+    turn_spans: list[list[list[int]]] | None = None,
+    seq_len: int | None = None,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Audit multi-turn agentic RL trajectories with Rust v0.4.0 GiGPO macro + anchor-state step credit."""
+    rt = None
+    try:
+        from stateset_agents.core import rust_accelerator
+        from stateset_agents.training.turn_credit import compute_gigpo_turn_advantages
+
+        rt = _get_mcp_studio_runtime(workspace)
+        if not isinstance(episodes, list) or not episodes:
+            raise ValueError("episodes must be a non-empty list of trajectory objects")
+        res = compute_gigpo_turn_advantages(
+            episodes,
+            episode_weight=float(episode_weight),
+            step_weight=float(step_weight),
+            gamma=float(gamma),
+            normalize_std=bool(normalize_std),
+        )
+        payload: dict[str, Any] = {
+            "episodes": [
+                {
+                    "episode_index": ep.episode_index,
+                    "terminal_reward": ep.terminal_reward,
+                    "turn_returns": list(ep.turn_returns),
+                    "turn_advantages": list(ep.turn_advantages),
+                    "mean_advantage": ep.mean_advantage,
+                }
+                for ep in res.episodes
+            ],
+            "episode_advantages": list(res.episode_advantages),
+            "step_advantages": [list(row) for row in res.step_advantages],
+            "anchor_group_count": res.anchor_group_count,
+            "shared_step_fraction": res.shared_step_fraction,
+            "rust_accelerated": res.rust_accelerated,
+        }
+        if isinstance(turn_spans, list) and seq_len is not None:
+            t_len = max(1, min(16384, int(seq_len)))
+            turn_advs = [list(ep.turn_advantages) for ep in res.episodes]
+            spans = [
+                [(int(pair[0]), int(pair[1])) for pair in row]
+                for row in turn_spans
+                if isinstance(row, list)
+            ]
+            payload["token_advantages"] = rust_accelerator.batch_expand_turn_advantages(
+                turn_advs, spans, t_len
+            ).tolist()
         return payload
     except Exception as exc:
         return _studio_err(exc, rt)
@@ -2080,6 +2142,7 @@ def create_server(*, workspace: str | Path | None = None) -> Any:
     mcp.tool(annotations=ro)(studio_rust_bench)
     mcp.tool(annotations=ro)(studio_assess_rollout_health)
     mcp.tool(annotations=ro)(studio_rl_benchmark)
+    mcp.tool(annotations=ro)(studio_turn_credit_audit)
 
     # Live MCP Resources (8)
     mcp.resource(

@@ -33,8 +33,8 @@ pub use rewards::{
 mod python_bindings {
     use pyo3::prelude::*;
     use pyo3::types::PyDict;
-    use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, ToPyArray as _};
-    use ndarray::Array1;
+    use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, ToPyArray as _};
+    use ndarray::{Array1, Array2};
     use rayon::prelude::*;
     use std::collections::HashMap;
 
@@ -908,11 +908,94 @@ fn compute_sequence_ratio_stats<'py>(
     Ok(out)
 }
 
+/// Compute GiGPO (Group-in-Group Policy Optimization) macro episode + micro
+/// anchor-state step-group advantages across multi-turn agent trajectories.
+#[pyfunction]
+#[pyo3(signature = (episode_rewards, step_rewards, anchor_state_ids, episode_weight=1.0, step_weight=0.5, gamma=0.98, normalize_std=false))]
+#[allow(clippy::too_many_arguments)]
+fn compute_gigpo_step_advantages<'py>(
+    py: Python<'py>,
+    episode_rewards: Vec<f64>,
+    step_rewards: Vec<Vec<f64>>,
+    anchor_state_ids: Vec<Vec<u64>>,
+    episode_weight: f64,
+    step_weight: f64,
+    gamma: f64,
+    normalize_std: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let res = py.detach(|| {
+        advantage::compute_gigpo_step_advantages_internal(
+            &episode_rewards,
+            &step_rewards,
+            &anchor_state_ids,
+            episode_weight,
+            step_weight,
+            gamma,
+            normalize_std,
+        )
+    });
+    let out = PyDict::new(py);
+    out.set_item("episode_advantages", res.episode_advantages)?;
+    out.set_item("step_returns", res.step_returns)?;
+    out.set_item("step_advantages", res.step_advantages)?;
+    out.set_item("turn_advantages", res.turn_advantages)?;
+    out.set_item("anchor_group_count", res.anchor_group_count)?;
+    out.set_item("shared_step_fraction", res.shared_step_fraction)?;
+    Ok(out)
+}
+
+/// Rayon-parallel expansion of ragged per-turn advantages onto a ``[B, seq_len]``
+/// float64 NumPy matrix (prompt / observation / pad tokens remain exact ``0.0``).
+#[pyfunction]
+fn batch_expand_turn_advantages<'py>(
+    py: Python<'py>,
+    turn_advantages: Vec<Vec<f64>>,
+    turn_spans: Vec<Vec<(usize, usize)>>,
+    seq_len: usize,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let bsz = turn_advantages.len();
+    let flat: Vec<f64> = py.detach(|| {
+        if bsz == 0 || seq_len == 0 {
+            return vec![];
+        }
+        if bsz >= 32 {
+            let mut out = vec![0.0_f64; bsz * seq_len];
+            out.par_chunks_mut(seq_len)
+                .enumerate()
+                .for_each(|(b, row)| {
+                    let advs = &turn_advantages[b];
+                    if let Some(spans) = turn_spans.get(b) {
+                        for (&adv, &(s, e)) in advs.iter().zip(spans.iter()) {
+                            let lo = s.min(seq_len);
+                            let hi = e.min(seq_len);
+                            if lo < hi {
+                                let clean = if adv.is_finite() { adv } else { 0.0 };
+                                row[lo..hi].fill(clean);
+                            }
+                        }
+                    }
+                });
+            out
+        } else {
+            advantage::batch_expand_turn_advantages_internal(
+                &turn_advantages,
+                &turn_spans,
+                seq_len,
+            )
+        }
+    });
+    let arr = Array2::from_shape_vec((bsz, seq_len), flat)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("Shape error: {e}")))?;
+    Ok(arr.to_pyarray(py))
+}
+
 /// Python module definition
 #[pymodule]
 fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_group_advantages, m)?)?;
     m.add_function(wrap_pyfunction!(compute_dr_grpo_advantages, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_gigpo_step_advantages, m)?)?;
+    m.add_function(wrap_pyfunction!(batch_expand_turn_advantages, m)?)?;
     m.add_function(wrap_pyfunction!(compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(batch_compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(normalize_rewards, m)?)?;

@@ -68,6 +68,12 @@ VALID_FRONTIER_RL_BACKENDS: tuple[str, ...] = (
     "river",
     "runpod",
 )
+VALID_TURN_CREDIT_MODES: tuple[str, ...] = (
+    "none",
+    "prm_discounted",
+    "gigpo",
+    "hybrid",
+)
 
 
 @dataclass(frozen=True)
@@ -428,6 +434,9 @@ class FrontierRolloutSample:
     all_criteria_passed: bool = False
     steps_taken: int = 0
     policy_version: int | None = None
+    turn_token_spans: list[tuple[int, int]] = field(default_factory=list)
+    turn_process_rewards: list[float] = field(default_factory=list)
+    turn_state_hashes: list[int] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if len(self.input_ids) < 2:
@@ -467,6 +476,11 @@ class FrontierRLRoundSummary:
     health_action: str = "CONTINUE"
     health_reasons: list[str] = field(default_factory=list)
     skipped_unhealthy_steps: int = 0
+    turn_credit_mode: str = "none"
+    anchor_group_count: int = 0
+    shared_step_fraction: float = 0.0
+    curriculum_frontier_fraction: float | None = None
+    curriculum_synthesized_variants: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -554,6 +568,163 @@ def _compute_frontier_advantages(
     if std < 1e-8:
         return [0.0 for _ in centered]
     return [c / std for c in centered]
+
+
+def _compute_group_turn_credit(
+    samples: Sequence[FrontierRolloutSample],
+    group_rewards: Sequence[float],
+    *,
+    objective: str,
+    turn_credit_mode: str = "none",
+    step_credit_weight: float = 0.5,
+    credit_gamma: float = 0.98,
+) -> tuple[list[float], list[list[float]] | None, int, float, bool]:
+    """Compute scalar advantages plus optional 2D ``[B, T-1]`` token-level turn credit.
+
+    Returns ``(scalar_advs, token_adv_2d, anchor_group_count, shared_step_fraction, has_signal)``.
+    Prompt, tool-observation, and padding positions always remain exact ``0.0``.
+    """
+    mode = str(turn_credit_mode or "none").strip().lower()
+    if mode not in VALID_TURN_CREDIT_MODES:
+        raise ValueError(
+            f"Unsupported turn_credit_mode {turn_credit_mode!r}; expected one of "
+            f"{VALID_TURN_CREDIT_MODES}"
+        )
+
+    scalar_advs = _compute_frontier_advantages(group_rewards, objective)
+    if mode == "none" or not samples:
+        has_sig = max((abs(a) for a in scalar_advs), default=0.0) >= 1e-8
+        return scalar_advs, None, 0, 0.0, has_sig
+
+    from stateset_agents.core import rust_accelerator
+    from stateset_agents.training.turn_credit import (
+        compute_gigpo_turn_advantages,
+        compute_turn_level_advantages,
+        hash_anchor_state,
+    )
+
+    seq_len = max(len(s.input_ids) - 1 for s in samples)
+    normalize_std = objective not in {"dr_cispo", "dr_grpo"}
+    anchor_group_count = 0
+    shared_step_fraction = 0.0
+    turn_adv_rows: list[list[float]] = []
+
+    if mode == "prm_discounted":
+        episodes_payload = [
+            {
+                "turn_process_rewards": (
+                    list(s.turn_process_rewards)
+                    if s.turn_process_rewards
+                    else [float(r)]
+                ),
+                "terminal_reward": float(r),
+            }
+            for s, r in zip(samples, group_rewards, strict=True)
+        ]
+        tc_results = compute_turn_level_advantages(
+            episodes_payload,
+            gamma=float(credit_gamma),
+            prm_weight=max(0.0, min(1.0, float(step_credit_weight))),
+        )
+        turn_adv_rows = [list(res.turn_advantages) for res in tc_results]
+    else:
+        episodes_payload = []
+        for s, r in zip(samples, group_rewards, strict=True):
+            prms = (
+                list(s.turn_process_rewards) if s.turn_process_rewards else [float(r)]
+            )
+            if mode == "hybrid" and s.turn_process_rewards:
+                prms = list(prms)
+                prms[-1] = float(prms[-1]) + float(r)
+            anchors = (
+                [hash_anchor_state(h) for h in s.turn_state_hashes[: len(prms)]]
+                if s.turn_state_hashes and len(s.turn_state_hashes) >= len(prms)
+                else [hash_anchor_state(f"turn:{t}") for t in range(len(prms))]
+            )
+            episodes_payload.append(
+                {
+                    "terminal_reward": float(r),
+                    "turn_process_rewards": prms,
+                    "turn_state_hashes": anchors,
+                }
+            )
+        gigpo_res = compute_gigpo_turn_advantages(
+            episodes_payload,
+            episode_weight=1.0,
+            step_weight=float(step_credit_weight),
+            gamma=float(credit_gamma),
+            normalize_std=normalize_std,
+        )
+        turn_adv_rows = [list(ep.turn_advantages) for ep in gigpo_res.episodes]
+        anchor_group_count = int(gigpo_res.anchor_group_count)
+        shared_step_fraction = float(gigpo_res.shared_step_fraction)
+
+    # Align per-turn advantages onto token spans (using active response_mask runs if spans omitted)
+    span_rows: list[list[tuple[int, int]]] = []
+    aligned_adv_rows: list[list[float]] = []
+    for idx, sample in enumerate(samples):
+        row_advs = turn_adv_rows[idx] if idx < len(turn_adv_rows) else []
+        if sample.turn_token_spans and row_advs:
+            spans = list(sample.turn_token_spans)
+            if len(spans) == len(row_advs):
+                span_rows.append(spans)
+                aligned_adv_rows.append(row_advs)
+            elif len(spans) < len(row_advs):
+                # Align latest spans (e.g. final-turn masked trajectory) with trailing turns
+                span_rows.append(spans)
+                aligned_adv_rows.append(row_advs[-len(spans) :])
+            else:
+                span_rows.append(spans[: len(row_advs)])
+                aligned_adv_rows.append(row_advs)
+        else:
+            # Find active contiguous runs in response_mask[1:]
+            shifted_mask = sample.response_mask[1:]
+            runs: list[tuple[int, int]] = []
+            start: int | None = None
+            for pos, flag in enumerate(shifted_mask):
+                if flag > 0 and start is None:
+                    start = pos
+                elif flag <= 0 and start is not None:
+                    runs.append((start, pos))
+                    start = None
+            if start is not None:
+                runs.append((start, len(shifted_mask)))
+            if runs and row_advs:
+                if len(runs) == len(row_advs):
+                    span_rows.append(runs)
+                    aligned_adv_rows.append(row_advs)
+                else:
+                    mean_a = sum(row_advs) / len(row_advs)
+                    span_rows.append(runs)
+                    aligned_adv_rows.append([mean_a] * len(runs))
+            else:
+                span_rows.append([])
+                aligned_adv_rows.append([])
+
+    expanded_np = rust_accelerator.batch_expand_turn_advantages(
+        aligned_adv_rows, span_rows, seq_len
+    )
+    # Strictly zero any prompt / observation / pad positions
+    for idx, sample in enumerate(samples):
+        shifted_mask = sample.response_mask[1:]
+        for pos in range(seq_len):
+            if pos >= len(shifted_mask) or shifted_mask[pos] <= 0:
+                expanded_np[idx, pos] = 0.0
+
+    max_abs = float(
+        expanded_np.size
+        and max(abs(float(expanded_np.min())), abs(float(expanded_np.max())))
+    )
+    has_signal = (
+        max_abs >= 1e-8 or max((abs(a) for a in scalar_advs), default=0.0) >= 1e-8
+    )
+    return (
+        scalar_advs,
+        expanded_np.tolist(),
+        anchor_group_count,
+        shared_step_fraction,
+        has_signal,
+    )
 
 
 def _resolve_chunked_parts(model: Any) -> tuple[Any, Any, Any | None] | None:
@@ -778,6 +949,9 @@ class FrontierRLRunner:
         last_mask: list[int] = []
         last_old_lp: list[float] = []
         assistant_texts: list[str] = []
+        turn_token_spans: list[tuple[int, int]] = []
+        turn_process_rewards: list[float] = []
+        turn_state_hashes: list[int] = []
 
         was_training = bool(getattr(model, "training", False))
         model.eval()
@@ -785,6 +959,7 @@ class FrontierRLRunner:
             for _ in range(self.config.max_steps):
                 if sandbox.completed or sandbox.execution_limit_reached:
                     break
+                anchor_hash = sandbox.state_fingerprint()
                 prompt_ids = _encode_chat_prompt(tokenizer, messages)
                 if not prompt_ids:
                     prompt_ids = [int(getattr(tokenizer, "bos_token_id", 1) or 1)]
@@ -840,18 +1015,24 @@ class FrontierRLRunner:
                 last_input_ids = full_ids
                 last_mask = [0] * len(prompt_ids) + [1] * len(comp_ids)
                 last_old_lp = old_lp
+                turn_token_spans = [(max(0, len(prompt_ids) - 1), len(full_ids) - 1)]
+                turn_state_hashes.append(anchor_hash)
 
                 calls = parse_tool_calls(
                     ConversationTurn(role="assistant", content=text)
                 )
                 if not calls:
+                    turn_process_rewards.append(0.0)
                     break
                 tool_outputs: list[str] = []
+                step_reward = 0.0
                 for call in calls:
-                    res = sandbox.call_tool(
-                        str(call["name"]), dict(call.get("arguments") or {})
-                    )
+                    c_name = str(call["name"])
+                    c_args = dict(call.get("arguments") or {})
+                    res = sandbox.call_tool(c_name, c_args)
+                    step_reward += sandbox.score_tool_step(c_name, c_args, res)
                     tool_outputs.append(json.dumps(res, ensure_ascii=False))
+                turn_process_rewards.append(round(step_reward, 6))
                 messages.append({"role": "user", "content": "\n".join(tool_outputs)})
         finally:
             if was_training:
@@ -870,6 +1051,9 @@ class FrontierRLRunner:
             old_logprobs=last_old_lp,
             deliverable_text=deliverable,
             steps_taken=sandbox.steps_taken,
+            turn_token_spans=turn_token_spans,
+            turn_process_rewards=turn_process_rewards,
+            turn_state_hashes=turn_state_hashes,
         )
 
     def _grade_sample(
@@ -906,6 +1090,7 @@ class FrontierRLRunner:
         health_max_kl: float = 0.15,
         health_min_ess_ratio: float = 0.25,
         health_max_policy_lag: int = 2,
+        token_advantages: list[list[float]] | None = None,
     ) -> dict[str, Any]:
         """Run one ``dr_cispo`` / chunked policy-gradient backward & optimizer step."""
         import numpy as np
@@ -930,7 +1115,6 @@ class FrontierRLRunner:
         old_logprobs = torch.zeros(
             (bsz, max_len - 1), dtype=torch.float32, device=device
         )
-        adv_tensor = torch.tensor(advantages, dtype=torch.float32, device=device)
         trained_tokens = 0
 
         for idx, sample in enumerate(samples):
@@ -945,6 +1129,21 @@ class FrontierRLRunner:
                 sample.old_logprobs, dtype=torch.float32, device=device
             )
             trained_tokens += int(sum(sample.response_mask[1:]))
+
+        if token_advantages is not None:
+            adv_tensor = torch.zeros(
+                (bsz, max_len - 1), dtype=torch.float32, device=device
+            )
+            for idx, row in enumerate(token_advantages[:bsz]):
+                cols = min(len(row), max_len - 1)
+                if cols > 0:
+                    adv_tensor[idx, :cols] = torch.tensor(
+                        row[:cols], dtype=torch.float32, device=device
+                    )
+            # Enforce exact zero credit on prompt, tool-observation, and padding tokens
+            adv_tensor = adv_tensor * response_mask[:, 1:]
+        else:
+            adv_tensor = torch.tensor(advantages, dtype=torch.float32, device=device)
 
         model.train()
         optimizer.zero_grad()
@@ -1306,10 +1505,22 @@ class FrontierRLRunner:
         rollout_health_guard: bool = False,
         health_max_kl: float = 0.15,
         health_min_ess_ratio: float = 0.25,
+        turn_credit_mode: str = "none",
+        step_credit_weight: float = 0.5,
+        credit_gamma: float = 0.98,
+        use_adaptive_curriculum: bool = False,
+        curriculum_batch_size: int | None = None,
+        curriculum_synthesize_self_play: bool = True,
     ) -> FrontierRLResult:
         """Execute multi-round rank-64 RL over StateSet Client Matter Sandboxes."""
         if rounds < 1:
             raise ValueError("rounds must be >= 1")
+        resolved_credit_mode = str(turn_credit_mode or "none").strip().lower()
+        if resolved_credit_mode not in VALID_TURN_CREDIT_MODES:
+            raise ValueError(
+                f"Unsupported turn_credit_mode {turn_credit_mode!r}; expected one of "
+                f"{VALID_TURN_CREDIT_MODES}"
+            )
         active_tasks = (
             list(tasks) if tasks is not None else default_client_matter_tasks()
         )
@@ -1433,6 +1644,30 @@ class FrontierRLRunner:
 
         torch.manual_seed(int(self.config.seed) + start_round)
 
+        curriculum = None
+        task_registry: dict[str, ClientMatterTask] = {
+            t.matter_id: t for t in active_tasks
+        }
+        if use_adaptive_curriculum:
+            from stateset_agents.training.adaptive_curriculum import (
+                AdaptiveDifficultyCurriculum,
+                CurriculumTask,
+            )
+
+            curriculum = AdaptiveDifficultyCurriculum(
+                [
+                    CurriculumTask(
+                        task_id=t.matter_id,
+                        domain=t.domain,
+                        prompt=t.instruction,
+                        difficulty=1,
+                        source="seed",
+                    )
+                    for t in active_tasks
+                ],
+                seed=int(self.config.seed),
+            )
+
         for round_idx in range(start_round, rounds):
             round_rewards: list[float] = []
             round_crit: list[float] = []
@@ -1448,6 +1683,8 @@ class FrontierRLRunner:
             approx_kls: list[float] = []
             kl_k3s: list[float] = []
             ess_ratios: list[float] = []
+            round_anchor_groups = 0
+            round_shared_fracs: list[float] = []
             round_health_reasons: list[str] = []
             health_severity = {
                 "CONTINUE": 0,
@@ -1462,7 +1699,22 @@ class FrontierRLRunner:
             dropped_stale = 0
             kernel_backend = "torch_chunked"
 
-            for task in active_tasks:
+            if curriculum is not None:
+                eff_bs = (
+                    int(curriculum_batch_size)
+                    if curriculum_batch_size is not None and curriculum_batch_size > 0
+                    else len(active_tasks)
+                )
+                sampled_ctasks = curriculum.sample_batch(eff_bs)
+                round_tasks = [
+                    task_registry[ct.task_id]
+                    for ct in sampled_ctasks
+                    if ct.task_id in task_registry
+                ] or active_tasks
+            else:
+                round_tasks = active_tasks
+
+            for task in round_tasks:
                 group_samples: list[FrontierRolloutSample] = []
                 group_rewards: list[float] = []
                 for rollout_idx in range(self.config.rollout_group_size):
@@ -1496,15 +1748,35 @@ class FrontierRLRunner:
                     round_crit.append(crit_rate)
                     round_grp.append(grp_rate)
                     round_all_pass.append(1.0 if all_ok else 0.0)
+                    if curriculum is not None and task.matter_id in task_registry:
+                        curriculum.record_outcome(
+                            task.matter_id,
+                            passed=bool(all_ok or reward >= 0.75),
+                            reward=reward,
+                        )
 
                 if len(group_samples) < 2:
                     skipped_groups += 1
                     continue
 
-                advantages = _compute_frontier_advantages(
-                    group_rewards, self.config.objective
+                (
+                    advantages,
+                    token_adv_2d,
+                    grp_anchors,
+                    grp_shared_frac,
+                    has_signal,
+                ) = _compute_group_turn_credit(
+                    group_samples,
+                    group_rewards,
+                    objective=self.config.objective,
+                    turn_credit_mode=resolved_credit_mode,
+                    step_credit_weight=float(step_credit_weight),
+                    credit_gamma=float(credit_gamma),
                 )
-                if max((abs(a) for a in advantages), default=0.0) < 1e-8:
+                round_anchor_groups += grp_anchors
+                if resolved_credit_mode != "none":
+                    round_shared_fracs.append(grp_shared_frac)
+                if not has_signal:
                     skipped_groups += 1
                     continue
 
@@ -1533,6 +1805,7 @@ class FrontierRLRunner:
                         health_max_kl=health_max_kl,
                         health_min_ess_ratio=health_min_ess_ratio,
                         health_max_policy_lag=eff_max_lag,
+                        token_advantages=token_adv_2d,
                     )
                     losses.append(float(step_stats["loss"]))
                     pg_losses.append(float(step_stats["pg_loss"]))
@@ -1557,6 +1830,27 @@ class FrontierRLRunner:
                         optimizer_steps += 1
                         global_step += 1
                     kernel_backend = str(step_stats["kernel_backend"])
+
+            synth_count = 0
+            frontier_frac: float | None = None
+            if curriculum is not None:
+                if curriculum_synthesize_self_play:
+                    created = curriculum.synthesize_harder_variants(max_new=2)
+                    for variant in created:
+                        parent = task_registry.get(variant.parent_task_id)
+                        if parent is not None and variant.task_id not in task_registry:
+                            task_registry[variant.task_id] = ClientMatterTask(
+                                matter_id=variant.task_id,
+                                title=f"{parent.title} [Self-Play L{variant.difficulty}]",
+                                instruction=variant.prompt,
+                                documents=parent.documents,
+                                criteria=parent.criteria,
+                                max_steps=max(4, parent.max_steps - 1),
+                                domain=parent.domain,
+                            )
+                            synth_count += 1
+                c_stats = curriculum.stats()
+                frontier_frac = float(c_stats["frontier_fraction"])
 
             n_ep = max(len(round_rewards), 1)
             n_opt = max(len(losses), 1)
@@ -1586,6 +1880,15 @@ class FrontierRLRunner:
                 health_action=worst_health_action,
                 health_reasons=round_health_reasons,
                 skipped_unhealthy_steps=skipped_unhealthy,
+                turn_credit_mode=resolved_credit_mode,
+                anchor_group_count=round_anchor_groups,
+                shared_step_fraction=(
+                    round(sum(round_shared_fracs) / len(round_shared_fracs), 6)
+                    if round_shared_fracs
+                    else 0.0
+                ),
+                curriculum_frontier_fraction=frontier_frac,
+                curriculum_synthesized_variants=synth_count,
             )
             round_summaries.append(summary)
 
@@ -1887,10 +2190,14 @@ def create_vllm_rollout_fn(
         last_mask: list[int] = []
         last_old_lp: list[float] = []
         assistant_texts: list[str] = []
+        turn_token_spans: list[tuple[int, int]] = []
+        turn_process_rewards: list[float] = []
+        turn_state_hashes: list[int] = []
 
         for _ in range(int(max_steps)):
             if sandbox.completed or sandbox.execution_limit_reached:
                 break
+            anchor_hash = sandbox.state_fingerprint()
             prompt_ids = (
                 _encode_chat_prompt(active_tok, messages)
                 if active_tok is not None
@@ -1952,18 +2259,24 @@ def create_vllm_rollout_fn(
             last_input_ids = full_ids
             last_mask = [0] * len(prompt_ids) + [1] * len(comp_ids)
             last_old_lp = old_lp
+            turn_token_spans = [(max(0, len(prompt_ids) - 1), len(full_ids) - 1)]
+            turn_state_hashes.append(anchor_hash)
 
             assistant_texts.append(text)
             messages.append({"role": "assistant", "content": text})
             calls = parse_tool_calls(ConversationTurn(role="assistant", content=text))
             if not calls:
+                turn_process_rewards.append(0.0)
                 break
             tool_outputs: list[str] = []
+            step_reward = 0.0
             for call in calls:
-                res = sandbox.call_tool(
-                    str(call["name"]), dict(call.get("arguments") or {})
-                )
+                c_name = str(call["name"])
+                c_args = dict(call.get("arguments") or {})
+                res = sandbox.call_tool(c_name, c_args)
+                step_reward += sandbox.score_tool_step(c_name, c_args, res)
                 tool_outputs.append(json.dumps(res, ensure_ascii=False))
+            turn_process_rewards.append(round(step_reward, 6))
             messages.append({"role": "user", "content": "\n".join(tool_outputs)})
 
         if not last_input_ids:
@@ -1979,6 +2292,9 @@ def create_vllm_rollout_fn(
             old_logprobs=last_old_lp,
             deliverable_text=deliverable,
             steps_taken=sandbox.steps_taken,
+            turn_token_spans=turn_token_spans,
+            turn_process_rewards=turn_process_rewards,
+            turn_state_hashes=turn_state_hashes,
         )
 
     return _rollout
@@ -2183,6 +2499,7 @@ __all__ = [
     "FrontierRolloutSample",
     "VALID_FRONTIER_RL_BACKENDS",
     "VALID_FRONTIER_RL_OBJECTIVES",
+    "VALID_TURN_CREDIT_MODES",
     "VLLMLoRASyncClient",
     "apply_frontier_text_lora",
     "create_vllm_rollout_fn",

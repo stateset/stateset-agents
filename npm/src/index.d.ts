@@ -138,6 +138,23 @@ export interface RlBenchmarkRequest {
   include_poisoned_stress_test?: boolean;
   include_rust_kernel_bench?: boolean;
   rust_bench_repeats?: number;
+  include_turn_credit_ablation?: boolean;
+}
+
+export interface TurnCreditEpisode {
+  terminal_reward: number;
+  turn_process_rewards: number[];
+  turn_state_hashes?: Array<number | string>;
+}
+
+export interface TurnCreditAuditRequest {
+  episodes: TurnCreditEpisode[];
+  episode_weight?: number;
+  step_weight?: number;
+  gamma?: number;
+  normalize_std?: boolean;
+  turn_spans?: Array<Array<[number, number]>>;
+  seq_len?: number;
 }
 
 export class WeightStudioClient {
@@ -184,6 +201,10 @@ export class WeightStudioClient {
   getRlBenchmark<T = Record<string, unknown>>(options?: RequestOptions): Promise<T>;
   runRlBenchmark<T = Record<string, unknown>>(
     body?: RlBenchmarkRequest,
+    options?: RequestOptions,
+  ): Promise<T>;
+  auditTurnCredit<T = Record<string, unknown>>(
+    body: TurnCreditAuditRequest,
     options?: RequestOptions,
   ): Promise<T>;
 }

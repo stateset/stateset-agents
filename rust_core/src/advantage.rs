@@ -335,6 +335,210 @@ pub fn compute_sequence_ratio_stats_internal(
     }
 }
 
+/// Result of GiGPO (Group-in-Group Policy Optimization) macro + anchor-state step credit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GigpoStepResult {
+    pub episode_advantages: Vec<f64>,
+    pub step_returns: Vec<Vec<f64>>,
+    pub step_advantages: Vec<Vec<f64>>,
+    pub turn_advantages: Vec<Vec<f64>>,
+    pub anchor_group_count: usize,
+    pub shared_step_fraction: f64,
+}
+
+#[inline]
+fn sanitize_f64(v: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
+/// Compute GiGPO (Group-in-Group Policy Optimization) macro episode advantages
+/// combined with micro anchor-state step-group advantages.
+///
+/// For each episode ``i`` with terminal reward ``R_i``, per-turn process rewards
+/// ``r_{i,t}``, and canonical intermediate environment state hashes ``s_{i,t}``:
+/// 1. **Macro (Episode) Advantage:** ``A_ep[i] = R_i - mean(R)`` (optionally divided
+///    by population std when ``normalize_std == true``).
+/// 2. **Discounted Step Returns:** ``G_{i,t} = r_{i,t} + gamma * G_{i,t+1}`` backward.
+/// 3. **Micro (Anchor-State Step-Group) Advantage:** Turns sharing identical
+///    ``anchor_state_ids`` with ``|S| >= 2`` are centered within their anchor state
+///    group; singleton anchor states receive ``0.0`` micro advantage (zero spurious noise).
+/// 4. **Combined Turn Advantage:** ``A_{i,t} = episode_weight * A_ep[i] + step_weight * A_step[i,t]``.
+pub fn compute_gigpo_step_advantages_internal(
+    episode_rewards: &[f64],
+    step_rewards: &[Vec<f64>],
+    anchor_state_ids: &[Vec<u64>],
+    episode_weight: f64,
+    step_weight: f64,
+    gamma: f64,
+    normalize_std: bool,
+) -> GigpoStepResult {
+    let n = episode_rewards
+        .len()
+        .min(step_rewards.len())
+        .min(anchor_state_ids.len());
+    if n == 0 {
+        return GigpoStepResult {
+            episode_advantages: vec![],
+            step_returns: vec![],
+            step_advantages: vec![],
+            turn_advantages: vec![],
+            anchor_group_count: 0,
+            shared_step_fraction: 0.0,
+        };
+    }
+
+    let g = sanitize_f64(gamma).clamp(0.0, 1.0);
+    let w_ep = sanitize_f64(episode_weight);
+    let w_step = sanitize_f64(step_weight);
+
+    // 1. Macro episode advantages
+    let clean_ep: Vec<f64> = episode_rewards[..n].iter().map(|&r| sanitize_f64(r)).collect();
+    let episode_advantages = if n <= 1 {
+        vec![0.0; n]
+    } else {
+        let ep_mean = clean_ep.iter().sum::<f64>() / (n as f64);
+        let centered: Vec<f64> = clean_ep.iter().map(|&r| r - ep_mean).collect();
+        if normalize_std {
+            let var = centered.iter().map(|&c| c * c).sum::<f64>() / (n as f64);
+            let std = var.sqrt();
+            if std > 1e-8 {
+                centered.into_iter().map(|c| c / std).collect()
+            } else {
+                vec![0.0; n]
+            }
+        } else {
+            centered
+        }
+    };
+
+    // 2. Per-episode backward discounted step returns & anchor grouping
+    let mut step_returns: Vec<Vec<f64>> = Vec::with_capacity(n);
+    let mut step_advantages: Vec<Vec<f64>> = Vec::with_capacity(n);
+    let mut anchor_groups: std::collections::HashMap<u64, Vec<(usize, usize)>> =
+        std::collections::HashMap::new();
+    let mut total_steps = 0usize;
+
+    for i in 0..n {
+        let t_len = step_rewards[i].len().min(anchor_state_ids[i].len());
+        let mut rets = vec![0.0_f64; t_len];
+        let mut running = 0.0_f64;
+        for t in (0..t_len).rev() {
+            running = sanitize_f64(step_rewards[i][t]) + g * running;
+            rets[t] = running;
+        }
+        for t in 0..t_len {
+            anchor_groups
+                .entry(anchor_state_ids[i][t])
+                .or_default()
+                .push((i, t));
+        }
+        total_steps += t_len;
+        step_returns.push(rets);
+        step_advantages.push(vec![0.0_f64; t_len]);
+    }
+
+    // 3. Micro anchor-state step-group advantages
+    let mut anchor_group_count = 0usize;
+    let mut shared_steps = 0usize;
+
+    for members in anchor_groups.values() {
+        let m = members.len();
+        if m < 2 {
+            continue;
+        }
+        anchor_group_count += 1;
+        shared_steps += m;
+
+        let mean_g = members
+            .iter()
+            .map(|&(ep, t)| step_returns[ep][t])
+            .sum::<f64>()
+            / (m as f64);
+        if normalize_std {
+            let var = members
+                .iter()
+                .map(|&(ep, t)| {
+                    let d = step_returns[ep][t] - mean_g;
+                    d * d
+                })
+                .sum::<f64>()
+                / (m as f64);
+            let std = var.sqrt();
+            if std > 1e-8 {
+                for &(ep, t) in members {
+                    step_advantages[ep][t] = (step_returns[ep][t] - mean_g) / std;
+                }
+            }
+        } else {
+            for &(ep, t) in members {
+                step_advantages[ep][t] = step_returns[ep][t] - mean_g;
+            }
+        }
+    }
+
+    // 4. Combined per-turn advantages
+    let mut turn_advantages: Vec<Vec<f64>> = Vec::with_capacity(n);
+    for i in 0..n {
+        let ep_adv = episode_advantages[i];
+        let combined: Vec<f64> = step_advantages[i]
+            .iter()
+            .map(|&sa| w_ep * ep_adv + w_step * sa)
+            .collect();
+        turn_advantages.push(combined);
+    }
+
+    let shared_step_fraction = if total_steps > 0 {
+        (shared_steps as f64) / (total_steps as f64)
+    } else {
+        0.0
+    };
+
+    GigpoStepResult {
+        episode_advantages,
+        step_returns,
+        step_advantages,
+        turn_advantages,
+        anchor_group_count,
+        shared_step_fraction,
+    }
+}
+
+/// Expand ragged per-turn advantages onto a flat row-major ``[batch_size, seq_len]`` matrix.
+///
+/// Uncovered token positions (prompt tokens, tool observations, padding) remain exact ``0.0``.
+pub fn batch_expand_turn_advantages_internal(
+    turn_advantages: &[Vec<f64>],
+    turn_spans: &[Vec<(usize, usize)>],
+    seq_len: usize,
+) -> Vec<f64> {
+    let bsz = turn_advantages.len();
+    if bsz == 0 || seq_len == 0 {
+        return vec![];
+    }
+    let mut out = vec![0.0_f64; bsz * seq_len];
+    for b in 0..bsz {
+        let advs = &turn_advantages[b];
+        let spans = match turn_spans.get(b) {
+            Some(s) => s.as_slice(),
+            None => &[],
+        };
+        let row_base = b * seq_len;
+        for (&adv, &(s, e)) in advs.iter().zip(spans.iter()) {
+            let lo = s.min(seq_len);
+            let hi = e.min(seq_len);
+            if lo < hi {
+                let clean = sanitize_f64(adv);
+                out[row_base + lo..row_base + hi].fill(clean);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -475,5 +679,97 @@ mod tests {
         assert!((off.cispo_cap_fraction - (1.0 / 3.0)).abs() < 1e-12);
         assert!(off.effective_sample_size < 3.0 && off.effective_sample_size > 1.0);
         assert!(off.gspo_mean_seq_ratio > 1.0);
+    }
+
+    #[test]
+    fn test_gigpo_step_credit_rescues_good_early_tool_call() {
+        // Ep 0: good early tool call (+0.30) from shared anchor 100, late mistake -> terminal 0.25
+        // Ep 1: bad early tool call (-0.25) from shared anchor 100, lucky finish -> terminal 0.50
+        let ep_rewards = vec![0.25, 0.50];
+        let step_rewards = vec![vec![0.30, -0.10], vec![-0.25, 0.15]];
+        let anchors = vec![vec![100_u64, 201_u64], vec![100_u64, 202_u64]];
+
+        let res = compute_gigpo_step_advantages_internal(
+            &ep_rewards,
+            &step_rewards,
+            &anchors,
+            0.5,
+            1.0,
+            0.9,
+            false,
+        );
+        assert_eq!(res.anchor_group_count, 1);
+        assert!((res.shared_step_fraction - 0.5).abs() < 1e-12);
+        // Zero-sum within shared anchor group 100
+        assert!((res.step_advantages[0][0] + res.step_advantages[1][0]).abs() < 1e-12);
+        // Singleton anchors 201 & 202 get exact 0.0 micro advantage
+        assert_eq!(res.step_advantages[0][1], 0.0);
+        assert_eq!(res.step_advantages[1][1], 0.0);
+        // Good early step gets positive micro credit even though Ep 0 had lower terminal reward
+        assert!(res.step_advantages[0][0] > 0.0);
+        assert!(res.step_advantages[1][0] < 0.0);
+        // Combined turn advantage on turn 0 assigns right sign to both episodes
+        assert!(res.turn_advantages[0][0] > 0.0);
+        assert!(res.turn_advantages[1][0] < 0.0);
+    }
+
+    #[test]
+    fn test_gigpo_zero_step_weight_equals_dr_grpo() {
+        let ep_rewards = vec![0.2, 0.8, 1.0, 0.0];
+        let step_rewards = vec![vec![0.1, 0.2]; 4];
+        let anchors = vec![vec![1_u64, 2_u64]; 4];
+        let res = compute_gigpo_step_advantages_internal(
+            &ep_rewards,
+            &step_rewards,
+            &anchors,
+            1.0,
+            0.0,
+            0.98,
+            false,
+        );
+        let dr = compute_dr_grpo_advantages_for_group(&ep_rewards);
+        for (i, &expected) in dr.iter().enumerate() {
+            assert!((res.episode_advantages[i] - expected).abs() < 1e-12);
+            for &ta in &res.turn_advantages[i] {
+                assert!((ta - expected).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn test_gigpo_empty_and_singleton_and_nonfinite() {
+        let empty = compute_gigpo_step_advantages_internal(&[], &[], &[], 1.0, 0.5, 0.98, false);
+        assert!(empty.turn_advantages.is_empty());
+        assert_eq!(empty.anchor_group_count, 0);
+
+        let single = compute_gigpo_step_advantages_internal(
+            &[f64::NAN],
+            &[vec![f64::INFINITY]],
+            &[vec![42]],
+            1.0,
+            0.5,
+            0.98,
+            true,
+        );
+        assert_eq!(single.episode_advantages, vec![0.0]);
+        assert_eq!(single.turn_advantages, vec![vec![0.0]]);
+    }
+
+    #[test]
+    fn test_batch_expand_turn_advantages_masking_and_clamping() {
+        let turn_advs = vec![vec![1.5, -0.5], vec![0.25]];
+        let spans = vec![vec![(2, 4), (6, 12)], vec![(5, 3)]];
+        let flat = batch_expand_turn_advantages_internal(&turn_advs, &spans, 8);
+        assert_eq!(flat.len(), 16);
+        // Row 0: [0, 0, 1.5, 1.5, 0, 0, -0.5, -0.5]
+        assert_eq!(flat[0], 0.0);
+        assert_eq!(flat[1], 0.0);
+        assert_eq!(flat[2], 1.5);
+        assert_eq!(flat[3], 1.5);
+        assert_eq!(flat[4], 0.0);
+        assert_eq!(flat[6], -0.5);
+        assert_eq!(flat[7], -0.5);
+        // Row 1: inverted span (5, 3) ignored -> all zeros
+        assert!(flat[8..16].iter().all(|&v| v == 0.0));
     }
 }

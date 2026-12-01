@@ -897,6 +897,200 @@ def batch_score_hierarchical_rubrics(
     )
 
 
+def compute_gigpo_step_advantages(
+    episode_rewards: list[float] | np.ndarray,
+    step_rewards: list[list[float]],
+    anchor_state_ids: list[list[int]],
+    *,
+    episode_weight: float = 1.0,
+    step_weight: float = 0.5,
+    gamma: float = 0.98,
+    normalize_std: bool = False,
+) -> dict[str, Any]:
+    """Compute GiGPO macro episode + micro anchor-state step-group advantages.
+
+    Uses Rust ``stateset_rl_core.compute_gigpo_step_advantages`` when available
+    and falls back to an exact pure-Python implementation otherwise.
+    """
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_gigpo_step_advantages"):
+        ep_in = (
+            episode_rewards.tolist()
+            if isinstance(episode_rewards, np.ndarray)
+            else episode_rewards
+        )
+        try:
+            raw = cast(
+                dict[str, Any],
+                _rust_core.compute_gigpo_step_advantages(
+                    ep_in,
+                    step_rewards,
+                    anchor_state_ids,
+                    float(episode_weight),
+                    float(step_weight),
+                    float(gamma),
+                    bool(normalize_std),
+                ),
+            )
+        except OverflowError:
+            masked_anchors = [
+                [int(a) & 0xFFFFFFFFFFFFFFFF for a in row] for row in anchor_state_ids
+            ]
+            raw = cast(
+                dict[str, Any],
+                _rust_core.compute_gigpo_step_advantages(
+                    ep_in,
+                    step_rewards,
+                    masked_anchors,
+                    float(episode_weight),
+                    float(step_weight),
+                    float(gamma),
+                    bool(normalize_std),
+                ),
+            )
+        raw["rust_accelerated"] = True
+        return raw
+
+    ep_list = [
+        float(v) if np.isfinite(float(v)) else 0.0
+        for v in np.asarray(episode_rewards).tolist()
+    ]
+    step_list = [
+        [float(x) if np.isfinite(float(x)) else 0.0 for x in row]
+        for row in step_rewards
+    ]
+    anchor_list = [
+        [int(a) & 0xFFFFFFFFFFFFFFFF for a in row] for row in anchor_state_ids
+    ]
+
+    n = min(len(ep_list), len(step_list), len(anchor_list))
+    if n == 0:
+        return {
+            "episode_advantages": [],
+            "step_returns": [],
+            "step_advantages": [],
+            "turn_advantages": [],
+            "anchor_group_count": 0,
+            "shared_step_fraction": 0.0,
+            "rust_accelerated": False,
+        }
+
+    g = max(0.0, min(1.0, float(gamma) if np.isfinite(float(gamma)) else 0.0))
+    w_ep = float(episode_weight) if np.isfinite(float(episode_weight)) else 0.0
+    w_step = float(step_weight) if np.isfinite(float(step_weight)) else 0.0
+
+    clean_ep = ep_list[:n]
+    if n <= 1:
+        ep_advs = [0.0] * n
+    else:
+        ep_mean = sum(clean_ep) / n
+        centered = [r - ep_mean for r in clean_ep]
+        if normalize_std:
+            var = sum(c * c for c in centered) / n
+            std = float(np.sqrt(var))
+            ep_advs = [c / std for c in centered] if std > 1e-8 else [0.0] * n
+        else:
+            ep_advs = centered
+
+    step_returns: list[list[float]] = []
+    step_advantages: list[list[float]] = []
+    anchor_groups: dict[int, list[tuple[int, int]]] = {}
+    total_steps = 0
+
+    for i in range(n):
+        t_len = min(len(step_list[i]), len(anchor_list[i]))
+        rets = [0.0] * t_len
+        running = 0.0
+        for t in range(t_len - 1, -1, -1):
+            running = step_list[i][t] + g * running
+            rets[t] = running
+        for t in range(t_len):
+            anchor_groups.setdefault(anchor_list[i][t], []).append((i, t))
+        total_steps += t_len
+        step_returns.append(rets)
+        step_advantages.append([0.0] * t_len)
+
+    anchor_group_count = 0
+    shared_steps = 0
+    for members in anchor_groups.values():
+        m = len(members)
+        if m < 2:
+            continue
+        anchor_group_count += 1
+        shared_steps += m
+        mean_g = sum(step_returns[ep][t] for ep, t in members) / m
+        if normalize_std:
+            var = sum((step_returns[ep][t] - mean_g) ** 2 for ep, t in members) / m
+            std = float(np.sqrt(var))
+            if std > 1e-8:
+                for ep, t in members:
+                    step_advantages[ep][t] = (step_returns[ep][t] - mean_g) / std
+        else:
+            for ep, t in members:
+                step_advantages[ep][t] = step_returns[ep][t] - mean_g
+
+    turn_advantages = [
+        [w_ep * ep_advs[i] + w_step * sa for sa in step_advantages[i]] for i in range(n)
+    ]
+    shared_step_fraction = (shared_steps / total_steps) if total_steps > 0 else 0.0
+    return {
+        "episode_advantages": ep_advs,
+        "step_returns": step_returns,
+        "step_advantages": step_advantages,
+        "turn_advantages": turn_advantages,
+        "anchor_group_count": anchor_group_count,
+        "shared_step_fraction": shared_step_fraction,
+        "rust_accelerated": False,
+    }
+
+
+def batch_expand_turn_advantages(
+    turn_advantages: list[list[float]] | list[tuple[float, ...]],
+    turn_spans: list[list[tuple[int, int]]],
+    seq_len: int,
+) -> np.ndarray:
+    """Expand per-turn advantages onto a ``[B, seq_len]`` float64 matrix.
+
+    Prompt, tool-observation, and pad positions remain exact ``0.0``.
+    Uses Rayon-parallel ``stateset_rl_core.batch_expand_turn_advantages`` when available.
+    """
+    bsz = len(turn_advantages)
+    t_len = max(0, int(seq_len))
+    if bsz == 0 or t_len == 0:
+        return cast(np.ndarray, np.zeros((bsz, t_len), dtype=np.float64))
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "batch_expand_turn_advantages"):
+        spans_in = (
+            turn_spans
+            if len(turn_spans) >= bsz
+            else [*turn_spans, *([] for _ in range(bsz - len(turn_spans)))]
+        )
+        return cast(
+            np.ndarray,
+            np.asarray(
+                _rust_core.batch_expand_turn_advantages(
+                    turn_advantages, spans_in, t_len
+                ),
+                dtype=np.float64,
+            ),
+        )
+
+    adv_rows = [[float(x) for x in row] for row in turn_advantages]
+    span_rows = [
+        [(max(0, int(s)), max(0, int(e))) for s, e in row] for row in turn_spans
+    ]
+    if len(span_rows) < bsz:
+        span_rows.extend([[] for _ in range(bsz - len(span_rows))])
+
+    out = np.zeros((bsz, t_len), dtype=np.float64)
+    for b in range(bsz):
+        for adv, (s, e) in zip(adv_rows[b], span_rows[b], strict=False):
+            lo = min(s, t_len)
+            hi = min(e, t_len)
+            if lo < hi:
+                out[b, lo:hi] = adv if np.isfinite(adv) else 0.0
+    return cast(np.ndarray, out)
+
+
 def compute_reward_statistics(rewards: list[float]) -> dict[str, float]:
     """Compute comprehensive reward statistics."""
     if _RUST_AVAILABLE:
@@ -978,6 +1172,10 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
     group_ids = np.array([0, 0, 1, 1, 2, 2, 3, 3], dtype=np.int64)
     all_r = [rng.normal(0.0, 1.0, size=(128,)) for _ in range(256)]
     all_v = [rng.normal(0.0, 1.0, size=(129,)) for _ in range(256)]
+    gigpo_ep = rng.random(512, dtype=np.float64).tolist()
+    gigpo_steps = [rng.normal(0.0, 0.5, size=(8,)).tolist() for _ in range(512)]
+    gigpo_anchors = [[int(t * 16 + (i % 16)) for t in range(8)] for i in range(512)]
+    expand_spans = [[(t * 60 + 4, t * 60 + 48) for t in range(8)] for _ in range(512)]
 
     workloads: list[tuple[str, Any, Any]] = [
         (
@@ -1016,6 +1214,30 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
                 max(abs(float(a[k]) - float(b[k])) for k in a if k != "active_tokens")
             ),
         ),
+        (
+            "compute_gigpo_step_advantages",
+            lambda: compute_gigpo_step_advantages(
+                gigpo_ep,
+                gigpo_steps,
+                gigpo_anchors,
+                episode_weight=1.0,
+                step_weight=0.5,
+            ),
+            lambda a, b: float(
+                max(
+                    abs(x - y)
+                    for r1, r2 in zip(
+                        a["turn_advantages"], b["turn_advantages"], strict=True
+                    )
+                    for x, y in zip(r1, r2, strict=True)
+                )
+            ),
+        ),
+        (
+            "batch_expand_turn_advantages",
+            lambda: batch_expand_turn_advantages(gigpo_steps, expand_spans, 512),
+            lambda a, b: float(np.max(np.abs(a - b))),
+        ),
     ]
 
     kernels: dict[str, dict[str, float]] = {}
@@ -1045,6 +1267,8 @@ __all__ = [
     "is_rust_available",
     "compute_group_advantages",
     "compute_dr_grpo_advantages",
+    "compute_gigpo_step_advantages",
+    "batch_expand_turn_advantages",
     "compute_gae",
     "batch_compute_gae",
     "normalize_rewards",

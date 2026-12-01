@@ -229,9 +229,19 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
     rounds: 1,
     group_size: 2,
     include_rust_kernel_bench: false,
+    include_turn_credit_ablation: true,
+  });
+  await client.studio.auditTurnCredit({
+    episodes: [
+      { terminal_reward: 0.25, turn_process_rewards: [0.3, -0.1], turn_state_hashes: [1001, 2001] },
+      { terminal_reward: 0.5, turn_process_rewards: [-0.25, 0.15], turn_state_hashes: [1001, 2002] },
+    ],
+    episode_weight: 0.5,
+    step_weight: 1.0,
+    gamma: 0.9,
   });
 
-  assert.equal(calls.length, 13);
+  assert.equal(calls.length, 14);
   assert.equal(
     calls[0].url,
     "http://127.0.0.1:8765/api/weight-studio/rl/telemetry?limit=25&run_name=gspo-1",
@@ -260,4 +270,7 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
   assert.equal(calls[12].url, "http://127.0.0.1:8765/api/weight-studio/rl/benchmark");
   assert.equal(calls[12].method, "POST");
   assert.deepEqual(calls[12].body.objectives, ["dr_cispo", "gspo", "dapo", "grpo"]);
+  assert.equal(calls[13].url, "http://127.0.0.1:8765/api/weight-studio/rl/turn-credit");
+  assert.equal(calls[13].method, "POST");
+  assert.equal(calls[13].body.episodes.length, 2);
 });

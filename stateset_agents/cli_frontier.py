@@ -83,7 +83,7 @@ def frontier_rl(
     model: str | None = typer.Option(
         None,
         "--model",
-        help="Frontier RL model key, display name, or HF ID (omit or use --list to list all 5).",
+        help="Frontier RL model key, display name, or HF ID (omit or use --list to list all 6).",
     ),
     backend: str | None = typer.Option(
         None,
@@ -105,7 +105,7 @@ def frontier_rl(
         None, "--write-config", help="Write validated RL preview JSON to a file."
     ),
     list_models: bool = typer.Option(
-        False, "--list", help="List all 5 audited frontier RL models and exit."
+        False, "--list", help="List all 6 audited frontier RL models and exit."
     ),
     execute: bool = typer.Option(
         False,
@@ -173,6 +173,21 @@ def frontier_rl(
         False,
         "--checkpoint-every-round/--no-checkpoint-every-round",
         help="Persist pickle-free LoRA + AdamW safetensors checkpoints after each RL round.",
+    ),
+    turn_credit_mode: str = typer.Option(
+        "none",
+        "--turn-credit-mode",
+        help="Per-turn credit assignment mode: none, prm_discounted, gigpo, or hybrid.",
+    ),
+    step_credit_weight: float = typer.Option(
+        0.5,
+        "--step-credit-weight",
+        help="Weight for GiGPO micro anchor-state step credit or PRM blending (default 0.5).",
+    ),
+    adaptive_curriculum: bool = typer.Option(
+        False,
+        "--adaptive-curriculum/--no-adaptive-curriculum",
+        help="Prioritize 20-80% frontier-band tasks and synthesize harder self-play variants on mastery.",
     ),
 ) -> None:
     """Preview, export cluster launch bundles, or execute rank-64 Dr. GRPO + CISPO RL."""
@@ -261,6 +276,9 @@ def frontier_rl(
                 resume_from=resume_from,
                 checkpoint_every_round=checkpoint_every_round,
                 vllm_sync_client=sync_client,
+                turn_credit_mode=turn_credit_mode,
+                step_credit_weight=step_credit_weight,
+                use_adaptive_curriculum=adaptive_curriculum,
             )
             typer.echo(json.dumps(result.to_dict(), indent=2))
             return

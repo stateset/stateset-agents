@@ -1660,6 +1660,9 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
                 rust_bench_repeats=max(
                     1, min(5, int(body.get("rust_bench_repeats", 2)))
                 ),
+                include_turn_credit_ablation=bool(
+                    body.get("include_turn_credit_ablation", True)
+                ),
             )
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1676,6 +1679,82 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
             summary=(
                 f"RL Benchmark complete: {len(scorecard.objectives)} objectives · "
                 f"top={scorecard.top_objective} · sha={scorecard.metrics_sha256[:8]}"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
+    @api.post("/rl/turn-credit")
+    async def post_rl_turn_credit(request: Request) -> dict[str, Any]:
+        from ..core import rust_accelerator
+        from ..training.turn_credit import compute_gigpo_turn_advantages
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        raw_episodes = body.get("episodes")
+        if not isinstance(raw_episodes, list) or not raw_episodes:
+            raise HTTPException(
+                status_code=400,
+                detail="episodes must be a non-empty list of trajectory objects.",
+            )
+        try:
+            res = compute_gigpo_turn_advantages(
+                raw_episodes,
+                episode_weight=float(body.get("episode_weight", 1.0)),
+                step_weight=float(body.get("step_weight", 0.5)),
+                gamma=float(body.get("gamma", 0.98)),
+                normalize_std=bool(body.get("normalize_std", False)),
+            )
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        payload: dict[str, Any] = {
+            "episodes": [
+                {
+                    "episode_index": ep.episode_index,
+                    "terminal_reward": ep.terminal_reward,
+                    "turn_returns": list(ep.turn_returns),
+                    "turn_advantages": list(ep.turn_advantages),
+                    "mean_advantage": ep.mean_advantage,
+                }
+                for ep in res.episodes
+            ],
+            "episode_advantages": list(res.episode_advantages),
+            "step_advantages": [list(row) for row in res.step_advantages],
+            "anchor_group_count": res.anchor_group_count,
+            "shared_step_fraction": res.shared_step_fraction,
+            "rust_accelerated": res.rust_accelerated,
+        }
+        raw_spans = body.get("turn_spans")
+        raw_seq_len = body.get("seq_len")
+        if isinstance(raw_spans, list) and raw_seq_len is not None:
+            seq_len = max(1, min(16384, int(raw_seq_len)))
+            turn_advs = [list(ep.turn_advantages) for ep in res.episodes]
+            spans = [
+                [(int(pair[0]), int(pair[1])) for pair in row]
+                for row in raw_spans
+                if isinstance(row, list)
+            ]
+            payload["token_advantages"] = rust_accelerator.batch_expand_turn_advantages(
+                turn_advs, spans, seq_len
+            ).tolist()
+
+        rt = _rt()
+        rt.events.publish(
+            "rl_turn_credit",
+            source="studio_api",
+            tool="studio_turn_credit_audit",
+            summary=(
+                f"GiGPO Turn Credit audit: {len(res.episodes)} episodes · "
+                f"anchors={res.anchor_group_count} · shared={res.shared_step_fraction:.2f}"
             ),
             mutated=False,
             pulse="forward",
