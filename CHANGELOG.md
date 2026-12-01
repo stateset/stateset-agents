@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-11-30 — Controlled Multi-Model Frontier RL Stack, Trace-to-Sandbox Compiler, Live vLLM LoRA Sync & Rust Accelerator
+
+### Added
+
+- **Controlled Multi-Model Closed-Universe RL Stack (`ClientMatterSandbox`, `HierarchicalRubricReward`, `dr_cispo`, 5-Model Frontier Fine-Tuning)** (`stateset_agents/core/client_matter_sandbox.py`, `stateset_agents/rewards/rubric_reward.py`, `stateset_agents/training/frontier_rl.py`, `stateset_agents/training/controlled_study.py`, `stateset_agents/remote/tinker_rl.py`, `stateset_agents/cli_frontier.py`, `docs/CONTROLLED_RL_STACK.md`, `notebooks/controlled_frontier_rl_colab.ipynb`):
+  - Added closed-universe `ClientMatterSandbox` (7th domain in `MultiDomainSandboxPool` and `river_mcp_sandbox_factory`) with 6 confined workspace tools, custom `.json`/`.jsonl` matter loading, and `HierarchicalRubricReward` (binary pass/fail criteria fraction + full issue-group fraction + all-pass bonus, enforcing `length_penalty == 0.0` fail-closed).
+  - Added `dr_cispo` optimization preset (rank-64 attention-only LoRA + Dr. GRPO unscaled group-mean advantage & constant-length token-sum normalization + CISPO per-token clipped importance weights), audited 5-model frontier roster (**Muse Spark Open**, **Nemotron 3.5 Super VL**, **Beam 1.0**, **GLM-5.3**, and **Inkling 2 Small** via `TinkerRLRunner`), fail-closed River `MAX_LORA_RANK = 32` and NVFP4 guards, Nemotron 3.5 Super VL hyperparameter sweep transfer, cluster launch bundle export, and the 5th Colab notebook (`controlled_frontier_rl_colab.ipynb`).
+- **Disaggregated Async RL Production Upgrade (`VLLMLoRASyncClient`, Pickle-Free Resume & Policy-Lag Backpressure)** (`stateset_agents/training/frontier_rl.py`, `stateset_agents/cli_frontier.py`):
+  - Added `VLLMLoRASyncClient` with SSRF localhost/HTTPS validation, `/health` probing, configurable retries, and automatic `/v1/load_lora_adapter` + previous-adapter `/v1/unload_lora_adapter` hot-swapping between RL rounds, paired with dynamic `create_vllm_rollout_fn(active_model_fn=...)`.
+  - Added pickle-free `safetensors` resumable checkpoints (`adapter_model.safetensors`, `optimizer_state.safetensors`, `optimizer_meta.json`, `training_state.json`) with fail-closed `config_sha256` validation and `max_policy_lag_rounds` stale-rollout backpressure (`policy_version`, `dropped_stale_samples`).
+- **Production Trace-to-Sandbox & Binary Rubric Compiler (Full Control-Plane Parity)** (`stateset_agents/core/trace_sandbox_compiler.py`, `stateset_agents/cli_frontier.py`, `stateset_agents/weight_studio/router.py`, `stateset_agents/weight_studio/mcp_bridge.py`, `stateset_agents/mcp_server.py`, `npm/`):
+  - Converts OpenAI-chat or normalized production agent logs into deterministic offline replay sandboxes (`CompiledTraceSandbox`, compatible with `MCPRLEnvironment` via `verify_mcp`), binary issue-group rubrics, anti-reward-hacking canary reports (golden vs. empty deflection vs. forbidden claim vs. 25x verbose-padding length-hack immunity with `length_penalty == 0.0`), and `ClientMatterTask` JSONL datasets.
+  - Shipped with full parity across CLI (`stateset-agents compile-sandbox`), Weight Studio REST (`POST /api/weight-studio/rl/compile-sandbox`), stdio & Streamable HTTP MCP (`studio_compile_sandbox`, expanding to **40 stdio / 33 canonical HTTP Studio MCP tools**), and `@stateset/agents` TypeScript SDK (`client.studio.compileSandbox(...)`).
+- **Native Rust Accelerator `stateset_rl_core` v0.2.0 (`abi3-py310`)** (`rust_core/`, `stateset_agents/core/rust_accelerator.py`, `tests/unit/test_objectives_rust_parity.py`):
+  - Added Rayon-parallel zero-allocation `compute_dr_grpo_advantages` (up to **13.10x** vs. NumPy), zero-copy matrix `batch_score_hierarchical_rubrics` (up to **94.11x** vs. Python), `compute_cispo_surrogate`, `compute_dr_cispo_batch_loss` (**1.50x**), and `score_hierarchical_rubric`, alongside `batch_compute_gae` (**20.59x**) with `0.00e+00`–`4.44e-16` bit-exact Python/NumPy fallback parity and 21/21 native Cargo tests.
+- **SHA-256 Attested Local Verification Evidence Pack** (`scripts/generate_v1_1_verification_evidence.py`, `benchmark_results/controlled_frontier_rl/README.md`, `benchmark_results/controlled_frontier_rl/v1_1_verification_evidence.json`).
+
+### Fixed
+
+- **Rust PyO3 `clip_rewards` export name** (`rust_core/src/lib.rs`): added `#[pyo3(name = "clip_rewards")]` on `clip_rewards_py` so `stateset_agents.core.rust_accelerator.clip_rewards` invokes the compiled Rust kernel cleanly instead of raising `AttributeError`.
+
 ## [1.0.0] - 2026-11-30 — Open-Weight RL Leadership Suite, 3D Weight Studio & River AI 0.11 GA
 
 ### Added

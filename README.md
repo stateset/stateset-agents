@@ -139,7 +139,7 @@ and retained evidence lives in the [proof ledger](docs/PROOFS.md).
   CoreWeave, and Nebius reports now carry the exact clean harness commit and
   framework version. Historical schema-v1 or unrelated fresh canaries cannot
   satisfy the A+ gate.
-- **Current Python release:** `stateset-agents==1.0.0`, published from the
+- **Current Python release:** `stateset-agents==1.1.0`, published from the
   annotated release tag with build attestation and an isolated wheel smoke test.
 - **Node client:** the typed, zero-runtime-dependency `@stateset/agents`
   package is tested and release-wired in [`npm/`](npm/). Its first registry
@@ -395,7 +395,14 @@ coverage, live hardware attempts, and successful inference by provider.
 
 ## What's new
 
-**v1.0.0 (latest release; publication triggered by tag):**
+**v1.1.0 (latest release; publication triggered by tag):**
+
+- **Controlled Multi-Model Frontier RL Stack**: closed-universe `ClientMatterSandbox` (7th verifiable domain), `HierarchicalRubricReward` (enforced `length_penalty == 0.0`), rank-64 attention-only LoRA + `dr_cispo` (Dr. GRPO + CISPO), audited 5-model roster (Muse Spark Open, Nemotron 3.5 Super VL, Beam 1.0, GLM-5.3, Inkling 2 Small via Tinker), Nemotron sweep transfer + cluster launch bundles, and the 5th Colab notebook (`controlled_frontier_rl_colab.ipynb`).
+- **Disaggregated Async RL Production Upgrade**: live `VLLMLoRASyncClient` hot-swap (`/v1/load_lora_adapter`, `/v1/unload_lora_adapter`, `/health`, retries), dynamic `create_vllm_rollout_fn(active_model_fn=...)`, pickle-free safetensors resume checkpoints with fail-closed `config_sha256`, and `max_policy_lag_rounds` stale-sample backpressure.
+- **Production Trace-to-Sandbox & Binary Rubric Compiler**: compiles OpenAI-chat/JSONL logs into replay sandboxes (`CompiledTraceSandbox`), binary rubrics, anti-reward-hacking canary reports (25x verbose-padding length-hack immunity), and `ClientMatterTask` JSONL datasets across CLI (`compile-sandbox`), REST (`POST /api/weight-studio/rl/compile-sandbox`), stdio/HTTP MCP (`studio_compile_sandbox`, 40/33 tools), and `@stateset/agents` (`client.studio.compileSandbox(...)`).
+- **Native Rust Accelerator (`stateset_rl_core` v0.2.0, `abi3-py310`)**: Rayon-parallel Dr. GRPO advantages (13.10x), zero-copy batch hierarchical binary rubric scoring (94.11x), batch GAE (20.59x), and Dr. CISPO batch loss (1.50x) with bit-exact Python/NumPy fallback parity and 9,346 passing tests (`73.30%` coverage, `0` Bandit Med/High, `0` `pip-audit` CVEs).
+
+**v1.0.0:**
 
 - TODO: describe this release.
 
@@ -1473,8 +1480,8 @@ asyncio.run(main())
 ### Core (lightweight, stub‑ready)
 
 ```bash
-pip install "stateset-agents==1.0.0" # current stable release
-pip install "stateset-agents @ git+https://github.com/stateset/stateset-agents.git@v1.0.0"
+pip install "stateset-agents==1.1.0" # current stable release
+pip install "stateset-agents @ git+https://github.com/stateset/stateset-agents.git@v1.1.0"
 ```
 
 That's enough for the [five-minute demo](#the-improvement-loop), the stub
@@ -2325,7 +2332,7 @@ For complex runs prefer the Python API and the examples folder.
 - [`docs/COOKBOOK.md`](docs/COOKBOOK.md) — copy-paste recipes for 8 common workflows (look up what you need).
 - [`notebooks/README.md`](notebooks/README.md) — a map of the **ten bundled Colab notebooks**: which to open when.
 - [`benchmark_results/whitepaper_v1/`](benchmark_results/whitepaper_v1/) — first-party result artifacts including the §11.7 canonical positive result.
-- [`CHANGELOG.md`](CHANGELOG.md) — what changed in each release (latest release `v1.0.0`).
+- [`CHANGELOG.md`](CHANGELOG.md) — what changed in each release (latest release `v1.1.0`).
 - [`docs/RELEASE_EVIDENCE.md`](docs/RELEASE_EVIDENCE.md) — exact test,
   provider, GPU, cleanup, and publication claims for the current release.
 
