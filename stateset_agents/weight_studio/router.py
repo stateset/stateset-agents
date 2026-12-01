@@ -72,6 +72,9 @@ class StudioRuntime:
         )
         self.events = StudioEventBus()
         self.rl_telemetry: list[dict[str, Any]] = []
+        self.last_compiled_sandbox: dict[str, Any] | None = None
+        self.last_rust_benchmark: dict[str, Any] | None = None
+        self.last_rl_benchmark: dict[str, Any] | None = None
         self.rl_control_state: dict[str, Any] = {
             "status": "running",
             "last_action": "resume",
@@ -1477,6 +1480,7 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
         limit: int = Query(50, ge=1, le=200),
         run_name: str | None = Query(None),
     ) -> dict[str, Any]:
+        from ..core import rust_accelerator
         from ..training.chunked_rl_loss import triton_chunked_logprobs_available
 
         rt = _rt()
@@ -1490,6 +1494,12 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
         else:
             rows = rt.rl_telemetry[-limit:]
         latest = rows[-1] if rows else None
+        rust_avail = bool(rust_accelerator.is_rust_available())
+        rust_ver = (
+            getattr(rust_accelerator._rust_core, "__version__", None)
+            if rust_avail
+            else None
+        )
         return {
             "count": len(rows),
             "latest": latest,
@@ -1497,7 +1507,181 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
             "runs": rt.store.list_rl_runs(),
             "control": dict(rt.rl_control_state),
             "triton_available": bool(triton_chunked_logprobs_available()),
+            "rust_accelerator_available": rust_avail,
+            "rust_core_version": rust_ver,
+            "last_compiled_sandbox_available": rt.last_compiled_sandbox is not None,
+            "last_rust_benchmark": rt.last_rust_benchmark,
         }
+
+    @api.get("/rl/rust-bench")
+    async def get_rl_rust_bench(
+        repeats: int = Query(2, ge=1, le=10),
+    ) -> dict[str, Any]:
+        from ..core import rust_accelerator
+
+        rt = _rt()
+        bench = await asyncio.to_thread(
+            rust_accelerator.benchmark_rust_kernels, repeats=repeats
+        )
+        rt.last_rust_benchmark = bench
+        kernels = bench.get("kernels") or {}
+        top_speedup = max(
+            (float(v.get("speedup_x", 0.0)) for v in kernels.values()),
+            default=0.0,
+        )
+        rt.events.publish(
+            "rl_rust_bench",
+            source="studio_api",
+            tool="studio_rust_bench",
+            summary=(
+                f"Rust v{bench.get('rust_core_version') or 'fallback'} bench: "
+                f"{len(kernels)} kernels (peak {top_speedup:.1f}x)"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=bench,
+        )
+        return bench
+
+    @api.get("/rl/compiled-sandbox")
+    async def get_rl_compiled_sandbox() -> dict[str, Any]:
+        rt = _rt()
+        return {
+            "available": rt.last_compiled_sandbox is not None,
+            "report": rt.last_compiled_sandbox,
+        }
+
+    @api.post("/rl/rollout-health")
+    async def post_rl_rollout_health(request: Request) -> dict[str, Any]:
+        import numpy as np
+
+        from ..core import rust_accelerator
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        logp_cur = body.get("logp_cur")
+        logp_old = body.get("logp_old")
+        if logp_cur is None or logp_old is None:
+            raise HTTPException(
+                status_code=400,
+                detail="logp_cur and logp_old arrays are required.",
+            )
+        try:
+            cur_arr = np.asarray(logp_cur, dtype=np.float64)
+            old_arr = np.asarray(logp_old, dtype=np.float64)
+            mask_arr = (
+                np.asarray(body["mask"], dtype=np.float64)
+                if body.get("mask") is not None
+                else None
+            )
+            ref_arr = (
+                np.asarray(body["logp_ref"], dtype=np.float64)
+                if body.get("logp_ref") is not None
+                else None
+            )
+            verdict = rust_accelerator.assess_rollout_health(
+                cur_arr,
+                old_arr,
+                mask_arr,
+                logp_ref=ref_arr,
+                policy_lag=int(body.get("policy_lag", 0)),
+                kl_estimator=str(body.get("kl_estimator", "k3")),
+                max_kl=float(body.get("max_kl", 0.15)),
+                min_ess_ratio=float(body.get("min_ess_ratio", 0.25)),
+                max_policy_lag=int(body.get("max_policy_lag", 2)),
+            )
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        rt = _rt()
+        rt.events.publish(
+            "rl_rollout_health",
+            source="studio_api",
+            tool="studio_assess_rollout_health",
+            summary=(
+                f"Rust Health Guard: {verdict['action']} "
+                f"(ESS={verdict['ess_ratio']:.2f}, KL={verdict['kl_mean']:.4f})"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=verdict,
+        )
+        return verdict
+
+    @api.get("/rl/benchmark")
+    async def get_rl_benchmark() -> dict[str, Any]:
+        rt = _rt()
+        return {
+            "available": rt.last_rl_benchmark is not None,
+            "scorecard": rt.last_rl_benchmark,
+        }
+
+    @api.post("/rl/benchmark")
+    async def post_rl_benchmark(request: Request) -> dict[str, Any]:
+        from ..evaluation.rl_benchmark import RLBenchmarkConfig, run_rl_benchmark
+
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+
+        raw_objs = body.get("objectives")
+        if isinstance(raw_objs, str):
+            objectives = tuple(
+                o.strip().lower() for o in raw_objs.split(",") if o.strip()
+            )
+        elif isinstance(raw_objs, list):
+            objectives = tuple(
+                str(o).strip().lower() for o in raw_objs if str(o).strip()
+            )
+        else:
+            objectives = ("dr_cispo", "gspo", "dapo", "grpo")
+
+        try:
+            cfg = RLBenchmarkConfig(
+                objectives=objectives,
+                rounds=max(1, min(10, int(body.get("rounds", 2)))),
+                group_size=max(2, min(16, int(body.get("group_size", 4)))),
+                seed=int(body.get("seed", 42)),
+                rollout_health_guard=bool(body.get("rollout_health_guard", True)),
+                include_poisoned_stress_test=bool(
+                    body.get("include_poisoned_stress_test", True)
+                ),
+                include_rust_kernel_bench=bool(
+                    body.get("include_rust_kernel_bench", True)
+                ),
+                rust_bench_repeats=max(
+                    1, min(5, int(body.get("rust_bench_repeats", 2)))
+                ),
+            )
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt = _rt()
+        scorecard = await asyncio.to_thread(run_rl_benchmark, cfg)
+        payload = scorecard.to_dict()
+        payload["markdown"] = scorecard.render_markdown()
+        rt.last_rl_benchmark = payload
+        rt.events.publish(
+            "rl_benchmark",
+            source="studio_api",
+            tool="studio_rl_benchmark",
+            summary=(
+                f"RL Benchmark complete: {len(scorecard.objectives)} objectives · "
+                f"top={scorecard.top_objective} · sha={scorecard.metrics_sha256[:8]}"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
 
     @api.get("/rl/control")
     async def get_rl_control() -> dict[str, Any]:
@@ -1994,6 +2178,49 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         payload = report.to_dict()
+        tasks_preview: list[dict[str, Any]] = []
+        tasks_file = Path(report.compiled_tasks_path)
+        if tasks_file.is_file():
+            for raw_line in tasks_file.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    t_obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(t_obj, dict):
+                    continue
+                fixtures = t_obj.get("tool_fixtures") or []
+                rubric = t_obj.get("rubric") or []
+                tool_names = sorted(
+                    {
+                        str(f.get("tool_name", "")).strip()
+                        for f in fixtures
+                        if isinstance(f, dict) and str(f.get("tool_name", "")).strip()
+                    }
+                )
+                issue_groups = sorted(
+                    {
+                        str(c.get("issue_group", "")).strip()
+                        for c in rubric
+                        if isinstance(c, dict) and str(c.get("issue_group", "")).strip()
+                    }
+                )
+                tasks_preview.append(
+                    {
+                        "task_id": str(t_obj.get("task_id") or ""),
+                        "domain": str(t_obj.get("domain") or "enterprise"),
+                        "instruction_preview": str(t_obj.get("instruction") or "")[
+                            :120
+                        ],
+                        "tool_names": tool_names,
+                        "criteria_count": len(rubric),
+                        "issue_groups": issue_groups,
+                    }
+                )
+        payload["tasks_preview"] = tasks_preview
+        rt.last_compiled_sandbox = payload
         rt.events.publish(
             "rl_compile_sandbox",
             source="studio_api",

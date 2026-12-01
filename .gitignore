@@ -243,6 +243,19 @@ benchmark_results/agent_quality/*
 !benchmark_results/open_weight_rl/
 benchmark_results/open_weight_rl/*
 !benchmark_results/open_weight_rl/*.json
+!benchmark_results/controlled_frontier_rl/
+benchmark_results/controlled_frontier_rl/*
+!benchmark_results/controlled_frontier_rl/README.md
+!benchmark_results/controlled_frontier_rl/v1_1_verification_evidence.json
+!benchmark_results/controlled_frontier_rl/v1_2_benchmark_scorecard/
+benchmark_results/controlled_frontier_rl/v1_2_benchmark_scorecard/*
+!benchmark_results/controlled_frontier_rl/v1_2_benchmark_scorecard/scorecard.json
+!benchmark_results/controlled_frontier_rl/v1_2_benchmark_scorecard/scorecard.md
+!benchmark_results/training_contracts/
+benchmark_results/training_contracts/*
+!benchmark_results/training_contracts/20261201/
+!benchmark_results/training_contracts/20261201/amazon-ergo/
+!benchmark_results/training_contracts/20261201/amazon-ergo/metadata.json
 hpo_results/
 
 # Python package/typing artifacts

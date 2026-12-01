@@ -34,6 +34,8 @@ BLOCKED_KEYS = [
     "kimi-k3",
     "deepseek-v4.1-flash",
     "deepseek-v4.1-flash-1017",
+    "ergo",
+    "ergo-mxfp8",
 ]
 
 
@@ -60,6 +62,7 @@ def test_pinned_roster_and_actual_published_attention_targets(spec):
         "20261015/frontier-models",
         "20261017/deepseek-v4.1-flash-1017",
         "20261129/beam-1.0",
+        "20261201/amazon-ergo",
     )
     row = next(
         item
@@ -140,6 +143,41 @@ def test_beam_1_0_apache_native_frontier_path():
     assert report["license"] == "apache-2.0"
     assert report["full_size_training_verified"] is False
     assert report["config"]["lora_rank"] == 64
+
+
+def test_amazon_ergo_bf16_native_frontier_path_and_fsdp_plan():
+    spec = get_frontier_model("ergo-bf16")
+    require_frontier_training(spec)
+    report = describe_frontier_sft(FrontierSFTConfig(model="ergo-bf16", lora_rank=64))
+    assert spec.model_id == "Amazon-FMR/Ergo-bf16"
+    assert spec.architecture == "ErgoForCausalLM"
+    assert report["training_path_available"] is True
+    assert report["dequantize_to_bf16"] is False
+    assert report["license"] == "amazon-ergo-open-weight-license"
+    assert report["full_size_training_verified"] is False
+    assert report["config"]["lora_rank"] == 64
+
+    cfg = SimpleNamespace(model_type="ergo")
+    text = SimpleNamespace(base_model_fsdp_plan=None)
+    cfg.get_text_config = lambda: text
+    prepare_frontier_config(spec, cfg)
+    assert text.base_model_fsdp_plan == {
+        "tok_embeddings": "free_full_weight",
+        "layers.*": "free_full_weight",
+        "norm": "keep_full_weight",
+    }
+
+    # MXFP4 and MXFP8 variants remain explicitly blocked for naive backprop
+    for blocked_id in (
+        "ergo",
+        "Amazon-FMR/Ergo",
+        "ergo-mxfp8",
+        "Amazon-FMR/Ergo-mxfp8",
+    ):
+        blocked_spec = get_frontier_model(blocked_id)
+        assert blocked_spec.describe()["training_path_available"] is False
+        with pytest.raises(RuntimeError, match="Ergo-bf16"):
+            require_frontier_training(blocked_spec)
 
 
 @pytest.mark.parametrize(
@@ -372,8 +410,8 @@ def test_cli_roster_and_config_are_lightweight_and_report_blockers(tmp_path):
     result = runner.invoke(app, ["frontier-models"])
     assert result.exit_code == 0, result.output
     rows = json.loads(result.stdout)
-    assert len(rows) == 10
-    assert sum(row["training_path_available"] for row in rows) == 5
+    assert len(rows) == 13
+    assert sum(row["training_path_available"] for row in rows) == 6
     config = tmp_path / "sft.json"
     result = runner.invoke(
         app,

@@ -201,11 +201,12 @@ class DataLoader:
             score = sum(1 for keyword in keywords if keyword in query_lower)
             scores[task_type] = score
 
-        # Return the task type with highest score
+        # Return the task type with highest positive score, else "general"
         if scores:
-            return max(scores, key=lambda task_name: scores[task_name])
-        else:
-            return "general"
+            best = max(scores, key=lambda task_name: scores[task_name])
+            if scores[best] > 0:
+                return best
+        return "general"
 
     def split_train_eval(
         self,

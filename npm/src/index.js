@@ -404,6 +404,39 @@ export class WeightStudioClient {
       ...options,
     });
   }
+
+  getCompiledSandbox(options) {
+    return this._client.request("/api/weight-studio/rl/compiled-sandbox", options);
+  }
+
+  rustBench(params = {}, options) {
+    const qs = new URLSearchParams();
+    if (params.repeats !== undefined && params.repeats !== null) {
+      qs.set("repeats", String(params.repeats));
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return this._client.request(`/api/weight-studio/rl/rust-bench${suffix}`, options);
+  }
+
+  assessRolloutHealth(body, options) {
+    return this._client.request("/api/weight-studio/rl/rollout-health", {
+      method: "POST",
+      body,
+      ...options,
+    });
+  }
+
+  getRlBenchmark(options) {
+    return this._client.request("/api/weight-studio/rl/benchmark", options);
+  }
+
+  runRlBenchmark(body = {}, options) {
+    return this._client.request("/api/weight-studio/rl/benchmark", {
+      method: "POST",
+      body,
+      ...options,
+    });
+  }
 }
 
 /** Typed JSON-RPC 2.0 client for the Streamable HTTP MCP endpoint. */

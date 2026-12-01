@@ -486,6 +486,18 @@
               <span class="card-title">LIVE RL COCKPIT &amp; HACKING GUARD</span>
               <span id="rl-cockpit-pill" class="mono-accent">IDLE</span>
             </div>
+            <div class="card-title-row mb-6">
+              <span class="helper-copy" style="margin:0;">Accelerators</span>
+              <span id="rl-accelerator-badge" class="mono-accent" title="Native Rust stateset_rl_core &amp; Triton SRAM kernel status">CHECKING…</span>
+            </div>
+            <div class="card-title-row mb-6">
+              <span class="helper-copy" style="margin:0;">Policy / LoRA Sync</span>
+              <span id="rl-policy-sync-badge" class="mono-accent" title="Latest disaggregated async RL policy version, rollout staleness lag, and hot-swapped LoRA adapter">v0 · lag 0</span>
+            </div>
+            <div class="card-title-row mb-6">
+              <span class="helper-copy" style="margin:0;">Off-Policy Health</span>
+              <span id="rl-health-guard-badge" class="mono-accent" title="Sub-millisecond Rust v0.3.0 Kish ESS, Schulman k3 KL, and CISPO rollout health verdict">ESS 1.00 · KL 0.000 · CONTINUE</span>
+            </div>
             <div class="form-grid-2 mb-6">
               <select id="rl-run-select" class="precision-input mono" title="Select primary persisted SQLite RL run">
                 <option value="">All Persisted RL Runs</option>
@@ -503,8 +515,24 @@
             <div class="op-action-row mb-6">
               <button id="btn-rl-sandbox-pool" class="mini-btn full" title="Run concurrent commerce + coding + SQL + REST API + Docker SWE + Web Agent + Client Matter verifiable RL sandbox pool">🧪 7-Domain Pool</button>
               <button id="btn-rl-blueprint" class="mini-btn full" title="Generate 1-command Modal/RunPod/K8s chunked RL blueprint">☁️ Cloud Plan</button>
+              <button id="btn-rl-benchmark" class="mini-btn" title="Run controlled head-to-head RL objective benchmark (Dr. CISPO vs GSPO vs DAPO vs GRPO) + poisoned off-policy rollback proof">🏆 Bench RL</button>
             </div>
+            <div class="op-action-row mb-6">
+              <button id="btn-rl-compile-sandbox" class="mini-btn full" title="Compile production agent traces into offline replay sandboxes, binary rubrics &amp; anti-reward-hacking canary probes">🛠 Compile Traces → Sandbox</button>
+              <button id="btn-rl-rust-bench" class="mini-btn" title="Benchmark native Rust stateset_rl_core kernels (Dr. GRPO, CISPO, KL k3, GAE, Rubric) vs NumPy fallback">⚡ Rust Bench</button>
+              <button id="btn-rl-health-guard" class="mini-btn" title="Run sub-millisecond Rust Kish ESS + Schulman k3 KL off-policy rollout health guard">🩺 Health</button>
+            </div>
+            <div id="rl-rust-bench-summary" class="empty-hint mb-6">Run ⚡ Rust Bench to measure live native Rust vs NumPy kernel speedups &amp; float64 parity.</div>
+            <div id="rl-compile-sandbox-summary" class="empty-hint mb-6">Compiles OTLP/OpenAI traces into zero-length-penalty binary rubrics + canary separation proofs.</div>
             <div id="rl-cockpit-summary" class="empty-hint">Streams live GSPO/DAPO/GEPO/VAPO loss, reward, entropy &amp; OnlineRewardHackingGuard verdicts over SSE.</div>
+            <details id="rl-sandbox-inspector-drawer" class="cli-drawer mt-6">
+              <summary>Compiled-Sandbox Inspector (<span id="rl-sandbox-task-count">0</span>)</summary>
+              <div id="rl-sandbox-inspector" class="empty-hint mt-6">Click Compile Traces → Sandbox to inspect generated tool fixtures, binary rubric issue groups, and canary separation margins.</div>
+            </details>
+            <details id="rl-benchmark-drawer" class="cli-drawer mt-6">
+              <summary>RL Objective Scorecard (<span id="rl-benchmark-top">IDLE</span>)</summary>
+              <div id="rl-benchmark-scorecard" class="empty-hint mt-6">Click 🏆 Bench RL to compare Dr. CISPO, GSPO, DAPO &amp; GRPO from identical weights with Kish ESS, Schulman k3 KL &amp; poisoned rollback proof.</div>
+            </details>
             <details id="rl-traj-drawer" class="cli-drawer mt-6">
               <summary>Trajectory Credit Inspector (<span id="rl-traj-count">0</span>)</summary>
               <div id="rl-trajectory-list" class="empty-hint mt-6">Run 7-Domain Pool or stream RL trajectories to inspect per-turn PRM credit.</div>

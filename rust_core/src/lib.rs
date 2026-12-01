@@ -642,6 +642,272 @@ fn batch_score_hierarchical_rubrics<'py>(
     Ok(Array1::from_vec(rewards).to_pyarray(py))
 }
 
+/// Compute masked token-level KL divergence using Schulman's k1, k2, or k3 estimator over ``[B, T]``.
+///
+/// Returns ``(mean_kl, max_kl, active_tokens)``.
+#[pyfunction]
+#[pyo3(signature = (logp_cur, logp_ref, mask, estimator="k3", clamp=20.0))]
+fn compute_token_kl_divergence<'py>(
+    logp_cur: PyReadonlyArray2<'py, f64>,
+    logp_ref: PyReadonlyArray2<'py, f64>,
+    mask: PyReadonlyArray2<'py, f64>,
+    estimator: &str,
+    clamp: f64,
+) -> PyResult<(f64, f64, usize)> {
+    let cur = logp_cur.as_array();
+    let r = logp_ref.as_array();
+    let m = mask.as_array();
+    let (batch_size, seq_len) = cur.dim();
+    if r.dim() != (batch_size, seq_len) || m.dim() != (batch_size, seq_len) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "Shape mismatch between logp_cur, logp_ref, and mask",
+        ));
+    }
+    if batch_size == 0 || seq_len == 0 {
+        return Ok((0.0, 0.0, 0));
+    }
+    let est_mode: u8 = match estimator {
+        "k1" => 1,
+        "k2" => 2,
+        "k3" => 3,
+        other => {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "Unsupported KL estimator '{other}'; expected one of 'k1', 'k2', 'k3'"
+            )))
+        }
+    };
+
+    if let (Some(cs), Some(rs), Some(ms)) = (cur.as_slice(), r.as_slice(), m.as_slice()) {
+        if cs.len() >= 16_384 {
+            let chunk = 4_096usize;
+            let num_chunks = cs.len().div_ceil(chunk);
+            let (kl_sum, mask_sum, max_kl, active) = (0..num_chunks)
+                .into_par_iter()
+                .map(|ci| {
+                    let start = ci * chunk;
+                    let end = (start + chunk).min(cs.len());
+                    let mut ks = 0.0_f64;
+                    let mut msum = 0.0_f64;
+                    let mut mx = f64::NEG_INFINITY;
+                    let mut act = 0usize;
+                    for i in start..end {
+                        let w = ms[i];
+                        if w <= 0.0 {
+                            continue;
+                        }
+                        let d = (rs[i] - cs[i]).clamp(-clamp, clamp);
+                        let kl = match est_mode {
+                            1 => -d,
+                            2 => 0.5 * d * d,
+                            _ => d.exp() - d - 1.0,
+                        };
+                        ks += kl * w;
+                        msum += w;
+                        if kl > mx {
+                            mx = kl;
+                        }
+                        act += 1;
+                    }
+                    (ks, msum, mx, act)
+                })
+                .reduce(
+                    || (0.0, 0.0, f64::NEG_INFINITY, 0usize),
+                    |a, b| (a.0 + b.0, a.1 + b.1, a.2.max(b.2), a.3 + b.3),
+                );
+            if active == 0 || mask_sum <= 0.0 {
+                return Ok((0.0, 0.0, 0));
+            }
+            return Ok((kl_sum / mask_sum, max_kl, active));
+        }
+        return Ok(advantage::compute_token_kl_divergence_internal(
+            cs, rs, ms, estimator, clamp,
+        ));
+    }
+
+    let mut kl_sum = 0.0_f64;
+    let mut mask_sum = 0.0_f64;
+    let mut max_kl = f64::NEG_INFINITY;
+    let mut active = 0usize;
+    for b in 0..batch_size {
+        for t in 0..seq_len {
+            let w = m[[b, t]];
+            if w <= 0.0 {
+                continue;
+            }
+            let d = (r[[b, t]] - cur[[b, t]]).clamp(-clamp, clamp);
+            let kl = match est_mode {
+                1 => -d,
+                2 => 0.5 * d * d,
+                _ => d.exp() - d - 1.0,
+            };
+            kl_sum += kl * w;
+            mask_sum += w;
+            if kl > max_kl {
+                max_kl = kl;
+            }
+            active += 1;
+        }
+    }
+    if active == 0 || mask_sum <= 0.0 {
+        return Ok((0.0, 0.0, 0));
+    }
+    Ok((kl_sum / mask_sum, max_kl, active))
+}
+
+/// Fused single-pass computation of importance-ratio stats, Kish ESS, clip/CISPO fractions,
+/// and sequence-level GSPO geometric-mean ratio over ``[B, T]``.
+#[pyfunction]
+#[pyo3(signature = (logp_cur, logp_old, mask, clip_low=0.2, clip_high=0.2, is_cap=5.0, ratio_clamp=20.0))]
+#[allow(clippy::too_many_arguments)]
+fn compute_sequence_ratio_stats<'py>(
+    py: Python<'py>,
+    logp_cur: PyReadonlyArray2<'py, f64>,
+    logp_old: PyReadonlyArray2<'py, f64>,
+    mask: PyReadonlyArray2<'py, f64>,
+    clip_low: f64,
+    clip_high: f64,
+    is_cap: f64,
+    ratio_clamp: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let cur = logp_cur.as_array();
+    let old = logp_old.as_array();
+    let m = mask.as_array();
+    let (batch_size, seq_len) = cur.dim();
+    if old.dim() != (batch_size, seq_len) || m.dim() != (batch_size, seq_len) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "Shape mismatch between logp_cur, logp_old, and mask",
+        ));
+    }
+
+    let stats = if batch_size == 0 || seq_len == 0 {
+        advantage::SequenceRatioStats {
+            ratio_mean: 1.0,
+            ratio_max: 1.0,
+            clip_fraction: 0.0,
+            cispo_cap_fraction: 0.0,
+            effective_sample_size: 0.0,
+            gspo_mean_seq_ratio: 1.0,
+            active_tokens: 0,
+        }
+    } else if let (Some(cs), Some(os), Some(ms)) = (cur.as_slice(), old.as_slice(), m.as_slice()) {
+        if batch_size * seq_len >= 16_384 {
+            let lo = 1.0 - clip_low;
+            let hi = 1.0 + clip_high;
+            let (r_sum, r2_sum, m_sum, r_max, c_sum, ci_sum, act_tok, seq_sum, act_seq) =
+                (0..batch_size)
+                    .into_par_iter()
+                    .map(|b| {
+                        let base = b * seq_len;
+                        let mut rs = 0.0_f64;
+                        let mut r2 = 0.0_f64;
+                        let mut wm = 0.0_f64;
+                        let mut rx = f64::NEG_INFINITY;
+                        let mut cs_b = 0.0_f64;
+                        let mut cis_b = 0.0_f64;
+                        let mut at = 0usize;
+                        let mut row_diff = 0.0_f64;
+                        let mut row_m = 0.0_f64;
+                        for t in 0..seq_len {
+                            let idx = base + t;
+                            let w = ms[idx];
+                            if w <= 0.0 {
+                                continue;
+                            }
+                            let raw_d = cs[idx] - os[idx];
+                            let r = raw_d.clamp(-ratio_clamp, ratio_clamp).exp();
+                            rs += r * w;
+                            r2 += r * r * w;
+                            wm += w;
+                            if r > rx {
+                                rx = r;
+                            }
+                            if r < lo || r > hi {
+                                cs_b += w;
+                            }
+                            if r > is_cap {
+                                cis_b += w;
+                            }
+                            row_diff += raw_d * w;
+                            row_m += w;
+                            at += 1;
+                        }
+                        let (sr, aseq) = if row_m > 0.0 {
+                            ((row_diff / row_m).clamp(-ratio_clamp, ratio_clamp).exp(), 1usize)
+                        } else {
+                            (0.0, 0usize)
+                        };
+                        (rs, r2, wm, rx, cs_b, cis_b, at, sr, aseq)
+                    })
+                    .reduce(
+                        || (0.0, 0.0, 0.0, f64::NEG_INFINITY, 0.0, 0.0, 0usize, 0.0, 0usize),
+                        |a, b| {
+                            (
+                                a.0 + b.0,
+                                a.1 + b.1,
+                                a.2 + b.2,
+                                a.3.max(b.3),
+                                a.4 + b.4,
+                                a.5 + b.5,
+                                a.6 + b.6,
+                                a.7 + b.7,
+                                a.8 + b.8,
+                            )
+                        },
+                    );
+            if act_tok == 0 || m_sum <= 0.0 {
+                advantage::SequenceRatioStats {
+                    ratio_mean: 1.0,
+                    ratio_max: 1.0,
+                    clip_fraction: 0.0,
+                    cispo_cap_fraction: 0.0,
+                    effective_sample_size: 0.0,
+                    gspo_mean_seq_ratio: 1.0,
+                    active_tokens: 0,
+                }
+            } else {
+                advantage::SequenceRatioStats {
+                    ratio_mean: r_sum / m_sum,
+                    ratio_max: r_max,
+                    clip_fraction: c_sum / m_sum,
+                    cispo_cap_fraction: ci_sum / m_sum,
+                    effective_sample_size: if r2_sum > 0.0 {
+                        (r_sum * r_sum) / r2_sum
+                    } else {
+                        0.0
+                    },
+                    gspo_mean_seq_ratio: if act_seq > 0 {
+                        seq_sum / (act_seq as f64)
+                    } else {
+                        1.0
+                    },
+                    active_tokens: act_tok,
+                }
+            }
+        } else {
+            advantage::compute_sequence_ratio_stats_internal(
+                cs, os, ms, batch_size, seq_len, clip_low, clip_high, is_cap, ratio_clamp,
+            )
+        }
+    } else {
+        let cs: Vec<f64> = cur.iter().copied().collect();
+        let os: Vec<f64> = old.iter().copied().collect();
+        let ms: Vec<f64> = m.iter().copied().collect();
+        advantage::compute_sequence_ratio_stats_internal(
+            &cs, &os, &ms, batch_size, seq_len, clip_low, clip_high, is_cap, ratio_clamp,
+        )
+    };
+
+    let out = PyDict::new(py);
+    out.set_item("ratio_mean", stats.ratio_mean)?;
+    out.set_item("ratio_max", stats.ratio_max)?;
+    out.set_item("clip_fraction", stats.clip_fraction)?;
+    out.set_item("cispo_cap_fraction", stats.cispo_cap_fraction)?;
+    out.set_item("effective_sample_size", stats.effective_sample_size)?;
+    out.set_item("gspo_mean_seq_ratio", stats.gspo_mean_seq_ratio)?;
+    out.set_item("active_tokens", stats.active_tokens)?;
+    Ok(out)
+}
+
 /// Python module definition
 #[pymodule]
 fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -656,6 +922,8 @@ fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_ppo_surrogate, m)?)?;
     m.add_function(wrap_pyfunction!(compute_cispo_surrogate, m)?)?;
     m.add_function(wrap_pyfunction!(compute_dr_cispo_batch_loss, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_token_kl_divergence, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_sequence_ratio_stats, m)?)?;
     m.add_function(wrap_pyfunction!(score_hierarchical_rubric, m)?)?;
     m.add_function(wrap_pyfunction!(batch_score_hierarchical_rubrics, m)?)?;
     m.add_function(wrap_pyfunction!(batch_score_hierarchical_rubrics_matrix, m)?)?;

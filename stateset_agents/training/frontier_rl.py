@@ -99,6 +99,7 @@ class FrontierRLModelSpec:
 def _build_frontier_rl_registry() -> dict[str, FrontierRLModelSpec]:
     beam = get_frontier_model("beam-1.0")
     glm = get_frontier_model("glm5.3")
+    ergo_bf16 = get_frontier_model("ergo-bf16")
     entries = (
         FrontierRLModelSpec(
             key="muse-spark-open",
@@ -186,6 +187,24 @@ def _build_frontier_rl_registry() -> dict[str, FrontierRLModelSpec]:
                 "(supports rank-64 LoRA + CISPO + Dr. GRPO, including prior to weight release)."
             ),
         ),
+        FrontierRLModelSpec(
+            key="ergo-bf16",
+            display_name="Amazon Ergo",
+            model_id=ergo_bf16.model_id,
+            revision=ergo_bf16.revision,
+            architecture=ergo_bf16.architecture,
+            lora_target_regex=ergo_bf16.lora_regex,
+            default_backend="distributed_fsdp_vllm",
+            sft_entrypoint="stateset-agents frontier-sft --model ergo-bf16",
+            checkpoint_format=ergo_bf16.checkpoint_format,
+            trust_remote_code=ergo_bf16.trust_remote_code,
+            notes=(
+                "1.1T/55B-active MoE (64 layers: 1 dense + 63 MoE with 256 routed + 1 shared expert, "
+                "48 SWA-512 + 16 global GQA layers, 1M context, 128K output). Targets "
+                "layers.*.attention.{wqkv,wo} while leaving dense/MoE feed_forward blocks frozen; "
+                "pair BF16 FSDP learner with vLLM/SGLang MXFP4 rollout workers (Amazon-FMR/Ergo)."
+            ),
+        ),
     )
     return {e.key: e for e in entries}
 
@@ -196,6 +215,15 @@ FRONTIER_RL_MODELS: dict[str, FrontierRLModelSpec] = _build_frontier_rl_registry
 def resolve_frontier_rl_model(name: str) -> FrontierRLModelSpec:
     """Resolve a frontier RL model by key, display name, or official HF model ID."""
     needle = name.strip().casefold()
+    if needle in {"amazon-fmr/ergo", "amazon-fmr/ergo-mxfp8", "ergo-mxfp8"}:
+        raise ValueError(
+            f"{name!r} uses quantized MXFP4/MXFP8 packed experts that cannot be "
+            "backpropagated directly in local HF FSDP; use 'ergo-bf16' "
+            "('Amazon-FMR/Ergo-bf16') for RL training and pair with Amazon-FMR/Ergo "
+            "on vLLM/SGLang rollout workers."
+        )
+    if needle == "ergo":
+        return FRONTIER_RL_MODELS["ergo-bf16"]
     for spec in FRONTIER_RL_MODELS.values():
         if needle in {
             spec.key.casefold(),
@@ -434,6 +462,11 @@ class FrontierRLRoundSummary:
     checkpoint_path: str | None = None
     vllm_synced_adapter: str | None = None
     dropped_stale_samples: int = 0
+    ess_ratio: float = 1.0
+    kl_k3: float = 0.0
+    health_action: str = "CONTINUE"
+    health_reasons: list[str] = field(default_factory=list)
+    skipped_unhealthy_steps: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -867,10 +900,18 @@ class FrontierRLRunner:
         optimizer: Any,
         samples: list[FrontierRolloutSample],
         advantages: list[float],
+        *,
+        policy_lag: int = 0,
+        rollout_health_guard: bool = False,
+        health_max_kl: float = 0.15,
+        health_min_ess_ratio: float = 0.25,
+        health_max_policy_lag: int = 2,
     ) -> dict[str, Any]:
         """Run one ``dr_cispo`` / chunked policy-gradient backward & optimizer step."""
+        import numpy as np
         import torch
 
+        from stateset_agents.core import rust_accelerator
         from stateset_agents.training.chunked_rl_loss import chunked_rl_policy_loss
         from stateset_agents.training.objectives import OBJECTIVES, policy_loss
         from stateset_agents.training.rl_losses import gather_token_logprobs
@@ -953,6 +994,8 @@ class FrontierRLRunner:
                     ((old_logprobs - cur_lp_det) * m_det).sum().item()
                     / max(float(m_det.sum().item()), 1.0)
                 )
+                health_cur_lp = cur_lp_det
+                health_mask = m_det
         else:
             out_fb = model(input_ids)
             logits = out_fb.logits if hasattr(out_fb, "logits") else out_fb
@@ -971,14 +1014,22 @@ class FrontierRLRunner:
                 objective=obj,
             )
             loss = pl_res.loss
-            clip_frac = float(pl_res.metrics.get("clip_frac", 0.0))
+            clip_frac = float(
+                pl_res.metrics.get(
+                    "clip_fraction", pl_res.metrics.get("clip_frac", 0.0)
+                )
+            )
             mean_ratio = float(pl_res.metrics.get("ratio_mean", 1.0))
             pg_loss_val = float(
-                pl_res.metrics.get("pg_loss", float(pl_res.loss.detach().item()))
+                pl_res.metrics.get(
+                    "policy_loss",
+                    pl_res.metrics.get("pg_loss", float(pl_res.loss.detach().item())),
+                )
             )
             kernel_backend = "torch_full_logits"
             with torch.no_grad():
-                log_ratio = (cur_lp.detach() - old_logprobs).clamp(-20.0, 20.0)
+                cur_lp_det = cur_lp.detach()
+                log_ratio = (cur_lp_det - old_logprobs).clamp(-20.0, 20.0)
                 active = eff_mask > 0.5
                 max_ratio = (
                     float(torch.exp(log_ratio[active]).max().item())
@@ -986,16 +1037,43 @@ class FrontierRLRunner:
                     else 1.0
                 )
                 approx_kl = float(
-                    ((old_logprobs - cur_lp.detach()) * eff_mask).sum().item()
+                    ((old_logprobs - cur_lp_det) * eff_mask).sum().item()
                     / max(float(eff_mask.sum().item()), 1.0)
                 )
+                health_cur_lp = cur_lp_det
+                health_mask = eff_mask.detach()
 
-        loss.backward()
-        trainable_params = [p for p in model.parameters() if p.requires_grad]
-        if trainable_params and self.grad_clip_norm > 0.0:
-            torch.nn.utils.clip_grad_norm_(trainable_params, self.grad_clip_norm)
-        optimizer.step()
-        optimizer.zero_grad()
+        # Sub-millisecond Rust v0.3.0 Kish ESS / Schulman k3 KL / CISPO health guard
+        cur_np = np.asarray(health_cur_lp.cpu().to(torch.float64).numpy())
+        old_np = np.asarray(old_logprobs.detach().cpu().to(torch.float64).numpy())
+        mask_np = np.asarray(health_mask.cpu().to(torch.float64).numpy())
+        health = rust_accelerator.assess_rollout_health(
+            cur_np,
+            old_np,
+            mask_np,
+            logp_ref=old_np,
+            policy_lag=int(policy_lag),
+            kl_estimator="k3",
+            clip_low=float(self.config.clip_low),
+            clip_high=float(self.config.clip_high),
+            is_cap=float(self.config.async_is_clip_max),
+            max_kl=float(health_max_kl),
+            min_ess_ratio=float(health_min_ess_ratio),
+            max_policy_lag=int(health_max_policy_lag),
+        )
+        health_action = str(health["action"])
+        health_reasons = list(health.get("reasons") or [])
+        step_skipped = bool(rollout_health_guard and health_action == "ROLLBACK")
+
+        if step_skipped:
+            optimizer.zero_grad()
+        else:
+            loss.backward()
+            trainable_params = [p for p in model.parameters() if p.requires_grad]
+            if trainable_params and self.grad_clip_norm > 0.0:
+                torch.nn.utils.clip_grad_norm_(trainable_params, self.grad_clip_norm)
+            optimizer.step()
+            optimizer.zero_grad()
 
         return {
             "loss": float(loss.detach().item()),
@@ -1004,7 +1082,12 @@ class FrontierRLRunner:
             "mean_ratio": mean_ratio,
             "max_ratio": max_ratio,
             "approx_kl": approx_kl,
-            "trained_tokens": trained_tokens,
+            "kl_k3": float(health["kl_mean"]),
+            "ess_ratio": float(health["ess_ratio"]),
+            "health_action": health_action,
+            "health_reasons": health_reasons,
+            "step_skipped_by_health_guard": step_skipped,
+            "trained_tokens": 0 if step_skipped else trained_tokens,
             "kernel_backend": kernel_backend,
         }
 
@@ -1220,6 +1303,9 @@ class FrontierRLRunner:
         checkpoint_every_round: bool = False,
         vllm_sync_client: VLLMLoRASyncClient | None = None,
         max_policy_lag_rounds: int | None = None,
+        rollout_health_guard: bool = False,
+        health_max_kl: float = 0.15,
+        health_min_ess_ratio: float = 0.25,
     ) -> FrontierRLResult:
         """Execute multi-round rank-64 RL over StateSet Client Matter Sandboxes."""
         if rounds < 1:
@@ -1360,6 +1446,17 @@ class FrontierRLRunner:
             ratios: list[float] = []
             max_ratios: list[float] = []
             approx_kls: list[float] = []
+            kl_k3s: list[float] = []
+            ess_ratios: list[float] = []
+            round_health_reasons: list[str] = []
+            health_severity = {
+                "CONTINUE": 0,
+                "THROTTLE_ROLLOUTS": 1,
+                "SYNC_WEIGHTS_NOW": 2,
+                "ROLLBACK": 3,
+            }
+            worst_health_action = "CONTINUE"
+            skipped_unhealthy = 0
             trained_tokens = 0
             optimizer_steps = 0
             dropped_stale = 0
@@ -1412,9 +1509,30 @@ class FrontierRLRunner:
                     continue
 
                 retained_groups += 1
+                group_lag = max(
+                    (
+                        max(0, round_idx - int(s.policy_version))
+                        for s in group_samples
+                        if s.policy_version is not None
+                    ),
+                    default=0,
+                )
+                eff_max_lag = (
+                    int(max_policy_lag_rounds)
+                    if max_policy_lag_rounds is not None
+                    else 2
+                )
                 for _epoch in range(self.update_epochs):
                     step_stats = self._rl_step(
-                        model, optimizer, group_samples, advantages
+                        model,
+                        optimizer,
+                        group_samples,
+                        advantages,
+                        policy_lag=group_lag,
+                        rollout_health_guard=rollout_health_guard,
+                        health_max_kl=health_max_kl,
+                        health_min_ess_ratio=health_min_ess_ratio,
+                        health_max_policy_lag=eff_max_lag,
                     )
                     losses.append(float(step_stats["loss"]))
                     pg_losses.append(float(step_stats["pg_loss"]))
@@ -1422,9 +1540,22 @@ class FrontierRLRunner:
                     ratios.append(float(step_stats["mean_ratio"]))
                     max_ratios.append(float(step_stats["max_ratio"]))
                     approx_kls.append(float(step_stats["approx_kl"]))
-                    trained_tokens += int(step_stats["trained_tokens"])
-                    optimizer_steps += 1
-                    global_step += 1
+                    kl_k3s.append(float(step_stats["kl_k3"]))
+                    ess_ratios.append(float(step_stats["ess_ratio"]))
+                    act = str(step_stats.get("health_action", "CONTINUE"))
+                    if health_severity.get(act, 0) > health_severity.get(
+                        worst_health_action, 0
+                    ):
+                        worst_health_action = act
+                    for rsn in step_stats.get("health_reasons") or []:
+                        if rsn not in round_health_reasons:
+                            round_health_reasons.append(str(rsn))
+                    if step_stats.get("step_skipped_by_health_guard"):
+                        skipped_unhealthy += 1
+                    else:
+                        trained_tokens += int(step_stats["trained_tokens"])
+                        optimizer_steps += 1
+                        global_step += 1
                     kernel_backend = str(step_stats["kernel_backend"])
 
             n_ep = max(len(round_rewards), 1)
@@ -1450,6 +1581,11 @@ class FrontierRLRunner:
                 optimizer_steps=optimizer_steps,
                 kernel_backend=kernel_backend,
                 dropped_stale_samples=dropped_stale,
+                ess_ratio=sum(ess_ratios) / len(ess_ratios) if ess_ratios else 1.0,
+                kl_k3=sum(kl_k3s) / len(kl_k3s) if kl_k3s else 0.0,
+                health_action=worst_health_action,
+                health_reasons=round_health_reasons,
+                skipped_unhealthy_steps=skipped_unhealthy,
             )
             round_summaries.append(summary)
 
@@ -1853,6 +1989,8 @@ _RECOMMENDED_CLUSTER_NODES: dict[str, int] = {
     "nemotron-3.5-super-vl": 2,
     "beam-1.0": 8,
     "glm5.3": 8,
+    "ergo-bf16": 32,
+    "ergo": 32,
     "inkling-2-small": 0,
 }
 

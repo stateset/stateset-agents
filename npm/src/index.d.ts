@@ -105,6 +105,41 @@ export interface RlTrajectoryQueryParams {
   limit?: number;
 }
 
+export interface RustBenchParams {
+  repeats?: number;
+}
+
+export interface RolloutHealthRequest {
+  logp_cur: number[][];
+  logp_old: number[][];
+  mask?: number[][];
+  logp_ref?: number[][];
+  policy_lag?: number;
+  kl_estimator?: "k1" | "k2" | "k3";
+  max_kl?: number;
+  min_ess_ratio?: number;
+  max_policy_lag?: number;
+}
+
+export type RlBenchmarkObjective =
+  | "dr_cispo"
+  | "cispo"
+  | "dr_grpo"
+  | "gspo"
+  | "dapo"
+  | "grpo";
+
+export interface RlBenchmarkRequest {
+  objectives?: RlBenchmarkObjective[] | string;
+  rounds?: number;
+  group_size?: number;
+  seed?: number;
+  rollout_health_guard?: boolean;
+  include_poisoned_stress_test?: boolean;
+  include_rust_kernel_bench?: boolean;
+  rust_bench_repeats?: number;
+}
+
 export class WeightStudioClient {
   constructor(client: StateSet);
   listModels<T = Record<string, unknown>>(options?: RequestOptions): Promise<T>;
@@ -138,6 +173,17 @@ export class WeightStudioClient {
       max_steps?: number;
       require_canary_pass?: boolean;
     },
+    options?: RequestOptions,
+  ): Promise<T>;
+  getCompiledSandbox<T = Record<string, unknown>>(options?: RequestOptions): Promise<T>;
+  rustBench<T = Record<string, unknown>>(params?: RustBenchParams, options?: RequestOptions): Promise<T>;
+  assessRolloutHealth<T = Record<string, unknown>>(
+    body: RolloutHealthRequest,
+    options?: RequestOptions,
+  ): Promise<T>;
+  getRlBenchmark<T = Record<string, unknown>>(options?: RequestOptions): Promise<T>;
+  runRlBenchmark<T = Record<string, unknown>>(
+    body?: RlBenchmarkRequest,
     options?: RequestOptions,
   ): Promise<T>;
 }

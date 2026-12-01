@@ -450,6 +450,287 @@ def compute_dr_cispo_batch_loss(
     return loss_sum / denom, clipped_sum / safe_mask, ratio_sum / safe_mask
 
 
+def compute_token_kl_divergence(
+    logp_cur: np.ndarray,
+    logp_ref: np.ndarray,
+    mask: np.ndarray | None = None,
+    *,
+    estimator: str = "k3",
+    clamp: float = 20.0,
+) -> tuple[float, float, int]:
+    """Compute masked token-level KL divergence using Schulman's k1, k2, or k3 estimator.
+
+    Args:
+        logp_cur: Current policy token log-probabilities ``[B, T]`` (or 1D ``[T]``).
+        logp_ref: Reference policy token log-probabilities matching ``logp_cur``.
+        mask: Optional float mask matching ``logp_cur`` (defaults to all ones).
+        estimator: ``"k1"``, ``"k2"``, or ``"k3"`` (default, unbiased non-negative).
+        clamp: Symmetric clamp on ``logp_ref - logp_cur`` before exponentiation.
+
+    Returns:
+        Tuple of ``(mean_kl, max_kl, active_tokens)``.
+    """
+    if estimator not in ("k1", "k2", "k3"):
+        raise ValueError(
+            f"Unsupported KL estimator '{estimator}'; expected one of 'k1', 'k2', 'k3'"
+        )
+    cur = np.ascontiguousarray(logp_cur, dtype=np.float64)
+    ref = np.ascontiguousarray(logp_ref, dtype=np.float64)
+    if cur.ndim == 1:
+        cur = cur.reshape(1, -1)
+    if ref.ndim == 1:
+        ref = ref.reshape(1, -1)
+    if cur.shape != ref.shape:
+        raise ValueError("Shape mismatch between logp_cur and logp_ref")
+    if mask is None:
+        m = np.ones_like(cur, dtype=np.float64)
+    else:
+        m = np.ascontiguousarray(mask, dtype=np.float64)
+        if m.ndim == 1:
+            m = m.reshape(1, -1)
+        if m.shape != cur.shape:
+            raise ValueError("Shape mismatch between logp_cur and mask")
+
+    if cur.size == 0:
+        return 0.0, 0.0, 0
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_token_kl_divergence"):
+        mean_kl, max_kl, active = _rust_core.compute_token_kl_divergence(
+            cur, ref, m, str(estimator), float(clamp)
+        )
+        return float(mean_kl), float(max_kl), int(active)
+
+    active_mask = m > 0.0
+    active_count = int(np.sum(active_mask))
+    if active_count == 0:
+        return 0.0, 0.0, 0
+    weights = m[active_mask]
+    mask_sum = float(np.sum(weights))
+    if mask_sum <= 0.0:
+        return 0.0, 0.0, 0
+    d = np.clip(ref[active_mask] - cur[active_mask], -float(clamp), float(clamp))
+    if estimator == "k1":
+        kl = -d
+    elif estimator == "k2":
+        kl = 0.5 * d * d
+    else:
+        kl = np.exp(d) - d - 1.0
+    return float(np.sum(kl * weights) / mask_sum), float(np.max(kl)), active_count
+
+
+def compute_sequence_ratio_stats(
+    logp_cur: np.ndarray,
+    logp_old: np.ndarray,
+    mask: np.ndarray | None = None,
+    *,
+    clip_low: float = 0.2,
+    clip_high: float = 0.2,
+    is_cap: float = 5.0,
+    ratio_clamp: float = 20.0,
+) -> dict[str, float | int]:
+    """Fused importance-ratio diagnostics: mean/max ratio, clip & CISPO cap fractions, Kish ESS, and GSPO sequence ratio."""
+    cur = np.ascontiguousarray(logp_cur, dtype=np.float64)
+    old = np.ascontiguousarray(logp_old, dtype=np.float64)
+    if cur.ndim == 1:
+        cur = cur.reshape(1, -1)
+    if old.ndim == 1:
+        old = old.reshape(1, -1)
+    if cur.shape != old.shape:
+        raise ValueError("Shape mismatch between logp_cur and logp_old")
+    if mask is None:
+        m = np.ones_like(cur, dtype=np.float64)
+    else:
+        m = np.ascontiguousarray(mask, dtype=np.float64)
+        if m.ndim == 1:
+            m = m.reshape(1, -1)
+        if m.shape != cur.shape:
+            raise ValueError("Shape mismatch between logp_cur and mask")
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_sequence_ratio_stats"):
+        raw = cast(
+            dict[str, Any],
+            _rust_core.compute_sequence_ratio_stats(
+                cur,
+                old,
+                m,
+                float(clip_low),
+                float(clip_high),
+                float(is_cap),
+                float(ratio_clamp),
+            ),
+        )
+        return {
+            "ratio_mean": float(raw["ratio_mean"]),
+            "ratio_max": float(raw["ratio_max"]),
+            "clip_fraction": float(raw["clip_fraction"]),
+            "cispo_cap_fraction": float(raw["cispo_cap_fraction"]),
+            "effective_sample_size": float(raw["effective_sample_size"]),
+            "gspo_mean_seq_ratio": float(raw["gspo_mean_seq_ratio"]),
+            "active_tokens": int(raw["active_tokens"]),
+        }
+
+    empty: dict[str, float | int] = {
+        "ratio_mean": 1.0,
+        "ratio_max": 1.0,
+        "clip_fraction": 0.0,
+        "cispo_cap_fraction": 0.0,
+        "effective_sample_size": 0.0,
+        "gspo_mean_seq_ratio": 1.0,
+        "active_tokens": 0,
+    }
+    if cur.size == 0:
+        return empty
+    active = m > 0.0
+    active_tokens = int(np.sum(active))
+    if active_tokens == 0:
+        return empty
+
+    w_pos = np.where(active, m, 0.0)
+    mask_sum = float(np.sum(w_pos))
+    if mask_sum <= 0.0:
+        return empty
+
+    raw_diff = cur - old
+    clamped = np.clip(raw_diff, -float(ratio_clamp), float(ratio_clamp))
+    r_active = np.exp(clamped[active])
+    w_active = m[active]
+    ratio_sum = float(np.sum(r_active * w_active))
+    ratio_sq_sum = float(np.sum((r_active * r_active) * w_active))
+    lo = 1.0 - float(clip_low)
+    hi = 1.0 + float(clip_high)
+    clip_sum = float(np.sum(w_active[(r_active < lo) | (r_active > hi)]))
+    cispo_sum = float(np.sum(w_active[r_active > float(is_cap)]))
+
+    row_m = np.sum(w_pos, axis=1)
+    valid_rows = row_m > 0.0
+    if np.any(valid_rows):
+        row_log = np.sum(raw_diff * w_pos, axis=1)[valid_rows] / row_m[valid_rows]
+        gspo_mean = float(
+            np.mean(np.exp(np.clip(row_log, -float(ratio_clamp), float(ratio_clamp))))
+        )
+    else:
+        gspo_mean = 1.0
+
+    return {
+        "ratio_mean": ratio_sum / mask_sum,
+        "ratio_max": float(np.max(r_active)),
+        "clip_fraction": clip_sum / mask_sum,
+        "cispo_cap_fraction": cispo_sum / mask_sum,
+        "effective_sample_size": (
+            (ratio_sum * ratio_sum) / ratio_sq_sum if ratio_sq_sum > 0.0 else 0.0
+        ),
+        "gspo_mean_seq_ratio": gspo_mean,
+        "active_tokens": active_tokens,
+    }
+
+
+def assess_rollout_health(
+    logp_cur: np.ndarray,
+    logp_old: np.ndarray,
+    mask: np.ndarray | None = None,
+    *,
+    logp_ref: np.ndarray | None = None,
+    policy_lag: int = 0,
+    kl_estimator: str = "k3",
+    clip_low: float = 0.2,
+    clip_high: float = 0.28,
+    is_cap: float = 5.0,
+    max_kl: float = 0.15,
+    min_ess_ratio: float = 0.25,
+    max_cispo_cap_fraction: float = 0.15,
+    max_clip_fraction: float = 0.35,
+    max_policy_lag: int = 2,
+) -> dict[str, Any]:
+    """Sub-millisecond Rust-accelerated off-policy rollout staleness & KL guard.
+
+    Combines Kish effective sample size (ESS), PPO/DAPO clip fraction, CISPO
+    importance-weight cap saturation, GSPO sequence ratio, and optional
+    Schulman ``k1``/``k2``/``k3`` KL divergence into a single actionable verdict
+    (``CONTINUE``, ``THROTTLE_ROLLOUTS``, ``SYNC_WEIGHTS_NOW``, or ``ROLLBACK``).
+    """
+    ratio_stats = compute_sequence_ratio_stats(
+        logp_cur,
+        logp_old,
+        mask,
+        clip_low=clip_low,
+        clip_high=clip_high,
+        is_cap=is_cap,
+    )
+    active_tokens = int(ratio_stats["active_tokens"])
+    ess = float(ratio_stats["effective_sample_size"])
+    ess_ratio = ess / max(active_tokens, 1) if active_tokens > 0 else 1.0
+
+    kl_mean = 0.0
+    kl_max = 0.0
+    if logp_ref is not None:
+        kl_mean, kl_max, _ = compute_token_kl_divergence(
+            logp_cur, logp_ref, mask, estimator=kl_estimator
+        )
+
+    reasons: list[str] = []
+    action = "CONTINUE"
+    status = "healthy"
+
+    if active_tokens == 0:
+        reasons.append("no_active_tokens")
+    else:
+        if logp_ref is not None and kl_mean > 2.0 * max_kl:
+            action = "ROLLBACK"
+            status = "critical"
+            reasons.append(
+                f"kl_{kl_estimator}_critical:{kl_mean:.4f}>{2.0 * max_kl:.4f}"
+            )
+        elif ess_ratio < 0.5 * min_ess_ratio:
+            action = "ROLLBACK"
+            status = "critical"
+            reasons.append(f"ess_collapse:{ess_ratio:.3f}<{0.5 * min_ess_ratio:.3f}")
+        elif float(ratio_stats["ratio_max"]) > 50.0:
+            action = "ROLLBACK"
+            status = "critical"
+            reasons.append(f"ratio_spike:{float(ratio_stats['ratio_max']):.2f}>50.0")
+        else:
+            if policy_lag > max_policy_lag:
+                action = "SYNC_WEIGHTS_NOW"
+                status = "degraded"
+                reasons.append(f"policy_lag:{policy_lag}>{max_policy_lag}")
+            if ess_ratio < min_ess_ratio:
+                action = "SYNC_WEIGHTS_NOW"
+                status = "degraded"
+                reasons.append(f"low_ess_ratio:{ess_ratio:.3f}<{min_ess_ratio:.3f}")
+            if float(ratio_stats["cispo_cap_fraction"]) > max_cispo_cap_fraction:
+                action = "SYNC_WEIGHTS_NOW"
+                status = "degraded"
+                reasons.append(
+                    f"cispo_cap_saturated:{float(ratio_stats['cispo_cap_fraction']):.3f}>{max_cispo_cap_fraction:.3f}"
+                )
+            if action == "CONTINUE":
+                if logp_ref is not None and kl_mean > max_kl:
+                    action = "THROTTLE_ROLLOUTS"
+                    status = "warning"
+                    reasons.append(
+                        f"kl_{kl_estimator}_elevated:{kl_mean:.4f}>{max_kl:.4f}"
+                    )
+                if float(ratio_stats["clip_fraction"]) > max_clip_fraction:
+                    action = "THROTTLE_ROLLOUTS"
+                    status = "warning"
+                    reasons.append(
+                        f"high_clip_fraction:{float(ratio_stats['clip_fraction']):.3f}>{max_clip_fraction:.3f}"
+                    )
+
+    return {
+        "status": status,
+        "action": action,
+        "reasons": reasons,
+        "rust_accelerated": bool(_RUST_AVAILABLE),
+        "ess_ratio": round(float(ess_ratio), 6),
+        "kl_estimator": kl_estimator,
+        "kl_mean": round(float(kl_mean), 6),
+        "kl_max": round(float(kl_max), 6),
+        "policy_lag": int(policy_lag),
+        "ratio_stats": ratio_stats,
+    }
+
+
 def score_hierarchical_rubric(
     passed: list[bool],
     issue_groups: list[str],
@@ -671,6 +952,95 @@ class RunningRewardNormalizer:
         self.count = 0
 
 
+def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
+    """Benchmark native ``stateset_rl_core`` kernels against bit-exact Python/NumPy fallbacks."""
+    import time
+
+    global _RUST_AVAILABLE
+    reps = max(1, int(repeats))
+    rng = np.random.default_rng(42)
+    enabled = bool(_RUST_AVAILABLE)
+    rust_ver = getattr(_rust_core, "__version__", None) if enabled else None
+
+    def _time_fn(fn: Any) -> tuple[Any, float]:
+        out = fn()
+        t0 = time.perf_counter()
+        for _ in range(reps):
+            out = fn()
+        return out, round((time.perf_counter() - t0) * 1000.0 / reps, 3)
+
+    rewards_2d = rng.random((2048, 8), dtype=np.float64)
+    lp_cur = -rng.random((128, 256), dtype=np.float64) * 3.0 - 0.1
+    lp_old = lp_cur + rng.normal(0.0, 0.8, size=(128, 256))
+    adv = rng.normal(0.0, 1.0, size=(128,))
+    mask = (rng.random((128, 256)) > 0.15).astype(np.float64)
+    batch_mat = rng.random((4096, 8)) > 0.3
+    group_ids = np.array([0, 0, 1, 1, 2, 2, 3, 3], dtype=np.int64)
+    all_r = [rng.normal(0.0, 1.0, size=(128,)) for _ in range(256)]
+    all_v = [rng.normal(0.0, 1.0, size=(129,)) for _ in range(256)]
+
+    workloads: list[tuple[str, Any, Any]] = [
+        (
+            "compute_dr_grpo_advantages",
+            lambda: compute_dr_grpo_advantages(rewards_2d),
+            lambda a, b: float(np.max(np.abs(a - b))),
+        ),
+        (
+            "compute_dr_cispo_batch_loss",
+            lambda: compute_dr_cispo_batch_loss(
+                lp_cur, lp_old, adv, mask, is_cap=5.0, max_completion_length=256
+            ),
+            lambda a, b: float(max(abs(x - y) for x, y in zip(a, b, strict=True))),
+        ),
+        (
+            "batch_score_hierarchical_rubrics",
+            lambda: batch_score_hierarchical_rubrics(batch_mat, group_ids),
+            lambda a, b: float(np.max(np.abs(a - b))),
+        ),
+        (
+            "batch_compute_gae",
+            lambda: batch_compute_gae(all_r, all_v, 0.99, 0.95),
+            lambda a, b: float(
+                max(float(np.max(np.abs(x - y))) for x, y in zip(a, b, strict=True))
+            ),
+        ),
+        (
+            "compute_token_kl_divergence",
+            lambda: compute_token_kl_divergence(lp_cur, lp_old, mask, estimator="k3"),
+            lambda a, b: float(max(abs(a[0] - b[0]), abs(a[1] - b[1]))),
+        ),
+        (
+            "compute_sequence_ratio_stats",
+            lambda: compute_sequence_ratio_stats(lp_cur, lp_old, mask),
+            lambda a, b: float(
+                max(abs(float(a[k]) - float(b[k])) for k in a if k != "active_tokens")
+            ),
+        ),
+    ]
+
+    kernels: dict[str, dict[str, float]] = {}
+    for name, fn, err_fn in workloads:
+        primary_out, primary_ms = _time_fn(fn)
+        _RUST_AVAILABLE = False
+        try:
+            fallback_out, fallback_ms = _time_fn(fn)
+        finally:
+            _RUST_AVAILABLE = enabled
+        kernels[name] = {
+            "rust_ms": primary_ms,
+            "python_ms": fallback_ms,
+            "speedup_x": round(fallback_ms / max(primary_ms, 1e-6), 2),
+            "max_abs_err": err_fn(primary_out, fallback_out),
+        }
+
+    return {
+        "rust_available": enabled,
+        "rust_core_version": rust_ver,
+        "repeats": reps,
+        "kernels": kernels,
+    }
+
+
 __all__ = [
     "is_rust_available",
     "compute_group_advantages",
@@ -684,8 +1054,12 @@ __all__ = [
     "compute_ppo_surrogate",
     "compute_cispo_surrogate",
     "compute_dr_cispo_batch_loss",
+    "compute_token_kl_divergence",
+    "compute_sequence_ratio_stats",
+    "assess_rollout_health",
     "score_hierarchical_rubric",
     "batch_score_hierarchical_rubrics",
+    "benchmark_rust_kernels",
     "compute_reward_statistics",
     "RunningRewardNormalizer",
 ]

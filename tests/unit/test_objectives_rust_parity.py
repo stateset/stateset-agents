@@ -280,3 +280,114 @@ def test_full_rust_accelerator_surface_and_python_fallback_parity(monkeypatch):
     assert rust_accelerator.compute_dr_cispo_batch_loss(
         np.empty((0, 0)), np.empty((0, 0)), np.array([]), np.empty((0, 0))
     ) == (0.0, 0.0, 1.0)
+
+
+@pytest.mark.parametrize("estimator", ["k1", "k2", "k3"])
+def test_token_kl_divergence_matches_objectives_and_fallback_parity(
+    estimator: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rng = np.random.default_rng(123)
+    # Test both small (scalar path) and large (>= 16384 Rayon parallel path)
+    for shape in ((4, 8), (128, 256)):
+        lp_cur = -rng.random(shape, dtype=np.float64) * 3.0 - 0.1
+        lp_ref = lp_cur + rng.normal(0.0, 0.7, size=shape)
+        mask = (rng.random(shape) > 0.2).astype(np.float64)
+
+        rust_out = rust_accelerator.compute_token_kl_divergence(
+            lp_cur, lp_ref, mask, estimator=estimator
+        )
+        monkeypatch.setattr(rust_accelerator, "_RUST_AVAILABLE", False)
+        py_out = rust_accelerator.compute_token_kl_divergence(
+            lp_cur, lp_ref, mask, estimator=estimator
+        )
+        monkeypatch.undo()
+
+        assert rust_out[2] == py_out[2] == int(np.sum(mask > 0.0))
+        assert rust_out[0] == pytest.approx(py_out[0], abs=1e-12)
+        assert rust_out[1] == pytest.approx(py_out[1], abs=1e-12)
+
+        if estimator == "k3" and shape == (4, 8):
+            t_cur = torch.tensor(lp_cur, dtype=torch.float64)
+            t_ref = torch.tensor(lp_ref, dtype=torch.float64)
+            t_mask = torch.tensor(mask, dtype=torch.float64)
+            d = torch.clamp(t_ref - t_cur, -20.0, 20.0)
+            k3 = torch.exp(d) - d - 1.0
+            want_mean = float((k3 * t_mask).sum().item() / t_mask.sum().item())
+            assert rust_out[0] == pytest.approx(want_mean, abs=1e-12)
+
+    # 1D, mask=None, all-zero mask, empty & error handling
+    m1, mx1, n1 = rust_accelerator.compute_token_kl_divergence(
+        np.array([-1.0, -2.0]), np.array([-1.0, -2.0])
+    )
+    assert (m1, mx1, n1) == (0.0, 0.0, 2)
+    assert rust_accelerator.compute_token_kl_divergence(
+        np.empty((0, 0)), np.empty((0, 0)), np.empty((0, 0))
+    ) == (0.0, 0.0, 0)
+    assert rust_accelerator.compute_token_kl_divergence(
+        np.array([[-1.0, -2.0]]),
+        np.array([[-1.5, -2.5]]),
+        np.zeros((1, 2)),
+    ) == (0.0, 0.0, 0)
+    with pytest.raises(ValueError, match="Unsupported KL estimator"):
+        rust_accelerator.compute_token_kl_divergence(
+            np.array([[-1.0]]), np.array([[-1.0]]), estimator="k99"
+        )
+    with pytest.raises(ValueError, match="Shape mismatch"):
+        rust_accelerator.compute_token_kl_divergence(np.zeros((2, 3)), np.zeros((2, 4)))
+
+
+def test_sequence_ratio_stats_parity_and_ess_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # On-policy invariants
+    lp = np.asarray([[-1.0, -0.5, -2.0], [-1.5, -0.8, -0.2]], dtype=np.float64)
+    mask = np.asarray([[1.0, 1.0, 1.0], [1.0, 1.0, 0.0]], dtype=np.float64)
+    on = rust_accelerator.compute_sequence_ratio_stats(lp, lp, mask)
+    assert on["active_tokens"] == 5
+    assert on["ratio_mean"] == pytest.approx(1.0, abs=1e-12)
+    assert on["ratio_max"] == pytest.approx(1.0, abs=1e-12)
+    assert on["clip_fraction"] == pytest.approx(0.0, abs=1e-12)
+    assert on["cispo_cap_fraction"] == pytest.approx(0.0, abs=1e-12)
+    assert on["effective_sample_size"] == pytest.approx(5.0, abs=1e-12)
+    assert on["gspo_mean_seq_ratio"] == pytest.approx(1.0, abs=1e-12)
+
+    # Off-policy small & large (>= 16384 Rayon parallel) Rust vs NumPy parity
+    rng = np.random.default_rng(77)
+    for shape in ((4, 6), (128, 256)):
+        lp_cur = -rng.random(shape, dtype=np.float64) * 3.0 - 0.1
+        lp_old = lp_cur + rng.normal(0.0, 0.9, size=shape)
+        m = (rng.random(shape) > 0.15).astype(np.float64)
+
+        rust_s = rust_accelerator.compute_sequence_ratio_stats(
+            lp_cur, lp_old, m, clip_low=0.2, clip_high=0.28, is_cap=5.0
+        )
+        monkeypatch.setattr(rust_accelerator, "_RUST_AVAILABLE", False)
+        py_s = rust_accelerator.compute_sequence_ratio_stats(
+            lp_cur, lp_old, m, clip_low=0.2, clip_high=0.28, is_cap=5.0
+        )
+        monkeypatch.undo()
+
+        assert rust_s["active_tokens"] == py_s["active_tokens"]
+        for key in (
+            "ratio_mean",
+            "ratio_max",
+            "clip_fraction",
+            "cispo_cap_fraction",
+            "effective_sample_size",
+            "gspo_mean_seq_ratio",
+        ):
+            assert float(rust_s[key]) == pytest.approx(
+                float(py_s[key]), rel=1e-11, abs=1e-11
+            )
+
+    # Empty, all-masked, & mismatch guards
+    empty = rust_accelerator.compute_sequence_ratio_stats(
+        np.empty((0, 0)), np.empty((0, 0)), np.empty((0, 0))
+    )
+    assert empty["active_tokens"] == 0 and empty["ratio_mean"] == 1.0
+    zeroed = rust_accelerator.compute_sequence_ratio_stats(lp, lp, np.zeros_like(lp))
+    assert zeroed["active_tokens"] == 0 and zeroed["effective_sample_size"] == 0.0
+    with pytest.raises(ValueError, match="Shape mismatch"):
+        rust_accelerator.compute_sequence_ratio_stats(
+            np.zeros((2, 3)), np.zeros((2, 4))
+        )

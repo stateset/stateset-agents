@@ -269,6 +269,8 @@ class WandBIntegration:
         """Log trajectory data with rich analysis"""
         if not self.is_initialized or not self.config.log_trajectories:
             return
+        if not trajectories or not rewards:
+            return
         wb = _require_wandb()
 
         # Store trajectory history
@@ -690,27 +692,35 @@ class WandBIntegration:
             return
         wb = _require_wandb()
 
+        tmp_path: str | None = None
         try:
             # Create temporary file
             with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as tmp_file:
+                tmp_path = tmp_file.name
                 if TORCH_AVAILABLE and hasattr(model, "state_dict"):
-                    torch.save(model.state_dict(), tmp_file.name)
+                    torch.save(model.state_dict(), tmp_path)
                 else:
                     # Fallback for non-PyTorch models
                     import pickle
 
                     pickle.dump(model, tmp_file)
+                    tmp_file.flush()
 
-                # Create artifact
-                artifact = wb.Artifact(name=name, type="model", metadata=metadata or {})
+            # Create artifact
+            artifact = wb.Artifact(name=name, type="model", metadata=metadata or {})
 
-                artifact.add_file(tmp_file.name)
-                wb.log_artifact(artifact)
+            artifact.add_file(tmp_path)
+            wb.log_artifact(artifact)
 
-                logger.info(f"Saved model artifact: {name}")
+            logger.info(f"Saved model artifact: {name}")
 
         except WANDB_EXCEPTIONS as e:
             logger.error(f"Failed to save model artifact: {e}")
+        finally:
+            if tmp_path is not None:
+                from pathlib import Path
+
+                Path(tmp_path).unlink(missing_ok=True)
 
     def create_summary_report(self) -> dict[str, Any]:
         """Create a comprehensive summary report"""
@@ -759,7 +769,7 @@ class WandBIntegration:
             self.create_summary_report()
 
             # Finish run
-            wandb.finish()
+            _require_wandb().finish()
 
             self.is_initialized = False
             logger.info("Finished W&B run")

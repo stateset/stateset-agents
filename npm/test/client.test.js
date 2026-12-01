@@ -215,8 +215,23 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
   await client.studio.recordRlTrajectory({ trajectory_id: "t-1", domain: "commerce", verified: true });
   await client.studio.queryRlTrajectories({ domain: "commerce", failed_only: true, limit: 10 });
   await client.studio.compileSandbox({ demo: true, min_separation: 0.3 });
+  await client.studio.getCompiledSandbox();
+  await client.studio.rustBench({ repeats: 2 });
+  await client.studio.assessRolloutHealth({
+    logp_cur: [[-1.05, -0.82]],
+    logp_old: [[-1.0, -0.8]],
+    kl_estimator: "k3",
+    policy_lag: 0,
+  });
+  await client.studio.getRlBenchmark();
+  await client.studio.runRlBenchmark({
+    objectives: ["dr_cispo", "gspo", "dapo", "grpo"],
+    rounds: 1,
+    group_size: 2,
+    include_rust_kernel_bench: false,
+  });
 
-  assert.equal(calls.length, 8);
+  assert.equal(calls.length, 13);
   assert.equal(
     calls[0].url,
     "http://127.0.0.1:8765/api/weight-studio/rl/telemetry?limit=25&run_name=gspo-1",
@@ -233,4 +248,16 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
   );
   assert.equal(calls[7].url, "http://127.0.0.1:8765/api/weight-studio/rl/compile-sandbox");
   assert.equal(calls[7].body.demo, true);
+  assert.equal(calls[8].url, "http://127.0.0.1:8765/api/weight-studio/rl/compiled-sandbox");
+  assert.equal(calls[8].method, "GET");
+  assert.equal(calls[9].url, "http://127.0.0.1:8765/api/weight-studio/rl/rust-bench?repeats=2");
+  assert.equal(calls[9].method, "GET");
+  assert.equal(calls[10].url, "http://127.0.0.1:8765/api/weight-studio/rl/rollout-health");
+  assert.equal(calls[10].method, "POST");
+  assert.equal(calls[10].body.kl_estimator, "k3");
+  assert.equal(calls[11].url, "http://127.0.0.1:8765/api/weight-studio/rl/benchmark");
+  assert.equal(calls[11].method, "GET");
+  assert.equal(calls[12].url, "http://127.0.0.1:8765/api/weight-studio/rl/benchmark");
+  assert.equal(calls[12].method, "POST");
+  assert.deepEqual(calls[12].body.objectives, ["dr_cispo", "gspo", "dapo", "grpo"]);
 });

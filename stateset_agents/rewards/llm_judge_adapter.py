@@ -94,11 +94,12 @@ class LLMJudgeReward(RewardFunction):
             logger.warning("LLMJudge evaluation failed: %s", exc)
             score = 0.5  # Neutral fallback
 
+        judge_cfg = getattr(self.judge, "config", None)
         return RewardResult(
             score=float(score),
             components={"llm_judge": float(score)},
             metadata={
-                "judge_model": getattr(self.judge.config, "model_name", "unknown")
+                "judge_model": getattr(judge_cfg, "model_name", "unknown"),
             },
         )
 
@@ -225,22 +226,25 @@ class LLMJudgeRewardWithFallback(RewardFunction):
 
         if self._judge_available and self.judge is not None:
             query, response = _extract_query_and_response(turns, context)
-            try:
-                judge_score = await self.judge.evaluate(query=query, response=response)
-                combined = (
-                    self.judge_weight * judge_score
-                    + self.heuristic_weight * heuristic_score
-                )
-                return RewardResult(
-                    score=combined,
-                    components={
-                        "llm_judge": judge_score,
-                        "heuristic": heuristic_score,
-                    },
-                    metadata={"mode": "llm_judge"},
-                )
-            except Exception as exc:
-                logger.warning("LLM judge failed, using heuristic: %s", exc)
+            if response:
+                try:
+                    judge_score = float(
+                        await self.judge.evaluate(query=query, response=response)
+                    )
+                    combined = (
+                        self.judge_weight * judge_score
+                        + self.heuristic_weight * heuristic_score
+                    )
+                    return RewardResult(
+                        score=combined,
+                        components={
+                            "llm_judge": judge_score,
+                            "heuristic": heuristic_score,
+                        },
+                        metadata={"mode": "llm_judge"},
+                    )
+                except Exception as exc:
+                    logger.warning("LLM judge failed, using heuristic: %s", exc)
 
         # Fallback to heuristic only
         return RewardResult(

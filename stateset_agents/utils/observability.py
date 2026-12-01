@@ -344,23 +344,20 @@ class ObservabilityTracer:
             span.tags["error.type"] = type(error).__name__
             self.metrics.error_spans += 1
 
-        # Remove from active spans
+        # Remove from active spans (idempotent against duplicate finish_span calls)
         if span.span_id in self.active_spans:
             del self.active_spans[span.span_id]
+            self.metrics.active_spans = max(0, self.metrics.active_spans - 1)
 
         self._pop_span()
 
-        # Update metrics
-        self.metrics.active_spans -= 1
-
         # Update average duration
-        total_duration = self.metrics.average_span_duration * (
-            self.metrics.total_spans - 1
-        )
+        completed_count = max(1, self.metrics.total_spans - self.metrics.active_spans)
+        total_duration = self.metrics.average_span_duration * (completed_count - 1)
         duration_ms = span.duration_ms or 0.0
         self.metrics.average_span_duration = (
             total_duration + duration_ms
-        ) / self.metrics.total_spans
+        ) / completed_count
 
         # OpenTelemetry integration
         if HAS_OPENTELEMETRY and hasattr(self, "span_duration"):

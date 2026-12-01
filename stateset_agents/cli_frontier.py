@@ -534,3 +534,85 @@ def compile_sandbox(
         typer.echo(json.dumps(report.to_dict(), indent=2))
     except (ValueError, RuntimeError, OSError) as exc:
         raise typer.BadParameter(str(exc)) from exc
+
+
+@app.command("benchmark-rl")
+def benchmark_rl(
+    objectives: str = typer.Option(
+        "dr_cispo,gspo,dapo,grpo",
+        "--objectives",
+        help="Comma-separated RL objectives to compare head-to-head (dr_cispo,cispo,dr_grpo,gspo,dapo,grpo).",
+    ),
+    rounds: int = typer.Option(
+        3,
+        "--rounds",
+        min=1,
+        max=20,
+        help="Training rounds per objective from identical initial weights.",
+    ),
+    group_size: int = typer.Option(
+        4,
+        "--group-size",
+        min=2,
+        max=32,
+        help="Rollouts per task group.",
+    ),
+    traces: Path | None = typer.Option(
+        None,
+        "--traces",
+        help="Optional production trace .json/.jsonl file to compile into verifiable sandboxes (defaults to demo traces).",
+    ),
+    output_dir: Path | None = typer.Option(
+        None,
+        "--output-dir",
+        help="Optional directory to write tamper-evident scorecard.json and scorecard.md.",
+    ),
+    seed: int = typer.Option(42, "--seed", help="Deterministic random seed."),
+    health_guard: bool = typer.Option(
+        True,
+        "--health-guard/--no-health-guard",
+        help="Enable Rust v0.3.0 Kish ESS / Schulman k3 KL off-policy rollout health guard.",
+    ),
+    stress_test: bool = typer.Option(
+        True,
+        "--stress-test/--no-stress-test",
+        help="Include guarded-vs-unguarded poisoned off-policy rollback stress test.",
+    ),
+    rust_bench: bool = typer.Option(
+        True,
+        "--rust-bench/--no-rust-bench",
+        help="Include native Rust stateset_rl_core vs NumPy kernel micro-benchmark.",
+    ),
+    as_markdown: bool = typer.Option(
+        False,
+        "--markdown",
+        help="Print the GitHub-flavored Markdown scorecard instead of JSON.",
+    ),
+) -> None:
+    """Run a controlled multi-algorithm RL benchmark scorecard (dr_cispo vs gspo vs dapo vs grpo)."""
+    from stateset_agents.evaluation.rl_benchmark import (
+        RLBenchmarkConfig,
+        run_rl_benchmark,
+    )
+
+    try:
+        parsed_objectives = tuple(
+            o.strip().lower() for o in objectives.split(",") if o.strip()
+        )
+        cfg = RLBenchmarkConfig(
+            objectives=parsed_objectives,
+            rounds=rounds,
+            group_size=group_size,
+            seed=seed,
+            rollout_health_guard=health_guard,
+            include_poisoned_stress_test=stress_test,
+            include_rust_kernel_bench=rust_bench,
+            traces_path=str(traces) if traces is not None else None,
+        )
+        scorecard = run_rl_benchmark(cfg, output_dir=output_dir)
+        if as_markdown:
+            typer.echo(scorecard.render_markdown())
+        else:
+            typer.echo(json.dumps(scorecard.to_dict(), indent=2))
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from exc

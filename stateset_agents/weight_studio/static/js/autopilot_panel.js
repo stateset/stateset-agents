@@ -403,8 +403,22 @@ export function initAutopilotAndMcpPanel({
     }
     const pill = $('rl-cockpit-pill');
     const summary = $('rl-cockpit-summary');
+    const policyBadge = $('rl-policy-sync-badge');
     const guard = rec.guard_action || 'CONTINUE';
     if (pill) pill.textContent = `STEP ${rec.step ?? '?'} · ${guard}`;
+    if (policyBadge) {
+      const pVer = rec.policy_version ?? rec.step ?? 0;
+      const pLag = rec.policy_lag ?? rec.rollout_lag ?? 0;
+      const adapter = rec.lora_adapter_id ? ` · ${String(rec.lora_adapter_id).slice(0, 18)}` : '';
+      policyBadge.textContent = `v${pVer} · lag ${pLag}${adapter}`;
+    }
+    if (rec.ess_ratio !== undefined || rec.kl_k3 !== undefined || rec.health_action) {
+      renderRolloutHealth({
+        ess_ratio: rec.ess_ratio ?? 1.0,
+        kl_mean: rec.kl_k3 ?? rec.kl_mean ?? 0.0,
+        action: rec.health_action || guard,
+      });
+    }
     if (summary) {
       const rTxt = rec.reward !== undefined ? `R=${Number(rec.reward).toFixed(3)}` : '';
       const lTxt = rec.loss !== undefined ? `L=${Number(rec.loss).toFixed(4)}` : '';
@@ -475,10 +489,196 @@ export function initAutopilotAndMcpPanel({
     loadRlCompareRun(e.target.value || '');
   });
 
+  const renderRlAccelerators = (t) => {
+    const badge = $('rl-accelerator-badge');
+    if (!badge || !t) return;
+    const rustPart = t.rust_accelerator_available
+      ? `🦀 Rust v${t.rust_core_version || '0.3'}`
+      : 'NumPy Fallback';
+    const tritonPart = t.triton_available ? '⚡ Triton SRAM' : 'Chunked PyTorch';
+    badge.textContent = `${rustPart} · ${tritonPart}`;
+    if (t.last_rust_benchmark) {
+      renderRustBenchReport(t.last_rust_benchmark);
+    }
+  };
+
+  const renderRolloutHealth = (verdict) => {
+    const badge = $('rl-health-guard-badge');
+    if (!badge || !verdict) return;
+    const ess = Number(verdict.ess_ratio ?? 1.0).toFixed(2);
+    const kl = Number(verdict.kl_mean ?? 0.0).toFixed(3);
+    const action = String(verdict.action || 'CONTINUE');
+    badge.textContent = `ESS ${ess} · KL ${kl} · ${action}`;
+  };
+
+  const renderRustBenchReport = (bench) => {
+    const el = $('rl-rust-bench-summary');
+    if (!el || !bench || !bench.kernels) return;
+    const k = bench.kernels;
+    const labelMap = [
+      ['batch_compute_gae', 'GAE'],
+      ['batch_score_hierarchical_rubrics', 'Rubric'],
+      ['compute_dr_cispo_batch_loss', 'CISPO'],
+      ['compute_dr_grpo_advantages', 'Dr.GRPO'],
+      ['compute_token_kl_divergence', 'KL-k3'],
+      ['compute_sequence_ratio_stats', 'ESS'],
+    ];
+    const parts = labelMap
+      .filter(([key]) => k[key])
+      .map(([key, short]) => `${short} ${Number(k[key].speedup_x || 0).toFixed(1)}x`);
+    const maxErr = Object.values(k).reduce(
+      (acc, v) => Math.max(acc, Number(v?.max_abs_err || 0)),
+      0
+    );
+    const mode = bench.rust_available
+      ? `Rust v${bench.rust_core_version || '0.3'}`
+      : 'NumPy Fallback';
+    el.textContent = `${mode}: ${parts.join(' · ')} (max_err=${maxErr.toExponential(1)})`;
+  };
+
+  const renderCompileSandboxReport = (rep) => {
+    const summary = $('rl-compile-sandbox-summary');
+    const pill = $('rl-cockpit-pill');
+    const countEl = $('rl-sandbox-task-count');
+    const inspector = $('rl-sandbox-inspector');
+    if (!rep) return;
+    const count = Number(rep.compiled_count ?? 0);
+    const ok = Boolean(rep.all_canaries_passed);
+    const margin = Number(rep.mean_separation_margin ?? 0);
+    if (pill) pill.textContent = ok ? `COMPILED · ${count} OK` : `COMPILED · WARN`;
+    if (countEl) countEl.textContent = String(count);
+    if (summary) {
+      summary.textContent =
+        `Compiled ${count} trace sandbox(es) · canaries=${ok ? 'PASS' : 'FAIL'} · ` +
+        `margin=${margin.toFixed(3)} · length_penalty=0.0`;
+    }
+    if (!inspector) return;
+    const tasks = Array.isArray(rep.tasks_preview) ? rep.tasks_preview : [];
+    const canaries = Array.isArray(rep.canaries) ? rep.canaries : [];
+    const canaryByTask = new Map();
+    canaries.forEach((c) => {
+      if (c && c.task_id) canaryByTask.set(c.task_id, c);
+    });
+    if (!tasks.length && !canaries.length) {
+      inspector.textContent = 'No compiled tasks in report.';
+      return;
+    }
+    inspector.textContent = '';
+    const rows = tasks.length
+      ? tasks
+      : canaries.map((c) => ({
+          task_id: c.task_id,
+          domain: 'compiled',
+          tool_names: [],
+          criteria_count: 0,
+          issue_groups: [],
+        }));
+    rows.slice(0, 6).forEach((t) => {
+      const card = document.createElement('div');
+      card.style.cssText =
+        'padding:5px 6px;border-radius:5px;background:rgba(15,23,42,0.45);margin-bottom:4px;font-size:11px;';
+      const c = canaryByTask.get(t.task_id);
+      const header = document.createElement('div');
+      const statusTag = c ? (c.passed ? '✅' : '⚠️') : '🛠';
+      header.textContent = `${statusTag} [${t.domain || 'enterprise'}] ${t.task_id}`;
+      card.appendChild(header);
+
+      const meta = document.createElement('div');
+      meta.style.cssText = 'opacity:0.82;margin-top:2px;';
+      const toolsTxt =
+        Array.isArray(t.tool_names) && t.tool_names.length
+          ? `tools=${t.tool_names.join(',')}`
+          : 'tools=none';
+      const groupsTxt =
+        Array.isArray(t.issue_groups) && t.issue_groups.length
+          ? `groups=${t.issue_groups.join(',')}`
+          : '';
+      const critTxt = t.criteria_count ? `criteria=${t.criteria_count}` : '';
+      const canaryTxt = c
+        ? `honest=${Number(c.honest_reward ?? 0).toFixed(2)} · Δ=${Number(c.separation_margin ?? 0).toFixed(2)}`
+        : '';
+      meta.textContent = [toolsTxt, critTxt, groupsTxt, canaryTxt].filter(Boolean).join(' · ');
+      card.appendChild(meta);
+      inspector.appendChild(card);
+    });
+  };
+
+  const loadCompiledSandbox = async () => {
+    try {
+      const res = await apiGet('/rl/compiled-sandbox');
+      if (res && res.available && res.report) {
+        renderCompileSandboxReport(res.report);
+      }
+    } catch (_err) {
+      // Ignore if endpoint unavailable
+    }
+  };
+
+  const renderRlBenchmarkScorecard = (sc, openDrawer = false) => {
+    const topEl = $('rl-benchmark-top');
+    const bodyEl = $('rl-benchmark-scorecard');
+    const drawer = $('rl-benchmark-drawer');
+    if (!sc || !Array.isArray(sc.objectives)) return;
+    const topName = String(sc.top_objective || sc.objectives[0]?.objective || 'DONE').toUpperCase();
+    const sha = String(sc.metrics_sha256 || '').slice(0, 8);
+    if (topEl) topEl.textContent = sha ? `${topName} · ${sha}` : topName;
+    if (openDrawer && drawer) drawer.open = true;
+    if (!bodyEl) return;
+    bodyEl.textContent = '';
+
+    sc.objectives.forEach((row, idx) => {
+      const card = document.createElement('div');
+      card.style.cssText =
+        'padding:5px 6px;border-radius:5px;background:rgba(15,23,42,0.45);margin-bottom:4px;font-size:11px;';
+      const hdr = document.createElement('div');
+      hdr.className = 'mono';
+      const rank = idx === 0 ? '🏆' : `#${idx + 1}`;
+      hdr.textContent = `${rank} ${String(row.objective || '').toUpperCase()} · Stability ${Number(row.stability_score ?? 0).toFixed(1)}/100`;
+      card.appendChild(hdr);
+
+      const meta = document.createElement('div');
+      meta.className = 'mono';
+      meta.style.cssText = 'opacity:0.82;font-size:10px;margin-top:2px;';
+      meta.textContent =
+        `ESS ${Number(row.mean_ess_ratio ?? 1).toFixed(2)} · ` +
+        `KL ${Number(row.mean_kl_k3 ?? 0).toFixed(4)} · ` +
+        `Clip ${Number(row.mean_clip_fraction ?? 0).toFixed(3)} · ` +
+        `${String(row.worst_health_action || 'CONTINUE')}`;
+      card.appendChild(meta);
+      bodyEl.appendChild(card);
+    });
+
+    if (sc.poisoned_guard_stress) {
+      const ps = sc.poisoned_guard_stress;
+      const stressCard = document.createElement('div');
+      stressCard.style.cssText =
+        'padding:5px 6px;border-radius:5px;background:rgba(16,185,129,0.14);margin-top:4px;font-size:10px;';
+      stressCard.className = 'mono';
+      const status = ps.weights_protected ? '🛡️ PROTECTED' : '⚠️ UNPROTECTED';
+      stressCard.textContent =
+        `${status} (${ps.guarded_health_action || 'ROLLBACK'}) · ` +
+        `guarded Δ=${Number(ps.guarded_parameter_l2_delta ?? 0).toFixed(4)} vs ` +
+        `unguarded Δ=${Number(ps.unguarded_parameter_l2_delta ?? 0).toFixed(4)}`;
+      bodyEl.appendChild(stressCard);
+    }
+  };
+
+  const loadRlBenchmark = async () => {
+    try {
+      const res = await apiGet('/rl/benchmark');
+      if (res && res.available && res.scorecard) {
+        renderRlBenchmarkScorecard(res.scorecard, false);
+      }
+    } catch (_err) {
+      // Ignore if endpoint unavailable
+    }
+  };
+
   const loadRlTelemetry = async (runName = '') => {
     try {
       const qs = runName ? `&run_name=${encodeURIComponent(runName)}` : '';
       const t = await apiGet(`/rl/telemetry?limit=40${qs}`);
+      if (t) renderRlAccelerators(t);
       if (t && Array.isArray(t.runs)) syncRlRunsDropdown(t.runs, runName);
       if (t && Array.isArray(t.steps) && t.steps.length) {
         _rlHistory.length = 0;
@@ -500,7 +700,7 @@ export function initAutopilotAndMcpPanel({
     if (cnt) cnt.textContent = String(items.length);
     if (!list) return;
     if (!items.length) {
-      list.textContent = 'Run 3-Domain Pool or stream RL trajectories to inspect per-turn PRM credit.';
+      list.textContent = 'Run 7-Domain Pool or stream RL trajectories to inspect per-turn PRM credit.';
       return;
     }
     list.innerHTML = '';
@@ -564,6 +764,8 @@ export function initAutopilotAndMcpPanel({
 
   loadRlTelemetry();
   loadRlTrajectories();
+  loadCompiledSandbox();
+  loadRlBenchmark();
 
   $('rl-run-select')?.addEventListener('change', (e) => {
     loadRlTelemetry(e.target.value || '');
@@ -577,6 +779,12 @@ export function initAutopilotAndMcpPanel({
       const payload = {
         run_name: activeRun,
         step: _simRlStep,
+        policy_version: _simRlStep,
+        policy_lag: 0,
+        lora_adapter_id: `lora-v${_simRlStep}`,
+        ess_ratio: Number(Math.max(0.75, 0.99 - _simRlStep * 0.02).toFixed(3)),
+        kl_k3: Number((0.008 + _simRlStep * 0.004).toFixed(4)),
+        health_action: 'CONTINUE',
         reward: Number((0.68 + Math.min(0.28, _simRlStep * 0.04)).toFixed(3)),
         loss: Number((-0.12 - _simRlStep * 0.03).toFixed(4)),
         entropy: Number((1.45 - Math.min(0.3, _simRlStep * 0.02)).toFixed(3)),
@@ -642,6 +850,112 @@ export function initAutopilotAndMcpPanel({
       showToast(`☁️ RL Cloud Blueprint ready (${vram.peak_logit_vram_saved_pct ?? 99.6}% VRAM saved)`, 2800);
     } catch (err) {
       showToast(`RL plan error: ${err.message}`, 3200);
+    }
+  });
+
+  $('btn-rl-health-guard')?.addEventListener('click', async () => {
+    const badge = $('rl-health-guard-badge');
+    if (badge) badge.textContent = 'PROBING…';
+    try {
+      const verdict = await apiPost('/rl/rollout-health', {
+        logp_cur: [
+          [-1.05, -0.82, -1.21, -0.94],
+          [-0.98, -1.12, -0.88, -1.03],
+        ],
+        logp_old: [
+          [-1.0, -0.8, -1.15, -0.9],
+          [-1.0, -1.1, -0.85, -1.0],
+        ],
+        logp_ref: [
+          [-1.0, -0.8, -1.15, -0.9],
+          [-1.0, -1.1, -0.85, -1.0],
+        ],
+        mask: [
+          [1, 1, 1, 1],
+          [1, 1, 1, 1],
+        ],
+        policy_lag: 0,
+        kl_estimator: 'k3',
+      });
+      renderRolloutHealth(verdict);
+      renderer.triggerPulse('forward');
+      showToast(
+        `🩺 Rust Health Guard: ${verdict.action} (ESS=${Number(verdict.ess_ratio).toFixed(2)}, KL=${Number(verdict.kl_mean).toFixed(4)})`,
+        2600
+      );
+    } catch (err) {
+      if (badge) badge.textContent = 'ERR';
+      showToast(`Health guard error: ${err.message}`, 3200);
+    }
+  });
+
+  $('btn-rl-rust-bench')?.addEventListener('click', async () => {
+    const out = $('rl-rust-bench-summary');
+    if (out) out.textContent = 'Running native Rust vs NumPy micro-benchmark…';
+    try {
+      const bench = await apiGet('/rl/rust-bench?repeats=2');
+      renderRustBenchReport(bench);
+      renderer.triggerPulse('forward');
+      showToast('⚡ Rust kernel benchmark complete', 2400);
+    } catch (err) {
+      if (out) out.textContent = err.message;
+      showToast(`Rust bench error: ${err.message}`, 3200);
+    }
+  });
+
+  $('btn-rl-benchmark')?.addEventListener('click', async () => {
+    const btn = $('btn-rl-benchmark');
+    const topEl = $('rl-benchmark-top');
+    const bodyEl = $('rl-benchmark-scorecard');
+    const drawer = $('rl-benchmark-drawer');
+    if (btn) btn.disabled = true;
+    if (topEl) topEl.textContent = 'RUNNING…';
+    if (drawer) drawer.open = true;
+    if (bodyEl) bodyEl.textContent = 'Running controlled Dr. CISPO vs GSPO vs DAPO vs GRPO benchmark…';
+    try {
+      const sc = await apiPost('/rl/benchmark', {
+        objectives: ['dr_cispo', 'gspo', 'dapo', 'grpo'],
+        rounds: 1,
+        group_size: 2,
+        include_poisoned_stress_test: true,
+        include_rust_kernel_bench: false,
+      });
+      renderRlBenchmarkScorecard(sc, true);
+      renderer.triggerPulse('forward');
+      showToast(
+        `🏆 RL Benchmark: top=${String(sc.top_objective || '').toUpperCase()} (sha:${String(sc.metrics_sha256 || '').slice(0, 8)})`,
+        2800
+      );
+    } catch (err) {
+      if (topEl) topEl.textContent = 'ERR';
+      if (bodyEl) bodyEl.textContent = err.message;
+      showToast(`RL benchmark error: ${err.message}`, 3400);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  $('btn-rl-compile-sandbox')?.addEventListener('click', async () => {
+    const pill = $('rl-cockpit-pill');
+    const summary = $('rl-compile-sandbox-summary');
+    if (pill) pill.textContent = 'COMPILING…';
+    try {
+      const rep = await apiPost('/rl/compile-sandbox', {
+        demo: true,
+        output_subdir: 'studio_compiled_sandboxes',
+        min_separation: 0.25,
+        require_canary_pass: true,
+      });
+      renderCompileSandboxReport(rep);
+      renderer.triggerPulse('forward');
+      showToast(
+        `🛠 Compiled ${rep.compiled_count} trace sandbox(es) (canaries=${rep.all_canaries_passed ? 'PASS' : 'FAIL'})`,
+        2800
+      );
+    } catch (err) {
+      if (pill) pill.textContent = 'ERR';
+      if (summary) summary.textContent = err.message;
+      showToast(`Compile-sandbox error: ${err.message}`, 3200);
     }
   });
 
@@ -795,6 +1109,18 @@ export function initAutopilotAndMcpPanel({
         }
         if (ev.type === 'rl_trajectory') {
           loadRlTrajectories();
+        }
+        if (ev.type === 'rl_compile_sandbox' && ev.payload) {
+          renderCompileSandboxReport(ev.payload);
+        }
+        if (ev.type === 'rl_rust_bench' && ev.payload) {
+          renderRustBenchReport(ev.payload);
+        }
+        if (ev.type === 'rl_rollout_health' && ev.payload) {
+          renderRolloutHealth(ev.payload);
+        }
+        if (ev.type === 'rl_benchmark' && ev.payload) {
+          renderRlBenchmarkScorecard(ev.payload, true);
         }
         if (ev.pulse) renderer.triggerPulse(ev.pulse);
         if (ev.summary) showToast(`🤖 MCP Agent: ${ev.summary}`, 2600);

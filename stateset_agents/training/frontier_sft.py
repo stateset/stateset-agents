@@ -155,7 +155,10 @@ def prepare_frontier_config(spec: Any, model_config: Any) -> Any:
         raise ValueError("Pinned checkpoint model_type differs from the catalog")
     text_config = model_config.get_text_config()
     plan = dict(getattr(text_config, "base_model_fsdp_plan", None) or {})
-    plan.setdefault("embed_tokens", "free_full_weight")
+    if spec.model_type == "ergo":
+        plan.setdefault("tok_embeddings", "free_full_weight")
+    else:
+        plan.setdefault("embed_tokens", "free_full_weight")
     plan.setdefault("layers.*", "free_full_weight")
     plan.setdefault("norm", "keep_full_weight")
     text_config.base_model_fsdp_plan = plan

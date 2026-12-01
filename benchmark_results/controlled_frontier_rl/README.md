@@ -43,3 +43,18 @@ Reproduce locally:
 ```bash
 python scripts/generate_v1_1_verification_evidence.py
 ```
+
+## 5. v1.2 Controlled Multi-Algorithm RL Benchmark & Rust Core v0.3.0 Scorecard
+
+- **Scorecard Artifacts:** [`v1_2_benchmark_scorecard/scorecard.md`](v1_2_benchmark_scorecard/scorecard.md) · [`v1_2_benchmark_scorecard/scorecard.json`](v1_2_benchmark_scorecard/scorecard.json)
+- **Config SHA-256:** `0ebb16f992f44c28` · **Metrics SHA-256:** `16e609a44b650695`
+- **Head-to-Head Objective Stability (3 rounds × 4 group rollouts, identical initial weights):**
+  - `dr_cispo` & `gspo`: **83.0 / 100** (`0.000` clip fraction, Kish ESS `0.965`, Schulman `k3` KL `0.0201`)
+  - `dapo` & `grpo`: **79.7 / 100** (`0.329` clip fraction, Kish ESS `0.965`, Schulman `k3` KL `0.0201`)
+- **Poisoned Stale-Batch Rollback Stress Test:** Guarded (`rollout_health_guard=True`) triggers `ROLLBACK`, skips the step, and preserves **`0.000000`** parameter L2 delta vs. unguarded **`0.002833`** weight drift.
+- **Rust `stateset_rl_core` v0.3.0 (6 Rayon-parallel kernels):** Up to **105.32x** (`batch_score_hierarchical_rubrics`), **40.08x** (`batch_compute_gae`), **4.52x** (`compute_token_kl_divergence` Schulman `k3`), and **2.74x** (`compute_sequence_ratio_stats` Kish ESS) vs. NumPy fallbacks.
+
+Reproduce locally:
+```bash
+stateset-agents benchmark-rl --objectives dr_cispo,gspo,dapo,grpo --rounds 3 --group-size 4 --output-dir benchmark_results/controlled_frontier_rl/v1_2_benchmark_scorecard --markdown
+```

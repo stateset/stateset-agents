@@ -1,0 +1,168 @@
+[
+  {
+    "key": "ergo",
+    "model_id": "Amazon-FMR/Ergo",
+    "revision": "5700ec7df58ec686f71aff5705e640c03aa530f9",
+    "architecture": "ErgoForCausalLM",
+    "model_type": "ergo",
+    "attention_prefix": "layers",
+    "attention_targets": [
+      "wqkv",
+      "wo"
+    ],
+    "checkpoint_format": "mxfp4",
+    "checkpoint_bytes": 625993710592,
+    "license": "amazon-ergo-open-weight-license",
+    "blockers": [
+      "Released MXFP4 experts (quant_method=mxfp4, up_proj_scale/down_proj_scale) are inference-only packed weights without a differentiable MXFP4 training loader; fine-tune from Amazon-FMR/Ergo-bf16 (ergo-bf16) with attention LoRA instead."
+    ],
+    "trust_remote_code": false,
+    "lora_regex": "layers\\.\\d+\\.(?:self_attn|linear_attn|attention|attn)\\.(?:(?:indexer|forget_gate)\\.)?(?:wqkv|wo)",
+    "source": "https://huggingface.co/Amazon-FMR/Ergo/tree/5700ec7df58ec686f71aff5705e640c03aa530f9",
+    "training_path_available": false,
+    "full_size_training_verified": false,
+    "multimodal_training_verified": false,
+    "optimizer_resume_supported": false,
+    "training_dtype": "bfloat16",
+    "memory_note": "Checkpoint bytes describe stored tensors, not training memory. Dequantized base weights, adapters, activations and sharding buffers must fit; active parameter counts do not determine capacity.",
+    "audit_date": "2026-12-01",
+    "config_sha256": "898f80bc1fd903ea427308eba3c1f0a67bc30f6e58cf31455ccbdf76ec9538f5",
+    "index_sha256": "0765a4df079ca7441a5663f8a9e3949aa51041e1d5f063ae6da95a5d73a500ba",
+    "tokenizer_config_sha256": "de4a4da1aa15630d853359abaae977b0dc5c1566b97b0925eacdc03942e2b627",
+    "index_metadata": {
+      "total_size": 625993710592
+    },
+    "index_tensor_count": 1275,
+    "index_shard_count": 65,
+    "representative_attention_modules": [
+      "layers.0.attention.wqkv",
+      "layers.0.attention.wo",
+      "layers.1.attention.wqkv",
+      "layers.1.attention.wo"
+    ],
+    "published_safetensors": {
+      "parameters": {
+        "F32": 2283306752,
+        "BF16": 20935868416,
+        "U8": 1082331758592
+      },
+      "total": 1105550933760
+    },
+    "quantization_config": {
+      "quant_method": "mxfp4"
+    },
+    "chat_template_jinja_present": true,
+    "evidence_scope": "Pinned public HF API, config.json, model.safetensors.index.json, and tokenizer_config.json inspection only; no model weight shards downloaded or full-size GPU training executed."
+  },
+  {
+    "key": "ergo-mxfp8",
+    "model_id": "Amazon-FMR/Ergo-mxfp8",
+    "revision": "badd2eca7a6b08fac13d11766c3b207084f7737c",
+    "architecture": "ErgoForCausalLM",
+    "model_type": "ergo",
+    "attention_prefix": "layers",
+    "attention_targets": [
+      "wqkv",
+      "wo"
+    ],
+    "checkpoint_format": "mxfp8",
+    "checkpoint_bytes": 1167159589888,
+    "license": "amazon-ergo-open-weight-license",
+    "blockers": [
+      "Released MXFP8 experts (quant_method=mxfp8, weight_block_size=[1, 32]) require a validated MXFP8 dequantization training loader; fine-tune from Amazon-FMR/Ergo-bf16 (ergo-bf16) with attention LoRA instead."
+    ],
+    "trust_remote_code": false,
+    "lora_regex": "layers\\.\\d+\\.(?:self_attn|linear_attn|attention|attn)\\.(?:(?:indexer|forget_gate)\\.)?(?:wqkv|wo)",
+    "source": "https://huggingface.co/Amazon-FMR/Ergo-mxfp8/tree/badd2eca7a6b08fac13d11766c3b207084f7737c",
+    "training_path_available": false,
+    "full_size_training_verified": false,
+    "multimodal_training_verified": false,
+    "optimizer_resume_supported": false,
+    "training_dtype": "bfloat16",
+    "memory_note": "Checkpoint bytes describe stored tensors, not training memory. Dequantized base weights, adapters, activations and sharding buffers must fit; active parameter counts do not determine capacity.",
+    "audit_date": "2026-12-01",
+    "config_sha256": "03a2eaf7b45d291d1367f03a0c5c502457ec725935b430bcbce882ddd03ce51a",
+    "index_sha256": "46033272c18a491d26d25116baa7d67aea4134af60f858fbb71d95f8cea41074",
+    "tokenizer_config_sha256": "de4a4da1aa15630d853359abaae977b0dc5c1566b97b0925eacdc03942e2b627",
+    "index_metadata": {
+      "total_size": 1167159589888
+    },
+    "index_tensor_count": 1275,
+    "index_shard_count": 65,
+    "representative_attention_modules": [
+      "layers.0.attention.wqkv",
+      "layers.0.attention.wo",
+      "layers.1.attention.wqkv",
+      "layers.1.attention.wo"
+    ],
+    "published_safetensors": {
+      "parameters": {
+        "F32": 2283306752,
+        "BF16": 20935868416,
+        "F8_E4M3": 1082331758592,
+        "U8": 33822867456
+      },
+      "total": 1139373801216
+    },
+    "quantization_config": {
+      "quant_method": "mxfp8",
+      "activation_scheme": "dynamic",
+      "weight_block_size": [
+        1,
+        32
+      ]
+    },
+    "chat_template_jinja_present": true,
+    "evidence_scope": "Pinned public HF API, config.json, model.safetensors.index.json, and tokenizer_config.json inspection only; no model weight shards downloaded or full-size GPU training executed."
+  },
+  {
+    "key": "ergo-bf16",
+    "model_id": "Amazon-FMR/Ergo-bf16",
+    "revision": "f47e685ec4b5095a0880e05cc514a4026859f9ed",
+    "architecture": "ErgoForCausalLM",
+    "model_type": "ergo",
+    "attention_prefix": "layers",
+    "attention_targets": [
+      "wqkv",
+      "wo"
+    ],
+    "checkpoint_format": "bfloat16",
+    "checkpoint_bytes": 2215668481024,
+    "license": "amazon-ergo-open-weight-license",
+    "blockers": [],
+    "trust_remote_code": false,
+    "lora_regex": "layers\\.\\d+\\.(?:self_attn|linear_attn|attention|attn)\\.(?:(?:indexer|forget_gate)\\.)?(?:wqkv|wo)",
+    "source": "https://huggingface.co/Amazon-FMR/Ergo-bf16/tree/f47e685ec4b5095a0880e05cc514a4026859f9ed",
+    "training_path_available": true,
+    "full_size_training_verified": false,
+    "multimodal_training_verified": false,
+    "optimizer_resume_supported": false,
+    "training_dtype": "bfloat16",
+    "memory_note": "Checkpoint bytes describe stored tensors, not training memory. Dequantized base weights, adapters, activations and sharding buffers must fit; active parameter counts do not determine capacity.",
+    "audit_date": "2026-12-01",
+    "config_sha256": "f57d7aae41634f1348aa973799d6309adbf6a3073ea2999b1618c805c86c243b",
+    "index_sha256": "ce43e8f166b41ed4f1041370f9ba438e78a3b460d2ba9928587f181ad758436e",
+    "tokenizer_config_sha256": "de4a4da1aa15630d853359abaae977b0dc5c1566b97b0925eacdc03942e2b627",
+    "index_metadata": {
+      "total_size": 2215668481024
+    },
+    "index_tensor_count": 1149,
+    "index_shard_count": 65,
+    "representative_attention_modules": [
+      "layers.0.attention.wqkv",
+      "layers.0.attention.wo",
+      "layers.1.attention.wqkv",
+      "layers.1.attention.wo"
+    ],
+    "published_safetensors": {
+      "parameters": {
+        "F32": 2283306752,
+        "BF16": 1103267627008
+      },
+      "total": 1105550933760
+    },
+    "quantization_config": null,
+    "chat_template_jinja_present": true,
+    "evidence_scope": "Pinned public HF API, config.json, model.safetensors.index.json, and tokenizer_config.json inspection only; no model weight shards downloaded or full-size GPU training executed."
+  }
+]

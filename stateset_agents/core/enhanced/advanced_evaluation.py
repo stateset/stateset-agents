@@ -620,11 +620,10 @@ class AdvancedEvaluator:
         """Run comprehensive evaluation across multiple agents"""
 
         if evaluation_config is None:
-            evaluation_config = {
-                "num_test_runs": 3,
-                "include_monitoring": False,
-                "comparative_analysis": True,
-            }
+            evaluation_config = {}
+        num_test_runs = int(evaluation_config.get("num_test_runs", 3))
+        include_monitoring = bool(evaluation_config.get("include_monitoring", False))
+        comparative_analysis = bool(evaluation_config.get("comparative_analysis", True))
 
         logger.info(f"Starting comprehensive evaluation of {len(agents)} agents")
 
@@ -637,7 +636,7 @@ class AdvancedEvaluator:
 
             # Run automated test suite
             test_results = await self.test_suite.run_test_suite(
-                agent, environment, num_runs=evaluation_config["num_test_runs"]
+                agent, environment, num_runs=num_test_runs
             )
 
             # Calculate comprehensive metrics
@@ -661,7 +660,7 @@ class AdvancedEvaluator:
             self.results_history.append(result)
 
         # Comparative analysis
-        if evaluation_config["comparative_analysis"] and len(results) > 1:
+        if comparative_analysis and len(results) > 1:
             comparison = self.comparator.compare_algorithms(results)
 
             for result in results:
@@ -673,9 +672,13 @@ class AdvancedEvaluator:
                 )
 
         # Start continuous monitoring if requested
-        if evaluation_config["include_monitoring"]:
-            # Run monitoring for the best agent
-            best_agent = max(results, key=lambda r: r.metrics.response_quality)
+        if include_monitoring and results:
+            # Run monitoring for the best agent instance (not the EvaluationResult)
+            best_idx = max(
+                range(len(results)),
+                key=lambda i: results[i].metrics.response_quality,
+            )
+            best_agent = agents[best_idx]
             asyncio.create_task(self.monitor.start_monitoring(best_agent, environment))
 
         logger.info("Comprehensive evaluation completed")
@@ -787,17 +790,23 @@ class AdvancedEvaluator:
     ):
         """Generate comprehensive evaluation report"""
 
+        best_name = (
+            max(results, key=lambda r: r.metrics.response_quality).agent_name
+            if results
+            else None
+        )
+        avg_quality = (
+            float(np.mean([r.metrics.response_quality for r in results]))
+            if results
+            else 0.0
+        )
         report = {
             "evaluation_timestamp": datetime.now().isoformat(),
             "num_agents_evaluated": len(results),
             "results": [result.to_dict() for result in results],
             "summary": {
-                "best_performing_agent": max(
-                    results, key=lambda r: r.metrics.response_quality
-                ).agent_name,
-                "average_response_quality": np.mean(
-                    [r.metrics.response_quality for r in results]
-                ),
+                "best_performing_agent": best_name,
+                "average_response_quality": avg_quality,
                 "evaluation_duration": "Calculated based on timestamps",
             },
         }
@@ -832,6 +841,8 @@ async def quick_agent_comparison(
     """Quick comparison of multiple agents"""
 
     evaluator = AdvancedEvaluator()
+    if num_tests > 0:
+        evaluator.test_suite.test_cases = evaluator.test_suite.test_cases[:num_tests]
 
     # Run simplified evaluation
     results = []
@@ -845,22 +856,23 @@ async def quick_agent_comparison(
             1 for result in test_results.values() if result["summary"]["pass_rate"] > 0
         )
         total_tests = len(test_results)
+        exec_times = [
+            float(result["summary"]["avg_execution_time"])
+            for result in test_results.values()
+            if result["summary"]["avg_execution_time"] > 0
+        ]
 
         results.append(
             {
                 "agent": getattr(agent, "name", type(agent).__name__),
                 "pass_rate": passed_tests / total_tests if total_tests > 0 else 0.0,
-                "avg_response_time": np.mean(
-                    [
-                        result["summary"]["avg_execution_time"]
-                        for result in test_results.values()
-                        if result["summary"]["avg_execution_time"] > 0
-                    ]
-                ),
+                "avg_response_time": float(np.mean(exec_times)) if exec_times else 0.0,
             }
         )
 
     return {
         "comparison": results,
-        "best_agent": max(results, key=lambda x: x["pass_rate"])["agent"],
+        "best_agent": (
+            max(results, key=lambda x: x["pass_rate"])["agent"] if results else None
+        ),
     }

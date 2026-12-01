@@ -100,6 +100,7 @@ async def train_with_trl_grpo(
             "report_to includes wandb but no wandb_project was provided; disabling wandb logging."
         )
 
+    wb: Any | None = None
     if wandb_enabled:
         _require_wandb()
         wb = wandb
@@ -113,65 +114,64 @@ async def train_with_trl_grpo(
             tags=config.wandb_tags,
         )
 
-    model_manager = ModelManager(config)
-    model, tokenizer = model_manager.load_model_and_tokenizer()
+    try:
+        model_manager = ModelManager(config)
+        model, tokenizer = model_manager.load_model_and_tokenizer()
 
-    dataset_builder = TRLGRPODatasetBuilder(tokenizer, config)
+        dataset_builder = TRLGRPODatasetBuilder(tokenizer, config)
 
-    if train_data:
-        train_dataset = dataset_builder.build_from_conversations(train_data)
-    else:
-        logger.info("Generating training trajectories...")
-        trajectories: list[Any] = []
+        if train_data:
+            train_dataset = dataset_builder.build_from_conversations(train_data)
+        else:
+            logger.info("Generating training trajectories...")
+            trajectories: list[Any] = []
 
-        async def agent_fn(
-            history: list[dict[str, Any]], context: dict[str, Any] | None = None
-        ) -> Any:
-            return await agent.generate_response(history, context)
+            async def agent_fn(
+                history: list[dict[str, Any]], context: dict[str, Any] | None = None
+            ) -> Any:
+                return await agent.generate_response(history, context)
 
-        for _episode in range(min(100, config.num_episodes)):
-            trajectory = await environment.run_episode(agent_fn)
-            trajectories.append(trajectory)
+            for _episode in range(min(100, config.num_episodes)):
+                trajectory = await environment.run_episode(agent_fn)
+                trajectories.append(trajectory)
 
-        train_dataset = dataset_builder.build_from_trajectories(trajectories)
+            train_dataset = dataset_builder.build_from_trajectories(trajectories)
 
-    if eval_data:
-        logger.info(
-            "eval_data was provided but is not currently consumed by the TRL GRPO entrypoint."
+        if eval_data:
+            logger.info(
+                "eval_data was provided but is not currently consumed by the TRL GRPO entrypoint."
+            )
+
+        logger.info("Training dataset size: %s", len(train_dataset))
+
+        reward_wrapper = TRLGRPORewardFunction(reward_model, agent, environment)
+        sync_reward_function = _build_sync_reward_function(reward_wrapper)
+
+        trainer = TRLGRPOTrainerWrapper(
+            config=config,
+            model=model,
+            tokenizer=tokenizer,
+            train_dataset=train_dataset,
+            reward_function=sync_reward_function,
+            ref_model=model_manager.ref_model,
         )
 
-    logger.info("Training dataset size: %s", len(train_dataset))
+        trainer.train()
 
-    reward_wrapper = TRLGRPORewardFunction(reward_model, agent, environment)
-    sync_reward_function = _build_sync_reward_function(reward_wrapper)
+        final_model_path = os.path.join(config.output_dir, "final_model")
+        trainer.save_model(final_model_path)
+        logger.info("Model saved to %s", final_model_path)
 
-    trainer = TRLGRPOTrainerWrapper(
-        config=config,
-        model=model,
-        tokenizer=tokenizer,
-        train_dataset=train_dataset,
-        reward_function=sync_reward_function,
-        ref_model=model_manager.ref_model,
-    )
-
-    trainer.train()
-
-    final_model_path = os.path.join(config.output_dir, "final_model")
-    trainer.save_model(final_model_path)
-    logger.info("Model saved to %s", final_model_path)
-
-    _attach_trained_backend(agent, trainer.model, tokenizer)
-    setattr(  # noqa: B010 - private evidence hook, not part of the Agent API
-        agent,
-        "_training_metrics",
-        reward_history_from_log(
-            getattr(getattr(trainer, "trainer", None), "state", None)
-        ),
-    )
-
-    if wandb_enabled:
-        wb = wandb
-        if wb is not None:
+        _attach_trained_backend(agent, trainer.model, tokenizer)
+        setattr(  # noqa: B010 - private evidence hook, not part of the Agent API
+            agent,
+            "_training_metrics",
+            reward_history_from_log(
+                getattr(getattr(trainer, "trainer", None), "state", None)
+            ),
+        )
+    finally:
+        if wandb_enabled and wb is not None:
             wb.finish()
 
     logger.info("TRL GRPO training completed successfully.")
@@ -256,6 +256,7 @@ async def train_iterative_grpo(
             "report_to includes wandb but no wandb_project was provided; disabling wandb logging."
         )
 
+    wb: Any | None = None
     if wandb_enabled:
         _require_wandb()
         wb = wandb
@@ -269,130 +270,131 @@ async def train_iterative_grpo(
             tags=["iterative", "grpo"] + (config.wandb_tags or []),
         )
 
-    model_manager = ModelManager(config)
-    model, tokenizer = model_manager.load_model_and_tokenizer()
-
-    agent.model = model
-    agent.tokenizer = tokenizer
-
-    generator = TrajectoryGenerator(config, agent, environment)
-    dataset_builder = TRLGRPODatasetBuilder(tokenizer, config)
-
-    reward_wrapper = TRLGRPORewardFunction(reward_model, agent, environment)
-    sync_reward_function = _build_sync_reward_function(reward_wrapper)
-
     try:
-        from rich import box
-        from rich.layout import Layout
-        from rich.live import Live
-        from rich.panel import Panel
-        from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn
-        from rich.table import Table
+        model_manager = ModelManager(config)
+        model, tokenizer = model_manager.load_model_and_tokenizer()
 
-        rich_available = True
-    except ImportError:
-        rich_available = False
+        agent.model = model
+        agent.tokenizer = tokenizer
 
-    if rich_available:
-        layout = Layout()
-        layout.split_column(
-            Layout(name="header", size=3),
-            Layout(name="main", ratio=1),
-            Layout(name="footer", size=3),
-        )
-        layout["main"].split_row(
-            Layout(name="left"),
-            Layout(name="right"),
-        )
+        generator = TrajectoryGenerator(config, agent, environment)
+        dataset_builder = TRLGRPODatasetBuilder(tokenizer, config)
 
-        status_progress = Progress(
-            SpinnerColumn(),
-            TextColumn("[bold blue]{task.description}"),
-            BarColumn(),
-            TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
-        )
-        task_id = status_progress.add_task(
-            "[green]Iterative Training", total=config.num_outer_iterations
-        )
+        reward_wrapper = TRLGRPORewardFunction(reward_model, agent, environment)
+        sync_reward_function = _build_sync_reward_function(reward_wrapper)
 
-        metrics_table = Table(title="Training Metrics", box=box.SIMPLE)
-        metrics_table.add_column("Metric", style="cyan")
-        metrics_table.add_column("Value", style="magenta")
+        try:
+            from rich import box
+            from rich.layout import Layout
+            from rich.live import Live
+            from rich.panel import Panel
+            from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn
+            from rich.table import Table
 
-    live_ctx = Live(layout, refresh_per_second=4) if rich_available else nullcontext()
+            rich_available = True
+        except ImportError:
+            rich_available = False
 
-    with live_ctx:
-        for iteration in range(config.num_outer_iterations):
-            current_iter_label = (
-                f"Iteration {iteration + 1}/{config.num_outer_iterations}"
+        if rich_available:
+            layout = Layout()
+            layout.split_column(
+                Layout(name="header", size=3),
+                Layout(name="main", ratio=1),
+                Layout(name="footer", size=3),
             )
-            logger.info("=== %s ===", current_iter_label)
+            layout["main"].split_row(
+                Layout(name="left"),
+                Layout(name="right"),
+            )
 
-            if rich_available:
-                layout["header"].update(
-                    Panel(
-                        f"StateSet Agents - GRPO Training\n{current_iter_label}",
-                        style="bold white on blue",
+            status_progress = Progress(
+                SpinnerColumn(),
+                TextColumn("[bold blue]{task.description}"),
+                BarColumn(),
+                TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
+            )
+            task_id = status_progress.add_task(
+                "[green]Iterative Training", total=config.num_outer_iterations
+            )
+
+            metrics_table = Table(title="Training Metrics", box=box.SIMPLE)
+            metrics_table.add_column("Metric", style="cyan")
+            metrics_table.add_column("Value", style="magenta")
+
+        live_ctx = (
+            Live(layout, refresh_per_second=4) if rich_available else nullcontext()
+        )
+
+        with live_ctx:
+            for iteration in range(config.num_outer_iterations):
+                current_iter_label = (
+                    f"Iteration {iteration + 1}/{config.num_outer_iterations}"
+                )
+                logger.info("=== %s ===", current_iter_label)
+
+                if rich_available:
+                    layout["header"].update(
+                        Panel(
+                            f"StateSet Agents - GRPO Training\n{current_iter_label}",
+                            style="bold white on blue",
+                        )
                     )
-                )
-                layout["left"].update(Panel(status_progress, title="Progress"))
-                layout["right"].update(Panel(metrics_table, title="Metrics"))
+                    layout["left"].update(Panel(status_progress, title="Progress"))
+                    layout["right"].update(Panel(metrics_table, title="Metrics"))
 
-            logger.info("Phase 1: Generating Trajectories...")
-            if rich_available:
-                status_progress.update(
-                    task_id, description=f"{current_iter_label}: Generating Data"
-                )
+                logger.info("Phase 1: Generating Trajectories...")
+                if rich_available:
+                    status_progress.update(
+                        task_id, description=f"{current_iter_label}: Generating Data"
+                    )
 
-            trajectories = await generator.generate_batch(
-                config.generations_per_iteration
-            )
-
-            train_dataset = dataset_builder.build_from_trajectories(trajectories)
-
-            logger.info("Phase 2: Training...")
-            if rich_available:
-                status_progress.update(
-                    task_id, description=f"{current_iter_label}: Training"
+                trajectories = await generator.generate_batch(
+                    config.generations_per_iteration
                 )
 
-            trainer_wrapper = TRLGRPOTrainerWrapper(
-                config=config,
-                model=agent.model,
-                tokenizer=agent.tokenizer,
-                train_dataset=train_dataset,
-                reward_function=sync_reward_function,
-                ref_model=model_manager.ref_model,
-            )
+                train_dataset = dataset_builder.build_from_trajectories(trajectories)
 
-            trainer_wrapper.train()
+                logger.info("Phase 2: Training...")
+                if rich_available:
+                    status_progress.update(
+                        task_id, description=f"{current_iter_label}: Training"
+                    )
 
-            agent.model = trainer_wrapper.trainer.model
-
-            if rich_available:
-                metrics_table = Table(title="Training Metrics", box=box.SIMPLE)
-                metrics_table.add_column("Metric", style="cyan")
-                metrics_table.add_column("Value", style="magenta")
-                metrics_table.add_row("Trajectories", str(len(trajectories)))
-                metrics_table.add_row("Dataset Size", str(len(train_dataset)))
-                metrics_table.add_row("Last Iteration", str(iteration + 1))
-                layout["right"].update(Panel(metrics_table, title="Metrics"))
-                status_progress.advance(task_id)
-
-            if generator.vllm_engine:
-                logger.warning(
-                    "vLLM engine weights are not automatically updated in this loop implementation yet."
+                trainer_wrapper = TRLGRPOTrainerWrapper(
+                    config=config,
+                    model=agent.model,
+                    tokenizer=agent.tokenizer,
+                    train_dataset=train_dataset,
+                    reward_function=sync_reward_function,
+                    ref_model=model_manager.ref_model,
                 )
 
-            checkpoint_dir = os.path.join(config.output_dir, f"iter_{iteration}")
-            trainer_wrapper.save_model(checkpoint_dir)
+                trainer_wrapper.train()
 
-    logger.info("Iterative training completed.")
-    if wandb_enabled:
-        wb = wandb
-        if wb is not None:
+                agent.model = trainer_wrapper.trainer.model
+
+                if rich_available:
+                    metrics_table = Table(title="Training Metrics", box=box.SIMPLE)
+                    metrics_table.add_column("Metric", style="cyan")
+                    metrics_table.add_column("Value", style="magenta")
+                    metrics_table.add_row("Trajectories", str(len(trajectories)))
+                    metrics_table.add_row("Dataset Size", str(len(train_dataset)))
+                    metrics_table.add_row("Last Iteration", str(iteration + 1))
+                    layout["right"].update(Panel(metrics_table, title="Metrics"))
+                    status_progress.advance(task_id)
+
+                if generator.vllm_engine:
+                    logger.warning(
+                        "vLLM engine weights are not automatically updated in this loop implementation yet."
+                    )
+
+                checkpoint_dir = os.path.join(config.output_dir, f"iter_{iteration}")
+                trainer_wrapper.save_model(checkpoint_dir)
+    finally:
+        if wandb_enabled and wb is not None:
             wb.finish()
 
+    logger.info("Iterative training completed.")
     return agent
 
 

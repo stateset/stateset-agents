@@ -667,6 +667,9 @@ class TestLiveProtocolSession:
                     "studio_run_sandbox_pool",
                     "studio_query_rl_trajectories",
                     "studio_compile_sandbox",
+                    "studio_rust_bench",
+                    "studio_assess_rollout_health",
+                    "studio_rl_benchmark",
                 }
                 assert set(tool_by_name) == expected_tools
                 assert len(tools_result.tools) == len(expected_tools)

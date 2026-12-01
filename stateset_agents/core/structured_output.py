@@ -34,6 +34,7 @@ Example:
 import json
 import logging
 import re
+import types
 from dataclasses import dataclass
 from typing import Any, TypeVar, Union, cast, get_args, get_origin
 
@@ -51,6 +52,10 @@ except ImportError:
     PYDANTIC_AVAILABLE = False
     BaseModel = cast(Any, object)
     ValidationError = cast(Any, Exception)
+
+
+class _JsonSchemaValidationError(ValueError):
+    """Internal error raised by lightweight JSON-schema validation."""
 
 
 @dataclass
@@ -114,8 +119,8 @@ def json_schema_from_type(python_type: type) -> dict[str, Any]:
     origin = get_origin(python_type)
     args = get_args(python_type)
 
-    # Handle Optional (Union with None)
-    if origin is Union:
+    # Handle Optional / Union (including PEP 604 `X | Y`)
+    if origin in (Union, types.UnionType):
         non_none_args = [a for a in args if a is not type(None)]
         if len(non_none_args) == 1:
             schema = json_schema_from_type(non_none_args[0])
@@ -188,15 +193,30 @@ def repair_json_string(raw: str) -> str:
     if start_idx != -1:
         raw = raw[start_idx:]
 
-    # Count braces and brackets
-    open_braces = raw.count("{")
-    close_braces = raw.count("}")
-    open_brackets = raw.count("[")
-    close_brackets = raw.count("]")
-
-    # Add missing closing characters
-    raw += "}" * (open_braces - close_braces)
-    raw += "]" * (open_brackets - close_brackets)
+    # Close unclosed braces/brackets in exact LIFO nesting order (ignoring strings)
+    stack: list[str] = []
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_string:
+            escaped = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            continue
+        if in_string:
+            continue
+        if ch == "{":
+            stack.append("}")
+        elif ch == "[":
+            stack.append("]")
+        elif ch in ("}", "]") and stack and stack[-1] == ch:
+            stack.pop()
+    if stack:
+        raw += "".join(reversed(stack))
 
     # Fix trailing commas before closing braces/brackets
     raw = re.sub(r",\s*([}\]])", r"\1", raw)
@@ -375,7 +395,7 @@ class StructuredOutputMixin:
                     }
                 )
 
-            except ValidationError as e:
+            except (ValidationError, _JsonSchemaValidationError) as e:
                 last_error = e
                 logger.warning(
                     f"Structured output attempt {attempt + 1}/{config.max_retries} "
@@ -437,13 +457,15 @@ class StructuredOutputMixin:
 
         if schema_type == "object":
             if not isinstance(data, dict):
-                raise ValidationError(f"Expected object, got {type(data).__name__}")
+                raise _JsonSchemaValidationError(
+                    f"Expected object, got {type(data).__name__}"
+                )
 
             # Check required fields
             required = schema.get("required", [])
             for field in required:
                 if field not in data:
-                    raise ValidationError(f"Missing required field: {field}")
+                    raise _JsonSchemaValidationError(f"Missing required field: {field}")
 
             # Validate properties
             properties = schema.get("properties", {})
@@ -453,7 +475,9 @@ class StructuredOutputMixin:
 
         elif schema_type == "array":
             if not isinstance(data, list):
-                raise ValidationError(f"Expected array, got {type(data).__name__}")
+                raise _JsonSchemaValidationError(
+                    f"Expected array, got {type(data).__name__}"
+                )
 
             items_schema = schema.get("items", {})
             for item in data:
@@ -461,19 +485,27 @@ class StructuredOutputMixin:
 
         elif schema_type == "string":
             if not isinstance(data, str):
-                raise ValidationError(f"Expected string, got {type(data).__name__}")
+                raise _JsonSchemaValidationError(
+                    f"Expected string, got {type(data).__name__}"
+                )
 
         elif schema_type == "integer":
             if not isinstance(data, int) or isinstance(data, bool):
-                raise ValidationError(f"Expected integer, got {type(data).__name__}")
+                raise _JsonSchemaValidationError(
+                    f"Expected integer, got {type(data).__name__}"
+                )
 
         elif schema_type == "number":
             if not isinstance(data, (int, float)) or isinstance(data, bool):
-                raise ValidationError(f"Expected number, got {type(data).__name__}")
+                raise _JsonSchemaValidationError(
+                    f"Expected number, got {type(data).__name__}"
+                )
 
         elif schema_type == "boolean":
             if not isinstance(data, bool):
-                raise ValidationError(f"Expected boolean, got {type(data).__name__}")
+                raise _JsonSchemaValidationError(
+                    f"Expected boolean, got {type(data).__name__}"
+                )
 
 
 # Convenience class combining MultiTurnAgent with StructuredOutputMixin

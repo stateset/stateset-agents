@@ -1634,6 +1634,108 @@ def studio_compile_sandbox(
         return _studio_err(exc, rt)
 
 
+def studio_rust_bench(
+    repeats: int = 2,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Benchmark native Rust stateset_rl_core v0.3.0 kernels against bit-exact NumPy fallbacks."""
+    rt = None
+    try:
+        from stateset_agents.core import rust_accelerator
+
+        rt = _get_mcp_studio_runtime(workspace)
+        reps = max(1, min(10, int(repeats)))
+        bench = rust_accelerator.benchmark_rust_kernels(repeats=reps)
+        rt.last_rust_benchmark = bench
+        return bench
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
+def studio_assess_rollout_health(
+    logp_cur: list[Any],
+    logp_old: list[Any],
+    mask: list[Any] | None = None,
+    logp_ref: list[Any] | None = None,
+    policy_lag: int = 0,
+    kl_estimator: str = "k3",
+    max_kl: float = 0.15,
+    min_ess_ratio: float = 0.25,
+    max_policy_lag: int = 2,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Run sub-millisecond Rust off-policy rollout staleness and KL guard."""
+    rt = None
+    try:
+        import numpy as np
+
+        from stateset_agents.core import rust_accelerator
+
+        rt = _get_mcp_studio_runtime(workspace)
+        return rust_accelerator.assess_rollout_health(
+            np.asarray(logp_cur, dtype=np.float64),
+            np.asarray(logp_old, dtype=np.float64),
+            np.asarray(mask, dtype=np.float64) if mask is not None else None,
+            logp_ref=(
+                np.asarray(logp_ref, dtype=np.float64) if logp_ref is not None else None
+            ),
+            policy_lag=int(policy_lag),
+            kl_estimator=str(kl_estimator),
+            max_kl=float(max_kl),
+            min_ess_ratio=float(min_ess_ratio),
+            max_policy_lag=int(max_policy_lag),
+        )
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
+def studio_rl_benchmark(
+    objectives: list[str] | str | None = None,
+    rounds: int = 2,
+    group_size: int = 4,
+    seed: int = 42,
+    rollout_health_guard: bool = True,
+    include_poisoned_stress_test: bool = True,
+    include_rust_kernel_bench: bool = True,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Run a controlled multi-algorithm RL benchmark scorecard (dr_cispo vs gspo vs dapo vs grpo)."""
+    rt = None
+    try:
+        from stateset_agents.evaluation.rl_benchmark import (
+            RLBenchmarkConfig,
+            run_rl_benchmark,
+        )
+
+        rt = _get_mcp_studio_runtime(workspace)
+        if isinstance(objectives, str):
+            parsed = tuple(
+                o.strip().lower() for o in objectives.split(",") if o.strip()
+            )
+        elif isinstance(objectives, list):
+            parsed = tuple(str(o).strip().lower() for o in objectives if str(o).strip())
+        else:
+            parsed = ("dr_cispo", "gspo", "dapo", "grpo")
+
+        cfg = RLBenchmarkConfig(
+            objectives=parsed,
+            rounds=max(1, min(10, int(rounds))),
+            group_size=max(2, min(16, int(group_size))),
+            seed=int(seed),
+            rollout_health_guard=bool(rollout_health_guard),
+            include_poisoned_stress_test=bool(include_poisoned_stress_test),
+            include_rust_kernel_bench=bool(include_rust_kernel_bench),
+            rust_bench_repeats=2,
+        )
+        scorecard = run_rl_benchmark(cfg)
+        payload = scorecard.to_dict()
+        payload["markdown"] = scorecard.render_markdown()
+        rt.last_rl_benchmark = payload
+        return payload
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
 # ---------------------------------------------------------------------------
 # Live MCP Resources (stateset://studio/*)
 # ---------------------------------------------------------------------------
@@ -1975,6 +2077,9 @@ def create_server(*, workspace: str | Path | None = None) -> Any:
     mcp.tool(annotations=ro)(studio_run_sandbox_pool)
     mcp.tool(annotations=ro)(studio_query_rl_trajectories)
     mcp.tool(annotations=mut)(studio_compile_sandbox)
+    mcp.tool(annotations=ro)(studio_rust_bench)
+    mcp.tool(annotations=ro)(studio_assess_rollout_health)
+    mcp.tool(annotations=ro)(studio_rl_benchmark)
 
     # Live MCP Resources (8)
     mcp.resource(

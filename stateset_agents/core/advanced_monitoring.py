@@ -469,34 +469,27 @@ class AlertManager:
                 await asyncio.sleep(60)
 
     async def _evaluate_alert_condition(self, alert: Alert) -> bool:
-        """Evaluate alert condition"""
-        # Simple condition evaluation (can be extended)
-        if ">" in alert.condition:
-            metric_name, threshold_str = alert.condition.split(">")
-            metric_name = metric_name.strip()
-            threshold = float(threshold_str.strip())
+        """Evaluate alert condition supporting >=, <=, >, and <."""
+        for op_str in (">=", "<=", ">", "<"):
+            if op_str in alert.condition:
+                metric_name, threshold_str = alert.condition.split(op_str, 1)
+                metric_name = metric_name.strip()
+                threshold = float(threshold_str.strip())
 
-            # Get recent metric values
-            recent_metrics = self.metrics_collector.aggregate_metrics(
-                metric_name, "avg", int(alert.duration)
-            )
+                recent_metrics = self.metrics_collector.aggregate_metrics(
+                    metric_name, "avg", int(alert.duration)
+                )
 
-            for _metric_key, value in recent_metrics.items():
-                if value > threshold:
-                    return True
-
-        elif "<" in alert.condition:
-            metric_name, threshold_str = alert.condition.split("<")
-            metric_name = metric_name.strip()
-            threshold = float(threshold_str.strip())
-
-            recent_metrics = self.metrics_collector.aggregate_metrics(
-                metric_name, "avg", int(alert.duration)
-            )
-
-            for _metric_key, value in recent_metrics.items():
-                if value < threshold:
-                    return True
+                for _metric_key, value in recent_metrics.items():
+                    if op_str == ">=" and value >= threshold:
+                        return True
+                    if op_str == "<=" and value <= threshold:
+                        return True
+                    if op_str == ">" and value > threshold:
+                        return True
+                    if op_str == "<" and value < threshold:
+                        return True
+                return False
 
         return False
 

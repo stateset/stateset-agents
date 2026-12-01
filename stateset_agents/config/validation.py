@@ -212,7 +212,7 @@ class ConfigValidator:
                 )
 
         return ValidationResult(
-            is_valid=len(self.errors) == 0,
+            is_valid=len(self.errors) == 0 and (not strict or len(self.warnings) == 0),
             errors=self.errors,
             warnings=self.warnings,
         )
@@ -365,13 +365,13 @@ class PreFlightChecker:
         data_path: str | None = None,
     ) -> ValidationResult:
         """Check if training can start."""
+        import os
+
         errors = []
         warnings = []
 
         # Check if output directory exists
         if "output_dir" in config:
-            import os
-
             output_dir = config["output_dir"]
             if os.path.exists(output_dir):
                 warnings.append(

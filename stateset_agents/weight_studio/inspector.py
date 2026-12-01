@@ -184,7 +184,15 @@ class CheckpointEntry:
 def _preset_architecture_spec(preset_key: str, preset: ModelPreset) -> dict[str, Any]:
     """Derive realistic architectural dimensions for a StateSet model preset."""
     key = preset_key.lower()
-    if "816b" in preset.model_id.lower() or "muse-spark" in key:
+    if "ergo" in key or "amazon-fmr/ergo" in preset.model_id.lower():
+        layers, hidden, inter, heads, arch = (
+            32,
+            256,
+            512,
+            16,
+            "Amazon Ergo 1.1T MoE (SWA+Global GQA)",
+        )
+    elif "816b" in preset.model_id.lower() or "muse-spark" in key:
         layers, hidden, inter, heads, arch = 32, 256, 512, 16, "Muse-Spark MoE Hybrid"
     elif "30b" in preset.model_id.lower() or "27b" in preset.model_id.lower():
         layers, hidden, inter, heads, arch = (

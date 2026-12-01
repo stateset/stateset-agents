@@ -1,0 +1,633 @@
+"""Controlled multi-algorithm RL agent benchmark harness & scorecard generator.
+
+Compares StateSet Agents RL objectives (``dr_cispo``, ``gspo``, ``dapo``,
+``grpo``, ``cispo``, ``dr_grpo``) head-to-head from identical initial weights on
+compiled verifiable agent sandboxes (zero length penalty + anti-reward-hacking
+canary proofs), recording native Rust v0.3.0 Kish ESS / Schulman k3 KL
+stability diagnostics, a poisoned off-policy rollback stress test, and live
+Rust-vs-NumPy kernel speedups.
+
+This module intentionally avoids importing ``torch`` at import time so CLI
+discovery and lightweight inspection remain fast and dependency-light.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import time
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+DEFAULT_BENCHMARK_OBJECTIVES: tuple[str, ...] = (
+    "dr_cispo",
+    "gspo",
+    "dapo",
+    "grpo",
+)
+
+SUPPORTED_BENCHMARK_OBJECTIVES: tuple[str, ...] = (
+    "dr_cispo",
+    "cispo",
+    "dr_grpo",
+    "gspo",
+    "dapo",
+    "grpo",
+)
+
+
+def _canonical_sha256(payload: Any) -> str:
+    encoded = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), default=str
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+@dataclass(frozen=True)
+class RLBenchmarkConfig:
+    """Configuration for a controlled head-to-head RL algorithm benchmark."""
+
+    objectives: tuple[str, ...] = DEFAULT_BENCHMARK_OBJECTIVES
+    rounds: int = 3
+    group_size: int = 4
+    update_epochs: int = 1
+    learning_rate: float = 1e-3
+    seed: int = 42
+    rollout_health_guard: bool = True
+    health_max_kl: float = 0.15
+    health_min_ess_ratio: float = 0.25
+    include_poisoned_stress_test: bool = True
+    include_rust_kernel_bench: bool = True
+    rust_bench_repeats: int = 3
+    traces_path: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.objectives:
+            raise ValueError("objectives must contain at least one RL objective")
+        bad = [o for o in self.objectives if o not in SUPPORTED_BENCHMARK_OBJECTIVES]
+        if bad:
+            raise ValueError(
+                f"Unsupported RL objective(s) {bad}; expected subset of "
+                f"{SUPPORTED_BENCHMARK_OBJECTIVES}"
+            )
+        if self.rounds < 1:
+            raise ValueError("rounds must be >= 1")
+        if self.group_size < 2:
+            raise ValueError("group_size must be >= 2")
+        if self.update_epochs < 1:
+            raise ValueError("update_epochs must be >= 1")
+        if self.learning_rate <= 0.0:
+            raise ValueError("learning_rate must be > 0")
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["objectives"] = list(self.objectives)
+        return data
+
+
+@dataclass
+class ObjectiveBenchmarkRow:
+    """Measured metrics for one RL objective across all benchmark rounds."""
+
+    objective: str
+    rounds_completed: int
+    total_episodes: int
+    optimizer_steps: int
+    skipped_unhealthy_steps: int
+    initial_loss: float
+    final_loss: float
+    mean_reward: float
+    criteria_pass_rate: float
+    issue_group_pass_rate: float
+    mean_ess_ratio: float
+    mean_kl_k3: float
+    mean_clip_fraction: float
+    max_ratio: float
+    worst_health_action: str
+    parameter_l2_delta: float
+    elapsed_ms: float
+    stability_score: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class PoisonedGuardStressResult:
+    """Head-to-head stress test proving Rust health guard protects weights under stale spikes."""
+
+    guarded_health_action: str
+    guarded_skipped_steps: int
+    guarded_parameter_l2_delta: float
+    unguarded_parameter_l2_delta: float
+    weights_protected: bool
+    reasons: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class RLBenchmarkScorecard:
+    """Tamper-evident multi-algorithm RL benchmark scorecard."""
+
+    schema_version: int
+    config_sha256: str
+    metrics_sha256: str
+    created_at: str
+    config: dict[str, Any]
+    sandbox_summary: dict[str, Any]
+    objectives: list[ObjectiveBenchmarkRow]
+    top_objective: str
+    poisoned_guard_stress: PoisonedGuardStressResult | None = None
+    rust_kernel_benchmark: dict[str, Any] | None = None
+    output_dir: str | None = None
+    json_path: str | None = None
+    markdown_path: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "config_sha256": self.config_sha256,
+            "metrics_sha256": self.metrics_sha256,
+            "created_at": self.created_at,
+            "config": dict(self.config),
+            "sandbox_summary": dict(self.sandbox_summary),
+            "objectives": [row.to_dict() for row in self.objectives],
+            "top_objective": self.top_objective,
+            "poisoned_guard_stress": (
+                self.poisoned_guard_stress.to_dict()
+                if self.poisoned_guard_stress is not None
+                else None
+            ),
+            "rust_kernel_benchmark": self.rust_kernel_benchmark,
+            "output_dir": self.output_dir,
+            "json_path": self.json_path,
+            "markdown_path": self.markdown_path,
+        }
+
+    def render_markdown(self) -> str:
+        """Render a publication-ready GitHub-flavored Markdown scorecard."""
+        lines: list[str] = [
+            "# StateSet Agents — Controlled Multi-Algorithm RL Benchmark Scorecard",
+            "",
+            f"- **Config SHA-256:** `{self.config_sha256[:16]}`",
+            f"- **Metrics SHA-256:** `{self.metrics_sha256[:16]}`",
+            f"- **Top Objective (Stability Score):** `{self.top_objective}`",
+            (
+                f"- **Compiled Verifiable Sandboxes:** "
+                f"{self.sandbox_summary.get('compiled_count', 0)} task(s) · "
+                f"canaries=`{'PASS' if self.sandbox_summary.get('all_canaries_passed') else 'FAIL'}` · "
+                f"canary margin=`{float(self.sandbox_summary.get('mean_separation_margin', 0.0)):.3f}` · "
+                f"`length_penalty=0.0`"
+            ),
+            "",
+            "## 1. Head-to-Head RL Objective Stability",
+            "",
+            "| Objective | Stability | Mean Reward | ESS Ratio | KL (k3) | Clip Frac | Max Ratio | Opt Steps | Health | Param Δ L2 |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---|---:|",
+        ]
+        for row in self.objectives:
+            lines.append(
+                f"| `{row.objective}` | **{row.stability_score:.1f}** | "
+                f"{row.mean_reward:.3f} | {row.mean_ess_ratio:.3f} | "
+                f"{row.mean_kl_k3:.4f} | {row.mean_clip_fraction:.3f} | "
+                f"{row.max_ratio:.3f} | {row.optimizer_steps} | "
+                f"`{row.worst_health_action}` | {row.parameter_l2_delta:.4f} |"
+            )
+
+        if self.poisoned_guard_stress is not None:
+            ps = self.poisoned_guard_stress
+            lines.extend(
+                [
+                    "",
+                    "## 2. Rust Off-Policy Health Guard Stress Test (Poisoned Stale Batch)",
+                    "",
+                    "| Mode | Verdict | Skipped Steps | Parameter Δ L2 | Weights Protected |",
+                    "|---|---|---:|---:|---|",
+                    (
+                        f"| Guarded (`rollout_health_guard=True`) | "
+                        f"`{ps.guarded_health_action}` | {ps.guarded_skipped_steps} | "
+                        f"`{ps.guarded_parameter_l2_delta:.6f}` | "
+                        f"{'PASS' if ps.weights_protected else 'FAIL'} |"
+                    ),
+                    (
+                        f"| Unguarded (`rollout_health_guard=False`) | "
+                        f"`UNPROTECTED` | 0 | "
+                        f"`{ps.unguarded_parameter_l2_delta:.6f}` | NO |"
+                    ),
+                ]
+            )
+
+        if self.rust_kernel_benchmark is not None:
+            rb = self.rust_kernel_benchmark
+            mode = (
+                f"Rust `stateset_rl_core` v{rb.get('rust_core_version')}"
+                if rb.get("rust_available")
+                else "Pure-Python/NumPy fallback"
+            )
+            lines.extend(
+                [
+                    "",
+                    f"## 3. Native Accelerator Micro-Benchmark ({mode})",
+                    "",
+                    "| Kernel | Primary (ms) | NumPy Fallback (ms) | Speedup | Max Abs Error |",
+                    "|---|---:|---:|---:|---:|",
+                ]
+            )
+            for kname, kstats in (rb.get("kernels") or {}).items():
+                lines.append(
+                    f"| `{kname}` | {float(kstats.get('rust_ms', 0.0)):.3f} | "
+                    f"{float(kstats.get('python_ms', 0.0)):.3f} | "
+                    f"**{float(kstats.get('speedup_x', 1.0)):.2f}x** | "
+                    f"`{float(kstats.get('max_abs_err', 0.0)):.2e}` |"
+                )
+
+        lines.append("")
+        return "\n".join(lines)
+
+
+def _compute_stability_score(
+    *,
+    mean_reward: float,
+    mean_ess_ratio: float,
+    mean_kl_k3: float,
+    mean_clip_fraction: float,
+    final_loss: float,
+    worst_health_action: str,
+) -> float:
+    """Compute a bounded [0, 100] composite stability & reward score."""
+    if not math.isfinite(final_loss):
+        return 0.0
+    reward_term = max(0.0, min(1.0, mean_reward)) * 35.0
+    ess_term = max(0.0, min(1.0, mean_ess_ratio)) * 30.0
+    kl_term = max(0.0, 1.0 - min(mean_kl_k3 / 0.25, 1.0)) * 20.0
+    clip_term = max(0.0, 1.0 - min(mean_clip_fraction, 1.0)) * 10.0
+    action_bonus = {
+        "CONTINUE": 5.0,
+        "THROTTLE_ROLLOUTS": 2.5,
+        "SYNC_WEIGHTS_NOW": 1.0,
+        "ROLLBACK": 0.0,
+    }.get(worst_health_action, 0.0)
+    return round(reward_term + ess_term + kl_term + clip_term + action_bonus, 2)
+
+
+def run_rl_benchmark(
+    config: RLBenchmarkConfig | None = None,
+    *,
+    output_dir: str | Path | None = None,
+) -> RLBenchmarkScorecard:
+    """Execute a controlled, deterministic multi-algorithm RL benchmark."""
+    import tempfile
+
+    import numpy as np
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    from stateset_agents.core import rust_accelerator
+    from stateset_agents.core.client_matter_sandbox import (
+        ClientMatterSandbox,
+        load_client_matter_tasks,
+    )
+    from stateset_agents.core.trace_sandbox_compiler import (
+        compile_traces_to_bundle,
+        demo_production_traces,
+        load_production_traces,
+    )
+    from stateset_agents.training.frontier_rl import (
+        FrontierRLConfig,
+        FrontierRLRunner,
+        FrontierRolloutSample,
+    )
+
+    cfg = config or RLBenchmarkConfig()
+    out_path = Path(output_dir) if output_dir is not None else None
+    if out_path is not None:
+        out_path.mkdir(parents=True, exist_ok=True)
+
+    # 1. Compile verifiable replay sandboxes (with anti-reward-hacking canaries)
+    records = (
+        load_production_traces(Path(cfg.traces_path))
+        if cfg.traces_path
+        else demo_production_traces()
+    )
+    with tempfile.TemporaryDirectory(prefix="stateset_rl_bench_") as tmp_dir:
+        work_root = out_path if out_path is not None else Path(tmp_dir)
+        bundle = compile_traces_to_bundle(
+            records,
+            work_root / "compiled_sandboxes",
+            min_separation=0.25,
+            require_canary_pass=True,
+        )
+        tasks = load_client_matter_tasks(bundle.client_matters_path)
+        sandbox_summary = {
+            "compiled_count": bundle.compiled_count,
+            "all_canaries_passed": bundle.all_canaries_passed,
+            "mean_separation_margin": round(float(bundle.mean_separation_margin), 4),
+            "length_penalty": 0.0,
+            "manifest_sha256": bundle.manifest_sha256,
+        }
+
+        class _BenchmarkLM(nn.Module):
+            def __init__(self, vocab_size: int = 48, dim: int = 16) -> None:
+                super().__init__()
+                self.embed = nn.Embedding(vocab_size, dim)
+                self.q_proj = nn.Linear(dim, dim, bias=False)
+                self.k_proj = nn.Linear(dim, dim, bias=False)
+                self.v_proj = nn.Linear(dim, dim, bias=False)
+                self.o_proj = nn.Linear(dim, dim, bias=False)
+                self.lm_head = nn.Linear(dim, vocab_size, bias=False)
+
+            def forward(self, input_ids: torch.Tensor) -> Any:
+                h = self.embed(input_ids)
+                attn = torch.tanh(self.q_proj(h) + self.k_proj(h) + self.v_proj(h))
+                return type("Out", (), {"logits": self.lm_head(self.o_proj(attn))})()
+
+        torch.manual_seed(cfg.seed)
+        base_model = _BenchmarkLM()
+        base_state = {k: v.detach().clone() for k, v in base_model.state_dict().items()}
+
+        def _make_seeded_rollout(seed_offset: int) -> Any:
+            rng = np.random.default_rng(cfg.seed + seed_offset)
+
+            def _rollout(
+                model: Any,
+                _tok: Any,
+                sb: ClientMatterSandbox,
+                round_idx: int,
+                rollout_idx: int,
+            ) -> FrontierRolloutSample:
+                prompt_toks = [1, 2 + (round_idx % 5), 3 + (rollout_idx % 7)]
+                comp_toks = [int(rng.integers(4, 44)) for _ in range(6)]
+                full_ids = prompt_toks + comp_toks
+                mask = [0] * len(prompt_toks) + [1] * len(comp_toks)
+                with torch.no_grad():
+                    t_ids = torch.tensor([full_ids], dtype=torch.long)
+                    logits = model(t_ids).logits
+                    lp = F.log_softmax(logits[:, :-1, :].to(torch.float32), dim=-1)
+                    gathered = (
+                        lp.gather(-1, t_ids[:, 1:].unsqueeze(-1))
+                        .squeeze(-1)[0]
+                        .cpu()
+                        .numpy()
+                    )
+                # Inject realistic async off-policy drift to exercise clipping & ESS dynamics
+                drift = rng.normal(0.0, 0.20, size=gathered.shape)
+                old_lp = [float(x) for x in (gathered + drift)]
+
+                # Grade genuinely via deterministic rubric (mix of partial & full pass)
+                if rollout_idx % 2 == 0:
+                    deliverable = (
+                        " ".join(
+                            kw
+                            for c in sb.task.criteria
+                            for kw in c.required_keywords[:2]
+                        )
+                        or sb.task.instruction
+                    )
+                else:
+                    deliverable = (
+                        sb.task.criteria[0].required_keywords[0]
+                        if sb.task.criteria and sb.task.criteria[0].required_keywords
+                        else "partial answer"
+                    )
+                return FrontierRolloutSample(
+                    input_ids=full_ids,
+                    response_mask=mask,
+                    old_logprobs=old_lp,
+                    deliverable_text=deliverable,
+                    policy_version=round_idx,
+                )
+
+            return _rollout
+
+        severity_rank = {
+            "CONTINUE": 0,
+            "THROTTLE_ROLLOUTS": 1,
+            "SYNC_WEIGHTS_NOW": 2,
+            "ROLLBACK": 3,
+        }
+
+        rows: list[ObjectiveBenchmarkRow] = []
+        for obj_name in cfg.objectives:
+            model = _BenchmarkLM()
+            model.load_state_dict(base_state)
+            fr_cfg = FrontierRLConfig(
+                model="beam-1.0",
+                objective=obj_name,
+                lora_rank=4,
+                lora_alpha=8,
+                learning_rate=cfg.learning_rate,
+                rollout_group_size=cfg.group_size,
+                seed=cfg.seed,
+            )
+            runner = FrontierRLRunner(
+                fr_cfg,
+                model=model,
+                apply_lora=False,
+                rollout_fn=_make_seeded_rollout(0),
+                update_epochs=cfg.update_epochs,
+            )
+            t0 = time.perf_counter()
+            res = runner.train_client_matters(
+                tasks,
+                rounds=cfg.rounds,
+                output_dir=work_root / "runs" / obj_name,
+                rollout_health_guard=cfg.rollout_health_guard,
+                health_max_kl=cfg.health_max_kl,
+                health_min_ess_ratio=cfg.health_min_ess_ratio,
+            )
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+            with torch.no_grad():
+                delta_sq = sum(
+                    float(
+                        torch.sum(
+                            (p.detach() - base_state[name]).to(torch.float64) ** 2
+                        ).item()
+                    )
+                    for name, p in model.named_parameters()
+                )
+            param_l2 = round(math.sqrt(delta_sq), 6)
+
+            rounds_list = res.rounds
+            n_r = max(len(rounds_list), 1)
+            mean_reward = sum(r.mean_reward for r in rounds_list) / n_r
+            crit_rate = sum(r.criteria_pass_rate for r in rounds_list) / n_r
+            grp_rate = sum(r.issue_group_pass_rate for r in rounds_list) / n_r
+            mean_ess = sum(r.ess_ratio for r in rounds_list) / n_r
+            mean_kl = sum(r.kl_k3 for r in rounds_list) / n_r
+            mean_clip = sum(r.clip_fraction for r in rounds_list) / n_r
+            max_ratio = max((r.max_ratio for r in rounds_list), default=1.0)
+            worst_act = max(
+                (r.health_action for r in rounds_list),
+                key=lambda a: severity_rank.get(a, 0),
+                default="CONTINUE",
+            )
+            init_loss = rounds_list[0].loss if rounds_list else 0.0
+            final_loss = rounds_list[-1].loss if rounds_list else 0.0
+            stability = _compute_stability_score(
+                mean_reward=mean_reward,
+                mean_ess_ratio=mean_ess,
+                mean_kl_k3=mean_kl,
+                mean_clip_fraction=mean_clip,
+                final_loss=final_loss,
+                worst_health_action=worst_act,
+            )
+            rows.append(
+                ObjectiveBenchmarkRow(
+                    objective=obj_name,
+                    rounds_completed=len(rounds_list),
+                    total_episodes=sum(r.episodes for r in rounds_list),
+                    optimizer_steps=sum(r.optimizer_steps for r in rounds_list),
+                    skipped_unhealthy_steps=sum(
+                        r.skipped_unhealthy_steps for r in rounds_list
+                    ),
+                    initial_loss=round(float(init_loss), 6),
+                    final_loss=round(float(final_loss), 6),
+                    mean_reward=round(float(mean_reward), 4),
+                    criteria_pass_rate=round(float(crit_rate), 4),
+                    issue_group_pass_rate=round(float(grp_rate), 4),
+                    mean_ess_ratio=round(float(mean_ess), 4),
+                    mean_kl_k3=round(float(mean_kl), 6),
+                    mean_clip_fraction=round(float(mean_clip), 4),
+                    max_ratio=round(float(max_ratio), 4),
+                    worst_health_action=worst_act,
+                    parameter_l2_delta=param_l2,
+                    elapsed_ms=elapsed_ms,
+                    stability_score=stability,
+                )
+            )
+
+        rows.sort(key=lambda r: r.stability_score, reverse=True)
+
+        # 2. Optional poisoned off-policy stress test (guarded vs unguarded)
+        stress_res: PoisonedGuardStressResult | None = None
+        if cfg.include_poisoned_stress_test:
+
+            def _poisoned_rollout(
+                _m: Any,
+                _t: Any,
+                _sb: ClientMatterSandbox,
+                r_idx: int,
+                ro_idx: int,
+            ) -> FrontierRolloutSample:
+                return FrontierRolloutSample(
+                    input_ids=[1, 2, 3, 4, 5, 6],
+                    response_mask=[0, 0, 1, 1, 1, 1],
+                    old_logprobs=[-15.0, -15.0, -15.0, -15.0, -15.0],
+                    deliverable_text="poisoned",
+                    reward=1.0 if ro_idx == 0 else 0.0,
+                    policy_version=r_idx,
+                )
+
+            def _run_poisoned(guarded: bool) -> tuple[Any, float]:
+                m_p = _BenchmarkLM()
+                m_p.load_state_dict(base_state)
+                p_cfg = FrontierRLConfig(
+                    model="beam-1.0",
+                    objective=cfg.objectives[0],
+                    lora_rank=4,
+                    lora_alpha=8,
+                    learning_rate=1e-2,
+                    rollout_group_size=2,
+                    seed=cfg.seed,
+                )
+                p_runner = FrontierRLRunner(
+                    p_cfg,
+                    model=m_p,
+                    apply_lora=False,
+                    rollout_fn=_poisoned_rollout,
+                    update_epochs=1,
+                )
+                p_res = p_runner.train_client_matters(
+                    tasks[:1],
+                    rounds=1,
+                    output_dir=work_root / "stress" / ("guarded" if guarded else "raw"),
+                    rollout_health_guard=guarded,
+                    health_max_kl=cfg.health_max_kl,
+                    health_min_ess_ratio=cfg.health_min_ess_ratio,
+                )
+                with torch.no_grad():
+                    dsq = sum(
+                        float(
+                            torch.sum(
+                                (p.detach() - base_state[name]).to(torch.float64) ** 2
+                            ).item()
+                        )
+                        for name, p in m_p.named_parameters()
+                    )
+                return p_res.rounds[0], round(math.sqrt(dsq), 6)
+
+            g_round, g_delta = _run_poisoned(True)
+            _u_round, u_delta = _run_poisoned(False)
+            stress_res = PoisonedGuardStressResult(
+                guarded_health_action=g_round.health_action,
+                guarded_skipped_steps=g_round.skipped_unhealthy_steps,
+                guarded_parameter_l2_delta=g_delta,
+                unguarded_parameter_l2_delta=u_delta,
+                weights_protected=(
+                    g_round.health_action == "ROLLBACK"
+                    and g_round.skipped_unhealthy_steps >= 1
+                    and g_delta == 0.0
+                ),
+                reasons=list(g_round.health_reasons),
+            )
+
+        # 3. Optional native Rust vs NumPy kernel benchmark
+        rust_bench = (
+            rust_accelerator.benchmark_rust_kernels(repeats=cfg.rust_bench_repeats)
+            if cfg.include_rust_kernel_bench
+            else None
+        )
+
+        config_sha = _canonical_sha256(
+            {"config": cfg.to_dict(), "manifest_sha256": bundle.manifest_sha256}
+        )
+        metrics_sha = _canonical_sha256(
+            [
+                {k: v for k, v in row.to_dict().items() if k != "elapsed_ms"}
+                for row in rows
+            ]
+        )
+
+        scorecard = RLBenchmarkScorecard(
+            schema_version=1,
+            config_sha256=config_sha,
+            metrics_sha256=metrics_sha,
+            created_at=datetime.now(timezone.utc).isoformat(),
+            config=cfg.to_dict(),
+            sandbox_summary=sandbox_summary,
+            objectives=rows,
+            top_objective=rows[0].objective if rows else "",
+            poisoned_guard_stress=stress_res,
+            rust_kernel_benchmark=rust_bench,
+            output_dir=str(out_path) if out_path is not None else None,
+        )
+
+        if out_path is not None:
+            json_file = out_path / "scorecard.json"
+            md_file = out_path / "scorecard.md"
+            scorecard.json_path = str(json_file)
+            scorecard.markdown_path = str(md_file)
+            json_file.write_text(
+                json.dumps(scorecard.to_dict(), indent=2) + "\n", encoding="utf-8"
+            )
+            md_file.write_text(scorecard.render_markdown(), encoding="utf-8")
+
+        return scorecard
+
+
+__all__ = [
+    "DEFAULT_BENCHMARK_OBJECTIVES",
+    "SUPPORTED_BENCHMARK_OBJECTIVES",
+    "RLBenchmarkConfig",
+    "ObjectiveBenchmarkRow",
+    "PoisonedGuardStressResult",
+    "RLBenchmarkScorecard",
+    "run_rl_benchmark",
+]

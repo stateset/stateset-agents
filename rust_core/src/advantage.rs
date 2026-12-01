@@ -159,6 +159,182 @@ pub fn compute_dr_cispo_batch_loss_internal(
     (loss_sum / denom, clipped_sum / safe_mask, ratio_sum / safe_mask)
 }
 
+/// Summary statistics from a fused token + sequence importance-ratio pass.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SequenceRatioStats {
+    pub ratio_mean: f64,
+    pub ratio_max: f64,
+    pub clip_fraction: f64,
+    pub cispo_cap_fraction: f64,
+    pub effective_sample_size: f64,
+    pub gspo_mean_seq_ratio: f64,
+    pub active_tokens: usize,
+}
+
+/// Compute masked token-level KL divergence using Schulman's k1, k2, or k3 estimator.
+///
+/// Matches ``stateset_agents.training.objectives`` (`d = clamp(logp_ref - logp_cur, -clamp, clamp)`):
+/// - ``"k1"``: ``-d`` (i.e. ``logp_cur - logp_ref``)
+/// - ``"k2"``: ``0.5 * d * d``
+/// - ``"k3"`` (default): ``exp(d) - d - 1.0`` (non-negative, unbiased, low-variance)
+///
+/// Returns ``(mean_kl, max_kl, active_tokens)``.
+pub fn compute_token_kl_divergence_internal(
+    logp_cur: &[f64],
+    logp_ref: &[f64],
+    mask: &[f64],
+    estimator: &str,
+    clamp: f64,
+) -> (f64, f64, usize) {
+    let n = logp_cur.len().min(logp_ref.len()).min(mask.len());
+    if n == 0 {
+        return (0.0, 0.0, 0);
+    }
+    let est_mode: u8 = match estimator {
+        "k1" => 1,
+        "k2" => 2,
+        _ => 3,
+    };
+    let mut kl_sum = 0.0_f64;
+    let mut mask_sum = 0.0_f64;
+    let mut max_kl = f64::NEG_INFINITY;
+    let mut active = 0usize;
+
+    for i in 0..n {
+        let w = mask[i];
+        if w <= 0.0 {
+            continue;
+        }
+        let d = (logp_ref[i] - logp_cur[i]).clamp(-clamp, clamp);
+        let kl = match est_mode {
+            1 => -d,
+            2 => 0.5 * d * d,
+            _ => d.exp() - d - 1.0,
+        };
+        kl_sum += kl * w;
+        mask_sum += w;
+        if kl > max_kl {
+            max_kl = kl;
+        }
+        active += 1;
+    }
+
+    if active == 0 || mask_sum <= 0.0 {
+        return (0.0, 0.0, 0);
+    }
+    (kl_sum / mask_sum, max_kl, active)
+}
+
+/// Fused single-pass computation of token-level importance ratio diagnostics,
+/// Kish effective sample size (ESS), PPO/DAPO clip fraction, CISPO cap fraction,
+/// and sequence-level GSPO geometric-mean importance ratios over ``[batch_size, seq_len]``.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_sequence_ratio_stats_internal(
+    logp_cur: &[f64],
+    logp_old: &[f64],
+    mask: &[f64],
+    batch_size: usize,
+    seq_len: usize,
+    clip_low: f64,
+    clip_high: f64,
+    is_cap: f64,
+    ratio_clamp: f64,
+) -> SequenceRatioStats {
+    if batch_size == 0 || seq_len == 0 {
+        return SequenceRatioStats {
+            ratio_mean: 1.0,
+            ratio_max: 1.0,
+            clip_fraction: 0.0,
+            cispo_cap_fraction: 0.0,
+            effective_sample_size: 0.0,
+            gspo_mean_seq_ratio: 1.0,
+            active_tokens: 0,
+        };
+    }
+
+    let lo = 1.0 - clip_low;
+    let hi = 1.0 + clip_high;
+
+    let mut ratio_sum = 0.0_f64;
+    let mut ratio_sq_sum = 0.0_f64;
+    let mut mask_sum = 0.0_f64;
+    let mut ratio_max = f64::NEG_INFINITY;
+    let mut clip_sum = 0.0_f64;
+    let mut cispo_sum = 0.0_f64;
+    let mut active_tokens = 0usize;
+    let mut seq_ratio_sum = 0.0_f64;
+    let mut active_seqs = 0usize;
+
+    for b in 0..batch_size {
+        let base = b * seq_len;
+        let mut row_log_diff_sum = 0.0_f64;
+        let mut row_mask_sum = 0.0_f64;
+        for t in 0..seq_len {
+            let idx = base + t;
+            let w = mask[idx];
+            if w <= 0.0 {
+                continue;
+            }
+            let raw_diff = logp_cur[idx] - logp_old[idx];
+            let clamped = raw_diff.clamp(-ratio_clamp, ratio_clamp);
+            let r = clamped.exp();
+            ratio_sum += r * w;
+            ratio_sq_sum += r * r * w;
+            mask_sum += w;
+            if r > ratio_max {
+                ratio_max = r;
+            }
+            if r < lo || r > hi {
+                clip_sum += w;
+            }
+            if r > is_cap {
+                cispo_sum += w;
+            }
+            row_log_diff_sum += raw_diff * w;
+            row_mask_sum += w;
+            active_tokens += 1;
+        }
+        if row_mask_sum > 0.0 {
+            let seq_log = (row_log_diff_sum / row_mask_sum).clamp(-ratio_clamp, ratio_clamp);
+            seq_ratio_sum += seq_log.exp();
+            active_seqs += 1;
+        }
+    }
+
+    if active_tokens == 0 || mask_sum <= 0.0 {
+        return SequenceRatioStats {
+            ratio_mean: 1.0,
+            ratio_max: 1.0,
+            clip_fraction: 0.0,
+            cispo_cap_fraction: 0.0,
+            effective_sample_size: 0.0,
+            gspo_mean_seq_ratio: 1.0,
+            active_tokens: 0,
+        };
+    }
+
+    let ess = if ratio_sq_sum > 0.0 {
+        (ratio_sum * ratio_sum) / ratio_sq_sum
+    } else {
+        0.0
+    };
+    let gspo_mean = if active_seqs > 0 {
+        seq_ratio_sum / (active_seqs as f64)
+    } else {
+        1.0
+    };
+
+    SequenceRatioStats {
+        ratio_mean: ratio_sum / mask_sum,
+        ratio_max,
+        clip_fraction: clip_sum / mask_sum,
+        cispo_cap_fraction: cispo_sum / mask_sum,
+        effective_sample_size: ess,
+        gspo_mean_seq_ratio: gspo_mean,
+        active_tokens,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,5 +422,58 @@ mod tests {
         assert!((loss - (-1.0625)).abs() < 1e-9);
         assert!((clip_frac - (1.0 / 3.0)).abs() < 1e-9);
         assert!(mean_ratio > 1.0);
+    }
+
+    #[test]
+    fn test_token_kl_estimators_k1_k2_k3() {
+        let cur = vec![-1.0, -2.0, -0.5, -3.0];
+        let ref_lp = vec![-1.0, -1.5, -1.0, -0.1];
+        let mask = vec![1.0, 1.0, 1.0, 0.0];
+
+        let (m3, mx3, n3) = compute_token_kl_divergence_internal(&cur, &ref_lp, &mask, "k3", 20.0);
+        assert_eq!(n3, 3);
+        assert!(m3 >= 0.0);
+        assert!(mx3 >= m3);
+        let d1 = 0.5_f64;
+        let d2 = -0.5_f64;
+        let expected_k3 = ((0.0_f64) + (d1.exp() - d1 - 1.0) + (d2.exp() - d2 - 1.0)) / 3.0;
+        assert!((m3 - expected_k3).abs() < 1e-12);
+
+        let (m2, _, n2) = compute_token_kl_divergence_internal(&cur, &ref_lp, &mask, "k2", 20.0);
+        assert_eq!(n2, 3);
+        assert!((m2 - (0.5 * 0.25 + 0.5 * 0.25) / 3.0).abs() < 1e-12);
+
+        let (m1, _, n1) = compute_token_kl_divergence_internal(&cur, &ref_lp, &mask, "k1", 20.0);
+        assert_eq!(n1, 3);
+        assert!(m1.abs() < 1e-12);
+
+        // Empty / all-masked edge case
+        assert_eq!(
+            compute_token_kl_divergence_internal(&cur, &ref_lp, &[0.0; 4], "k3", 20.0),
+            (0.0, 0.0, 0)
+        );
+    }
+
+    #[test]
+    fn test_sequence_ratio_stats_on_and_off_policy() {
+        // On-policy: cur == old -> ratio=1, clip=0, cispo=0, ESS=active_tokens, gspo=1
+        let lp = vec![-1.0, -0.5, -2.0, -1.5];
+        let mask = vec![1.0, 1.0, 1.0, 0.0];
+        let on = compute_sequence_ratio_stats_internal(&lp, &lp, &mask, 2, 2, 0.2, 0.2, 5.0, 20.0);
+        assert_eq!(on.active_tokens, 3);
+        assert!((on.ratio_mean - 1.0).abs() < 1e-12);
+        assert!((on.ratio_max - 1.0).abs() < 1e-12);
+        assert!((on.clip_fraction - 0.0).abs() < 1e-12);
+        assert!((on.cispo_cap_fraction - 0.0).abs() < 1e-12);
+        assert!((on.effective_sample_size - 3.0).abs() < 1e-12);
+        assert!((on.gspo_mean_seq_ratio - 1.0).abs() < 1e-12);
+
+        // Off-policy spike on token (1,0): exp(2.0) ~ 7.389 > is_cap=5.0
+        let old = vec![-1.0, -0.5, -4.0, -1.5];
+        let off = compute_sequence_ratio_stats_internal(&lp, &old, &mask, 2, 2, 0.2, 0.2, 5.0, 20.0);
+        assert!((off.clip_fraction - (1.0 / 3.0)).abs() < 1e-12);
+        assert!((off.cispo_cap_fraction - (1.0 / 3.0)).abs() < 1e-12);
+        assert!(off.effective_sample_size < 3.0 && off.effective_sample_size > 1.0);
+        assert!(off.gspo_mean_seq_ratio > 1.0);
     }
 }
