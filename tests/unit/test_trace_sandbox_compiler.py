@@ -604,16 +604,41 @@ def test_compile_sandbox_rest_http_mcp_and_stdio_mcp_parity(tmp_path: Path) -> N
     )
     assert "error" in stdio_bad
 
-    # 6. Verify /rl/telemetry surfaces Rust accelerator status & Studio HTML includes compile-sandbox panel
+    # 6. Verify /rl/compiled-sandbox, /rl/rust-bench, /rl/telemetry & Studio HTML v1.2 Cockpit controls
+    assert len(demo_data.get("tasks_preview", [])) == 3
+    assert demo_data["tasks_preview"][0]["criteria_count"] > 0
+
+    r_cs = client.get("/api/weight-studio/rl/compiled-sandbox")
+    assert r_cs.status_code == 200
+    cs_payload = r_cs.json()
+    assert cs_payload["available"] is True
+    assert cs_payload["report"]["compiled_count"] == 1
+
+    r_rb = client.get("/api/weight-studio/rl/rust-bench?repeats=1")
+    assert r_rb.status_code == 200, r_rb.text
+    rb_payload = r_rb.json()
+    assert len(rb_payload["kernels"]) == 6
+    for k_stats in rb_payload["kernels"].values():
+        assert k_stats["max_abs_err"] <= 1e-9
+
     r_tel = client.get("/api/weight-studio/rl/telemetry")
     assert r_tel.status_code == 200
     tel = r_tel.json()
     assert "rust_accelerator_available" in tel
     assert "rust_core_version" in tel
+    assert tel["last_compiled_sandbox_available"] is True
+    assert tel["last_rust_benchmark"] is not None
     r_html = client.get("/")
     assert r_html.status_code == 200
-    assert "btn-rl-compile-sandbox" in r_html.text
-    assert "rl-accelerator-badge" in r_html.text
+    for dom_id in (
+        "btn-rl-compile-sandbox",
+        "btn-rl-rust-bench",
+        "rl-accelerator-badge",
+        "rl-policy-sync-badge",
+        "rl-rust-bench-summary",
+        "rl-sandbox-inspector",
+    ):
+        assert dom_id in r_html.text
 
 
 def test_cli_frontier_subcommands_coverage(tmp_path: Path) -> None:
@@ -768,6 +793,8 @@ def test_rust_rubric_fast_path_rl_rust_bench_and_sandbox_edge_cases(
         "compute_dr_cispo_batch_loss",
         "batch_score_hierarchical_rubrics",
         "batch_compute_gae",
+        "compute_token_kl_divergence",
+        "compute_sequence_ratio_stats",
     }
     for stats in bench["kernels"].values():
         assert stats["max_abs_err"] <= 1e-9
@@ -777,7 +804,7 @@ def test_rust_rubric_fast_path_rl_rust_bench_and_sandbox_edge_cases(
     assert r_rl.exit_code == 0, r_rl.output
     rl_payload = json.loads(r_rl.stdout)
     assert "rust_benchmark" in rl_payload
-    assert len(rl_payload["rust_benchmark"]["kernels"]) == 4
+    assert len(rl_payload["rust_benchmark"]["kernels"]) == 6
 
     # 3. Exercise CompiledTraceSandbox tool listing, empty draft, step exhaustion, & JSON array loader
     rec = demo_production_traces()[0]

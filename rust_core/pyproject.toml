@@ -6,8 +6,8 @@ build-backend = "maturin"
 name = "stateset-rl-core"
 # Keep this in lock-step with rust_core/Cargo.toml [package].version — the
 # CI publish workflow asserts they match before uploading to PyPI.
-version = "0.2.0"
-description = "High-performance Rust core for StateSet Agents (GAE, Dr. GRPO, CISPO, hierarchical binary rubric scoring, GSPO importance ratios, reward normalization). Optional accelerator for the stateset-agents Python framework."
+version = "0.3.0"
+description = "High-performance Rust core for StateSet Agents (GAE, Dr. GRPO, CISPO, Schulman k1/k2/k3 KL, sequence ratio & ESS stats, hierarchical binary rubric scoring, GSPO importance ratios, reward normalization). Optional accelerator for the stateset-agents Python framework."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "BUSL-1.1" }

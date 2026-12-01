@@ -72,6 +72,8 @@ class StudioRuntime:
         )
         self.events = StudioEventBus()
         self.rl_telemetry: list[dict[str, Any]] = []
+        self.last_compiled_sandbox: dict[str, Any] | None = None
+        self.last_rust_benchmark: dict[str, Any] | None = None
         self.rl_control_state: dict[str, Any] = {
             "status": "running",
             "last_action": "resume",
@@ -1506,6 +1508,46 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
             "triton_available": bool(triton_chunked_logprobs_available()),
             "rust_accelerator_available": rust_avail,
             "rust_core_version": rust_ver,
+            "last_compiled_sandbox_available": rt.last_compiled_sandbox is not None,
+            "last_rust_benchmark": rt.last_rust_benchmark,
+        }
+
+    @api.get("/rl/rust-bench")
+    async def get_rl_rust_bench(
+        repeats: int = Query(2, ge=1, le=10),
+    ) -> dict[str, Any]:
+        from ..core import rust_accelerator
+
+        rt = _rt()
+        bench = await asyncio.to_thread(
+            rust_accelerator.benchmark_rust_kernels, repeats=repeats
+        )
+        rt.last_rust_benchmark = bench
+        kernels = bench.get("kernels") or {}
+        top_speedup = max(
+            (float(v.get("speedup_x", 0.0)) for v in kernels.values()),
+            default=0.0,
+        )
+        rt.events.publish(
+            "rl_rust_bench",
+            source="studio_api",
+            tool="studio_rust_bench",
+            summary=(
+                f"Rust v{bench.get('rust_core_version') or 'fallback'} bench: "
+                f"{len(kernels)} kernels (peak {top_speedup:.1f}x)"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=bench,
+        )
+        return bench
+
+    @api.get("/rl/compiled-sandbox")
+    async def get_rl_compiled_sandbox() -> dict[str, Any]:
+        rt = _rt()
+        return {
+            "available": rt.last_compiled_sandbox is not None,
+            "report": rt.last_compiled_sandbox,
         }
 
     @api.get("/rl/control")
@@ -2003,6 +2045,49 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         payload = report.to_dict()
+        tasks_preview: list[dict[str, Any]] = []
+        tasks_file = Path(report.compiled_tasks_path)
+        if tasks_file.is_file():
+            for raw_line in tasks_file.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    t_obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(t_obj, dict):
+                    continue
+                fixtures = t_obj.get("tool_fixtures") or []
+                rubric = t_obj.get("rubric") or []
+                tool_names = sorted(
+                    {
+                        str(f.get("tool_name", "")).strip()
+                        for f in fixtures
+                        if isinstance(f, dict) and str(f.get("tool_name", "")).strip()
+                    }
+                )
+                issue_groups = sorted(
+                    {
+                        str(c.get("issue_group", "")).strip()
+                        for c in rubric
+                        if isinstance(c, dict) and str(c.get("issue_group", "")).strip()
+                    }
+                )
+                tasks_preview.append(
+                    {
+                        "task_id": str(t_obj.get("task_id") or ""),
+                        "domain": str(t_obj.get("domain") or "enterprise"),
+                        "instruction_preview": str(t_obj.get("instruction") or "")[
+                            :120
+                        ],
+                        "tool_names": tool_names,
+                        "criteria_count": len(rubric),
+                        "issue_groups": issue_groups,
+                    }
+                )
+        payload["tasks_preview"] = tasks_preview
+        rt.last_compiled_sandbox = payload
         rt.events.publish(
             "rl_compile_sandbox",
             source="studio_api",

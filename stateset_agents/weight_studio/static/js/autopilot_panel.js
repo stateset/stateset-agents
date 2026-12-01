@@ -403,8 +403,15 @@ export function initAutopilotAndMcpPanel({
     }
     const pill = $('rl-cockpit-pill');
     const summary = $('rl-cockpit-summary');
+    const policyBadge = $('rl-policy-sync-badge');
     const guard = rec.guard_action || 'CONTINUE';
     if (pill) pill.textContent = `STEP ${rec.step ?? '?'} · ${guard}`;
+    if (policyBadge) {
+      const pVer = rec.policy_version ?? rec.step ?? 0;
+      const pLag = rec.policy_lag ?? rec.rollout_lag ?? 0;
+      const adapter = rec.lora_adapter_id ? ` · ${String(rec.lora_adapter_id).slice(0, 18)}` : '';
+      policyBadge.textContent = `v${pVer} · lag ${pLag}${adapter}`;
+    }
     if (summary) {
       const rTxt = rec.reward !== undefined ? `R=${Number(rec.reward).toFixed(3)}` : '';
       const lTxt = rec.loss !== undefined ? `L=${Number(rec.loss).toFixed(4)}` : '';
@@ -479,24 +486,115 @@ export function initAutopilotAndMcpPanel({
     const badge = $('rl-accelerator-badge');
     if (!badge || !t) return;
     const rustPart = t.rust_accelerator_available
-      ? `🦀 Rust v${t.rust_core_version || '0.2'}`
+      ? `🦀 Rust v${t.rust_core_version || '0.3'}`
       : 'NumPy Fallback';
     const tritonPart = t.triton_available ? '⚡ Triton SRAM' : 'Chunked PyTorch';
     badge.textContent = `${rustPart} · ${tritonPart}`;
+    if (t.last_rust_benchmark) {
+      renderRustBenchReport(t.last_rust_benchmark);
+    }
+  };
+
+  const renderRustBenchReport = (bench) => {
+    const el = $('rl-rust-bench-summary');
+    if (!el || !bench || !bench.kernels) return;
+    const k = bench.kernels;
+    const labelMap = [
+      ['batch_compute_gae', 'GAE'],
+      ['batch_score_hierarchical_rubrics', 'Rubric'],
+      ['compute_dr_cispo_batch_loss', 'CISPO'],
+      ['compute_dr_grpo_advantages', 'Dr.GRPO'],
+      ['compute_token_kl_divergence', 'KL-k3'],
+      ['compute_sequence_ratio_stats', 'ESS'],
+    ];
+    const parts = labelMap
+      .filter(([key]) => k[key])
+      .map(([key, short]) => `${short} ${Number(k[key].speedup_x || 0).toFixed(1)}x`);
+    const maxErr = Object.values(k).reduce(
+      (acc, v) => Math.max(acc, Number(v?.max_abs_err || 0)),
+      0
+    );
+    const mode = bench.rust_available
+      ? `Rust v${bench.rust_core_version || '0.3'}`
+      : 'NumPy Fallback';
+    el.textContent = `${mode}: ${parts.join(' · ')} (max_err=${maxErr.toExponential(1)})`;
   };
 
   const renderCompileSandboxReport = (rep) => {
     const summary = $('rl-compile-sandbox-summary');
     const pill = $('rl-cockpit-pill');
+    const countEl = $('rl-sandbox-task-count');
+    const inspector = $('rl-sandbox-inspector');
     if (!rep) return;
     const count = Number(rep.compiled_count ?? 0);
     const ok = Boolean(rep.all_canaries_passed);
     const margin = Number(rep.mean_separation_margin ?? 0);
     if (pill) pill.textContent = ok ? `COMPILED · ${count} OK` : `COMPILED · WARN`;
+    if (countEl) countEl.textContent = String(count);
     if (summary) {
       summary.textContent =
         `Compiled ${count} trace sandbox(es) · canaries=${ok ? 'PASS' : 'FAIL'} · ` +
         `margin=${margin.toFixed(3)} · length_penalty=0.0`;
+    }
+    if (!inspector) return;
+    const tasks = Array.isArray(rep.tasks_preview) ? rep.tasks_preview : [];
+    const canaries = Array.isArray(rep.canaries) ? rep.canaries : [];
+    const canaryByTask = new Map();
+    canaries.forEach((c) => {
+      if (c && c.task_id) canaryByTask.set(c.task_id, c);
+    });
+    if (!tasks.length && !canaries.length) {
+      inspector.textContent = 'No compiled tasks in report.';
+      return;
+    }
+    inspector.textContent = '';
+    const rows = tasks.length
+      ? tasks
+      : canaries.map((c) => ({
+          task_id: c.task_id,
+          domain: 'compiled',
+          tool_names: [],
+          criteria_count: 0,
+          issue_groups: [],
+        }));
+    rows.slice(0, 6).forEach((t) => {
+      const card = document.createElement('div');
+      card.style.cssText =
+        'padding:5px 6px;border-radius:5px;background:rgba(15,23,42,0.45);margin-bottom:4px;font-size:11px;';
+      const c = canaryByTask.get(t.task_id);
+      const header = document.createElement('div');
+      const statusTag = c ? (c.passed ? '✅' : '⚠️') : '🛠';
+      header.textContent = `${statusTag} [${t.domain || 'enterprise'}] ${t.task_id}`;
+      card.appendChild(header);
+
+      const meta = document.createElement('div');
+      meta.style.cssText = 'opacity:0.82;margin-top:2px;';
+      const toolsTxt =
+        Array.isArray(t.tool_names) && t.tool_names.length
+          ? `tools=${t.tool_names.join(',')}`
+          : 'tools=none';
+      const groupsTxt =
+        Array.isArray(t.issue_groups) && t.issue_groups.length
+          ? `groups=${t.issue_groups.join(',')}`
+          : '';
+      const critTxt = t.criteria_count ? `criteria=${t.criteria_count}` : '';
+      const canaryTxt = c
+        ? `honest=${Number(c.honest_reward ?? 0).toFixed(2)} · Δ=${Number(c.separation_margin ?? 0).toFixed(2)}`
+        : '';
+      meta.textContent = [toolsTxt, critTxt, groupsTxt, canaryTxt].filter(Boolean).join(' · ');
+      card.appendChild(meta);
+      inspector.appendChild(card);
+    });
+  };
+
+  const loadCompiledSandbox = async () => {
+    try {
+      const res = await apiGet('/rl/compiled-sandbox');
+      if (res && res.available && res.report) {
+        renderCompileSandboxReport(res.report);
+      }
+    } catch (_err) {
+      // Ignore if endpoint unavailable
     }
   };
 
@@ -590,6 +688,7 @@ export function initAutopilotAndMcpPanel({
 
   loadRlTelemetry();
   loadRlTrajectories();
+  loadCompiledSandbox();
 
   $('rl-run-select')?.addEventListener('change', (e) => {
     loadRlTelemetry(e.target.value || '');
@@ -603,6 +702,9 @@ export function initAutopilotAndMcpPanel({
       const payload = {
         run_name: activeRun,
         step: _simRlStep,
+        policy_version: _simRlStep,
+        policy_lag: 0,
+        lora_adapter_id: `lora-v${_simRlStep}`,
         reward: Number((0.68 + Math.min(0.28, _simRlStep * 0.04)).toFixed(3)),
         loss: Number((-0.12 - _simRlStep * 0.03).toFixed(4)),
         entropy: Number((1.45 - Math.min(0.3, _simRlStep * 0.02)).toFixed(3)),
@@ -668,6 +770,20 @@ export function initAutopilotAndMcpPanel({
       showToast(`☁️ RL Cloud Blueprint ready (${vram.peak_logit_vram_saved_pct ?? 99.6}% VRAM saved)`, 2800);
     } catch (err) {
       showToast(`RL plan error: ${err.message}`, 3200);
+    }
+  });
+
+  $('btn-rl-rust-bench')?.addEventListener('click', async () => {
+    const out = $('rl-rust-bench-summary');
+    if (out) out.textContent = 'Running native Rust vs NumPy micro-benchmark…';
+    try {
+      const bench = await apiGet('/rl/rust-bench?repeats=2');
+      renderRustBenchReport(bench);
+      renderer.triggerPulse('forward');
+      showToast('⚡ Rust kernel benchmark complete', 2400);
+    } catch (err) {
+      if (out) out.textContent = err.message;
+      showToast(`Rust bench error: ${err.message}`, 3200);
     }
   });
 
@@ -848,6 +964,9 @@ export function initAutopilotAndMcpPanel({
         }
         if (ev.type === 'rl_compile_sandbox' && ev.payload) {
           renderCompileSandboxReport(ev.payload);
+        }
+        if (ev.type === 'rl_rust_bench' && ev.payload) {
+          renderRustBenchReport(ev.payload);
         }
         if (ev.pulse) renderer.triggerPulse(ev.pulse);
         if (ev.summary) showToast(`🤖 MCP Agent: ${ev.summary}`, 2600);

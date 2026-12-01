@@ -450,6 +450,180 @@ def compute_dr_cispo_batch_loss(
     return loss_sum / denom, clipped_sum / safe_mask, ratio_sum / safe_mask
 
 
+def compute_token_kl_divergence(
+    logp_cur: np.ndarray,
+    logp_ref: np.ndarray,
+    mask: np.ndarray | None = None,
+    *,
+    estimator: str = "k3",
+    clamp: float = 20.0,
+) -> tuple[float, float, int]:
+    """Compute masked token-level KL divergence using Schulman's k1, k2, or k3 estimator.
+
+    Args:
+        logp_cur: Current policy token log-probabilities ``[B, T]`` (or 1D ``[T]``).
+        logp_ref: Reference policy token log-probabilities matching ``logp_cur``.
+        mask: Optional float mask matching ``logp_cur`` (defaults to all ones).
+        estimator: ``"k1"``, ``"k2"``, or ``"k3"`` (default, unbiased non-negative).
+        clamp: Symmetric clamp on ``logp_ref - logp_cur`` before exponentiation.
+
+    Returns:
+        Tuple of ``(mean_kl, max_kl, active_tokens)``.
+    """
+    if estimator not in ("k1", "k2", "k3"):
+        raise ValueError(
+            f"Unsupported KL estimator '{estimator}'; expected one of 'k1', 'k2', 'k3'"
+        )
+    cur = np.ascontiguousarray(logp_cur, dtype=np.float64)
+    ref = np.ascontiguousarray(logp_ref, dtype=np.float64)
+    if cur.ndim == 1:
+        cur = cur.reshape(1, -1)
+    if ref.ndim == 1:
+        ref = ref.reshape(1, -1)
+    if cur.shape != ref.shape:
+        raise ValueError("Shape mismatch between logp_cur and logp_ref")
+    if mask is None:
+        m = np.ones_like(cur, dtype=np.float64)
+    else:
+        m = np.ascontiguousarray(mask, dtype=np.float64)
+        if m.ndim == 1:
+            m = m.reshape(1, -1)
+        if m.shape != cur.shape:
+            raise ValueError("Shape mismatch between logp_cur and mask")
+
+    if cur.size == 0:
+        return 0.0, 0.0, 0
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_token_kl_divergence"):
+        mean_kl, max_kl, active = _rust_core.compute_token_kl_divergence(
+            cur, ref, m, str(estimator), float(clamp)
+        )
+        return float(mean_kl), float(max_kl), int(active)
+
+    active_mask = m > 0.0
+    active_count = int(np.sum(active_mask))
+    if active_count == 0:
+        return 0.0, 0.0, 0
+    weights = m[active_mask]
+    mask_sum = float(np.sum(weights))
+    if mask_sum <= 0.0:
+        return 0.0, 0.0, 0
+    d = np.clip(ref[active_mask] - cur[active_mask], -float(clamp), float(clamp))
+    if estimator == "k1":
+        kl = -d
+    elif estimator == "k2":
+        kl = 0.5 * d * d
+    else:
+        kl = np.exp(d) - d - 1.0
+    return float(np.sum(kl * weights) / mask_sum), float(np.max(kl)), active_count
+
+
+def compute_sequence_ratio_stats(
+    logp_cur: np.ndarray,
+    logp_old: np.ndarray,
+    mask: np.ndarray | None = None,
+    *,
+    clip_low: float = 0.2,
+    clip_high: float = 0.2,
+    is_cap: float = 5.0,
+    ratio_clamp: float = 20.0,
+) -> dict[str, float | int]:
+    """Fused importance-ratio diagnostics: mean/max ratio, clip & CISPO cap fractions, Kish ESS, and GSPO sequence ratio."""
+    cur = np.ascontiguousarray(logp_cur, dtype=np.float64)
+    old = np.ascontiguousarray(logp_old, dtype=np.float64)
+    if cur.ndim == 1:
+        cur = cur.reshape(1, -1)
+    if old.ndim == 1:
+        old = old.reshape(1, -1)
+    if cur.shape != old.shape:
+        raise ValueError("Shape mismatch between logp_cur and logp_old")
+    if mask is None:
+        m = np.ones_like(cur, dtype=np.float64)
+    else:
+        m = np.ascontiguousarray(mask, dtype=np.float64)
+        if m.ndim == 1:
+            m = m.reshape(1, -1)
+        if m.shape != cur.shape:
+            raise ValueError("Shape mismatch between logp_cur and mask")
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_sequence_ratio_stats"):
+        raw = cast(
+            dict[str, Any],
+            _rust_core.compute_sequence_ratio_stats(
+                cur,
+                old,
+                m,
+                float(clip_low),
+                float(clip_high),
+                float(is_cap),
+                float(ratio_clamp),
+            ),
+        )
+        return {
+            "ratio_mean": float(raw["ratio_mean"]),
+            "ratio_max": float(raw["ratio_max"]),
+            "clip_fraction": float(raw["clip_fraction"]),
+            "cispo_cap_fraction": float(raw["cispo_cap_fraction"]),
+            "effective_sample_size": float(raw["effective_sample_size"]),
+            "gspo_mean_seq_ratio": float(raw["gspo_mean_seq_ratio"]),
+            "active_tokens": int(raw["active_tokens"]),
+        }
+
+    empty: dict[str, float | int] = {
+        "ratio_mean": 1.0,
+        "ratio_max": 1.0,
+        "clip_fraction": 0.0,
+        "cispo_cap_fraction": 0.0,
+        "effective_sample_size": 0.0,
+        "gspo_mean_seq_ratio": 1.0,
+        "active_tokens": 0,
+    }
+    if cur.size == 0:
+        return empty
+    active = m > 0.0
+    active_tokens = int(np.sum(active))
+    if active_tokens == 0:
+        return empty
+
+    w_pos = np.where(active, m, 0.0)
+    mask_sum = float(np.sum(w_pos))
+    if mask_sum <= 0.0:
+        return empty
+
+    raw_diff = cur - old
+    clamped = np.clip(raw_diff, -float(ratio_clamp), float(ratio_clamp))
+    r_active = np.exp(clamped[active])
+    w_active = m[active]
+    ratio_sum = float(np.sum(r_active * w_active))
+    ratio_sq_sum = float(np.sum((r_active * r_active) * w_active))
+    lo = 1.0 - float(clip_low)
+    hi = 1.0 + float(clip_high)
+    clip_sum = float(np.sum(w_active[(r_active < lo) | (r_active > hi)]))
+    cispo_sum = float(np.sum(w_active[r_active > float(is_cap)]))
+
+    row_m = np.sum(w_pos, axis=1)
+    valid_rows = row_m > 0.0
+    if np.any(valid_rows):
+        row_log = np.sum(raw_diff * w_pos, axis=1)[valid_rows] / row_m[valid_rows]
+        gspo_mean = float(
+            np.mean(np.exp(np.clip(row_log, -float(ratio_clamp), float(ratio_clamp))))
+        )
+    else:
+        gspo_mean = 1.0
+
+    return {
+        "ratio_mean": ratio_sum / mask_sum,
+        "ratio_max": float(np.max(r_active)),
+        "clip_fraction": clip_sum / mask_sum,
+        "cispo_cap_fraction": cispo_sum / mask_sum,
+        "effective_sample_size": (
+            (ratio_sum * ratio_sum) / ratio_sq_sum if ratio_sq_sum > 0.0 else 0.0
+        ),
+        "gspo_mean_seq_ratio": gspo_mean,
+        "active_tokens": active_tokens,
+    }
+
+
 def score_hierarchical_rubric(
     passed: list[bool],
     issue_groups: list[str],
@@ -723,6 +897,18 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
                 max(float(np.max(np.abs(x - y))) for x, y in zip(a, b, strict=True))
             ),
         ),
+        (
+            "compute_token_kl_divergence",
+            lambda: compute_token_kl_divergence(lp_cur, lp_old, mask, estimator="k3"),
+            lambda a, b: float(max(abs(a[0] - b[0]), abs(a[1] - b[1]))),
+        ),
+        (
+            "compute_sequence_ratio_stats",
+            lambda: compute_sequence_ratio_stats(lp_cur, lp_old, mask),
+            lambda a, b: float(
+                max(abs(float(a[k]) - float(b[k])) for k in a if k != "active_tokens")
+            ),
+        ),
     ]
 
     kernels: dict[str, dict[str, float]] = {}
@@ -761,6 +947,8 @@ __all__ = [
     "compute_ppo_surrogate",
     "compute_cispo_surrogate",
     "compute_dr_cispo_batch_loss",
+    "compute_token_kl_divergence",
+    "compute_sequence_ratio_stats",
     "score_hierarchical_rubric",
     "batch_score_hierarchical_rubrics",
     "benchmark_rust_kernels",
