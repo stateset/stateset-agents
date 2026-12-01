@@ -1,0 +1,153 @@
+{
+  "controlled_study_audit": {
+    "anchor_model": "Nemotron 3.5 Super VL",
+    "controls_verified": true,
+    "model_count": 5,
+    "selected_learning_rate": 0.0001,
+    "selected_rollout_group_size": 8
+  },
+  "disaggregated_async_rl_verification": {
+    "dropped_stale_samples_round2": 1,
+    "resumed_from_safetensors": true,
+    "rollout_model_routing_switched": true,
+    "rounds_completed": 3,
+    "sync_events": [
+      "health:health",
+      "load_lora_adapter:beam-1.0-r0000",
+      "load_lora_adapter:beam-1.0-r0001",
+      "unload_lora_adapter:beam-1.0-r0000",
+      "load_lora_adapter:beam-1.0-r0002",
+      "unload_lora_adapter:beam-1.0-r0001"
+    ],
+    "synced_adapters": [
+      "beam-1.0-r0000",
+      "beam-1.0-r0001",
+      "beam-1.0-r0002"
+    ],
+    "vllm_health_check_ok": true
+  },
+  "environment": {
+    "cpu_count": 8,
+    "cuda_available": false,
+    "platform": "Linux-5.15.0-139-generic-x86_64-with-glibc2.31",
+    "python_version": "3.12.12",
+    "torch_version": "2.11.0+cu130"
+  },
+  "evidence_sha256": "15647615aa5f4026df25bc78dcdc06f467b06a13f2136805dc8c768f75230554",
+  "five_model_architecture_verification": [
+    {
+      "architecture": "MuseSparkForConditionalGeneration",
+      "backend": "distributed_fsdp_vllm",
+      "checkpoint": "meta-models/Muse-Spark-Open-816B-A42B@0fb02478",
+      "display_name": "Muse Spark Open",
+      "frozen_non_attention_verified": true,
+      "matched_attention_modules": 4,
+      "model_key": "muse-spark-open",
+      "objective": "dr_cispo",
+      "round0_loss": 0.0,
+      "round0_optimizer_steps": 1,
+      "status": "verified_local_pytorch_rl_step",
+      "total_params": 3584,
+      "trainable_params": 512
+    },
+    {
+      "architecture": "NemotronH_Omni_Reasoning_V3",
+      "backend": "distributed_fsdp_vllm",
+      "checkpoint": "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16@fc067b34",
+      "display_name": "Nemotron 3.5 Super VL",
+      "frozen_non_attention_verified": true,
+      "matched_attention_modules": 4,
+      "model_key": "nemotron-3.5-super-vl",
+      "objective": "dr_cispo",
+      "round0_loss": 0.0,
+      "round0_optimizer_steps": 1,
+      "status": "verified_local_pytorch_rl_step",
+      "total_params": 3584,
+      "trainable_params": 512
+    },
+    {
+      "architecture": "BeamForCausalLM",
+      "backend": "distributed_fsdp_vllm",
+      "checkpoint": "reflection/Beam-1.0-501B-A23B@877a5d69",
+      "display_name": "Beam 1.0",
+      "frozen_non_attention_verified": true,
+      "matched_attention_modules": 5,
+      "model_key": "beam-1.0",
+      "objective": "dr_cispo",
+      "round0_loss": 0.0,
+      "round0_optimizer_steps": 1,
+      "status": "verified_local_pytorch_rl_step",
+      "total_params": 3712,
+      "trainable_params": 640
+    },
+    {
+      "architecture": "GlmMoeDsaForCausalLM",
+      "backend": "distributed_fsdp_vllm",
+      "checkpoint": "zai-org/GLM-5.3@ba32f8c1",
+      "display_name": "GLM-5.3",
+      "frozen_non_attention_verified": true,
+      "matched_attention_modules": 5,
+      "model_key": "glm5.3",
+      "objective": "dr_cispo",
+      "round0_loss": 0.0,
+      "round0_optimizer_steps": 1,
+      "status": "verified_local_pytorch_rl_step",
+      "total_params": 3712,
+      "trainable_params": 640
+    },
+    {
+      "architecture": "Inkling2ForConditionalGeneration",
+      "backend": "tinker",
+      "checkpoint": "thinkingmachines/Inkling-2-Small@885d78bf",
+      "display_name": "Inkling 2 Small",
+      "lora_rank": 64,
+      "model_key": "inkling-2-small",
+      "nvfp4_local_guard_verified": true,
+      "objective": "dr_cispo",
+      "status": "verified_tinker_fail_closed"
+    }
+  ],
+  "rust_accelerator_verification": {
+    "kernels": {
+      "batch_compute_gae_512x256": {
+        "max_abs_err": 0.0,
+        "python_ms": 235.498,
+        "rust_ms": 11.438,
+        "speedup_x": 20.59
+      },
+      "batch_score_hierarchical_rubrics_10000x8": {
+        "max_abs_err": 0.0,
+        "python_ms": 190.488,
+        "rust_ms": 2.024,
+        "speedup_x": 94.11
+      },
+      "compute_dr_cispo_batch_loss_256x512": {
+        "max_abs_err": 4.440892098500626e-16,
+        "python_ms": 6.365,
+        "rust_ms": 4.25,
+        "speedup_x": 1.5
+      },
+      "compute_dr_grpo_advantages_4096x8": {
+        "max_abs_err": 2.220446049250313e-16,
+        "python_ms": 1.493,
+        "rust_ms": 0.114,
+        "speedup_x": 13.1
+      }
+    },
+    "rust_extension_loaded": true,
+    "stateset_rl_core_version": "0.2.0"
+  },
+  "schema_version": "stateset.controlled_frontier_rl_evidence.v1",
+  "scope_notice": "Local deterministic CPU architecture, kernel, control-plane, and bit-exact Rust parity verification. No multi-node GPU cluster training throughput or frontier-model leaderboard scores are claimed in this report.",
+  "trace_sandbox_compiler_verification": {
+    "all_canaries_passed": true,
+    "compiled_count": 3,
+    "domains": [
+      "compiled_billing_invoice_881",
+      "compiled_legal_dpa_breach_77",
+      "compiled_support_refund_4521"
+    ],
+    "length_hack_immune_all": true,
+    "mean_separation_margin": 0.8431
+  }
+}

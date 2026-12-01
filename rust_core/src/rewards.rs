@@ -165,6 +165,104 @@ impl RewardStatistics {
     }
 }
 
+/// Hierarchical issue-group binary rubric score (enforces ``length_penalty == 0.0``).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HierarchicalRubricScore {
+    pub reward: f64,
+    pub criteria_passed: usize,
+    pub criteria_total: usize,
+    pub criteria_fraction: f64,
+    pub issue_groups_passed: usize,
+    pub issue_groups_total: usize,
+    pub issue_group_fraction: f64,
+    pub all_criteria_passed: bool,
+    pub all_pass_bonus_awarded: f64,
+    pub length_penalty: f64,
+}
+
+#[inline]
+fn round6(val: f64) -> f64 {
+    (val * 1_000_000.0).round() / 1_000_000.0
+}
+
+/// Score binary rubric verdicts organized into issue groups.
+///
+/// Exact match to ``stateset_agents.rewards.rubric_reward.score_rubric_verdicts``:
+/// ``R = w_criteria * (passed / total) + w_groups * (groups_full / total_groups) + w_bonus * I[all]``
+/// with ``length_penalty == 0.0`` enforced unconditionally.
+pub fn score_hierarchical_rubric_internal(
+    passed: &[bool],
+    issue_groups: &[&str],
+    criteria_weight: f64,
+    issue_group_weight: f64,
+    all_pass_bonus: f64,
+) -> HierarchicalRubricScore {
+    let total_criteria = passed.len().min(issue_groups.len());
+    if total_criteria == 0 {
+        return HierarchicalRubricScore {
+            reward: 0.0,
+            criteria_passed: 0,
+            criteria_total: 0,
+            criteria_fraction: 0.0,
+            issue_groups_passed: 0,
+            issue_groups_total: 0,
+            issue_group_fraction: 0.0,
+            all_criteria_passed: false,
+            all_pass_bonus_awarded: 0.0,
+            length_penalty: 0.0,
+        };
+    }
+
+    let mut criteria_passed = 0usize;
+    let mut group_counts: Vec<(&str, usize, usize)> = Vec::with_capacity(8);
+
+    for i in 0..total_criteria {
+        let ok = passed[i];
+        if ok {
+            criteria_passed += 1;
+        }
+        let grp = issue_groups[i];
+        if let Some(entry) = group_counts.iter_mut().find(|e| e.0 == grp) {
+            if ok {
+                entry.1 += 1;
+            }
+            entry.2 += 1;
+        } else {
+            group_counts.push((grp, usize::from(ok), 1));
+        }
+    }
+
+    let criteria_fraction = criteria_passed as f64 / total_criteria as f64;
+    let issue_groups_total = group_counts.len();
+    let issue_groups_passed = group_counts
+        .iter()
+        .filter(|&&(_, p, t)| p == t && t > 0)
+        .count();
+    let issue_group_fraction = issue_groups_passed as f64 / issue_groups_total as f64;
+    let all_criteria_passed = criteria_passed == total_criteria;
+    let all_pass_bonus_awarded = if all_criteria_passed {
+        all_pass_bonus
+    } else {
+        0.0
+    };
+    let reward = criteria_weight * criteria_fraction
+        + issue_group_weight * issue_group_fraction
+        + all_pass_bonus_awarded;
+
+    HierarchicalRubricScore {
+        reward: round6(reward),
+        criteria_passed,
+        criteria_total: total_criteria,
+        criteria_fraction: round6(criteria_fraction),
+        issue_groups_passed,
+        issue_groups_total,
+        issue_group_fraction: round6(issue_group_fraction),
+        all_criteria_passed,
+        all_pass_bonus_awarded: round6(all_pass_bonus_awarded),
+        length_penalty: 0.0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,5 +329,29 @@ mod tests {
         assert!((stats.median - 3.0).abs() < 1e-10);
         assert_eq!(stats.count, 5);
         assert!((stats.sum - 15.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_hierarchical_rubric_scoring() {
+        let passed = vec![true, true, true, false];
+        let groups = vec!["g1", "g1", "g2", "g2"];
+        let s = score_hierarchical_rubric_internal(&passed, &groups, 0.50, 0.35, 0.15);
+        // criteria: 3/4 = 0.75; groups: 1/2 = 0.5; bonus = 0.0 -> 0.5*0.75 + 0.35*0.5 = 0.55
+        assert!((s.reward - 0.55).abs() < 1e-9);
+        assert_eq!(s.criteria_passed, 3);
+        assert_eq!(s.issue_groups_passed, 1);
+        assert!(!s.all_criteria_passed);
+        assert_eq!(s.length_penalty, 0.0);
+
+        let all_ok = score_hierarchical_rubric_internal(
+            &[true, true, true, true],
+            &groups,
+            0.50,
+            0.35,
+            0.15,
+        );
+        assert!((all_ok.reward - 1.0).abs() < 1e-9);
+        assert!(all_ok.all_criteria_passed);
+        assert_eq!(all_ok.length_penalty, 0.0);
     }
 }

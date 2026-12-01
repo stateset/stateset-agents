@@ -159,6 +159,21 @@ def frontier_rl(
         "--vllm-rollout-url",
         help="Optional disaggregated vLLM OpenAI-compatible base URL for async rollouts.",
     ),
+    vllm_sync_url: str | None = typer.Option(
+        None,
+        "--vllm-sync-url",
+        help="Optional disaggregated vLLM server URL for live per-round LoRA hot-swap sync.",
+    ),
+    resume_from: Path | None = typer.Option(
+        None,
+        "--resume-from",
+        help="Optional checkpoint directory (or output_dir with latest_checkpoint.json) to resume from.",
+    ),
+    checkpoint_every_round: bool = typer.Option(
+        False,
+        "--checkpoint-every-round/--no-checkpoint-every-round",
+        help="Persist pickle-free LoRA + AdamW safetensors checkpoints after each RL round.",
+    ),
 ) -> None:
     """Preview, export cluster launch bundles, or execute rank-64 Dr. GRPO + CISPO RL."""
     from stateset_agents.core.client_matter_sandbox import load_client_matter_tasks
@@ -167,6 +182,7 @@ def frontier_rl(
         FRONTIER_RL_MODELS,
         FrontierRLConfig,
         FrontierRLRunner,
+        VLLMLoRASyncClient,
         create_vllm_rollout_fn,
         describe_frontier_rl,
         export_frontier_rl_launch_bundle,
@@ -200,6 +216,8 @@ def frontier_rl(
                 tasks_file=str(tasks_file) if tasks_file is not None else None,
                 judge_model=judge_model,
                 vllm_rollout_url=vllm_rollout_url,
+                vllm_sync_url=vllm_sync_url,
+                checkpoint_every_round=checkpoint_every_round or bool(vllm_sync_url),
             )
             typer.echo(json.dumps(bundle, indent=2))
             return
@@ -212,11 +230,18 @@ def frontier_rl(
                 if judge_model
                 else None
             )
+            sync_client = VLLMLoRASyncClient(vllm_sync_url) if vllm_sync_url else None
+            base_served_model = model_path or cfg.spec.model_id
             rollout_fn = (
                 create_vllm_rollout_fn(
                     base_url=vllm_rollout_url,
-                    model=model_path or cfg.spec.model_id,
+                    model=base_served_model,
                     max_steps=cfg.max_steps,
+                    active_model_fn=(
+                        (lambda: sync_client.active_adapter or base_served_model)
+                        if sync_client is not None
+                        else None
+                    ),
                 )
                 if vllm_rollout_url
                 else None
@@ -230,7 +255,12 @@ def frontier_rl(
                 update_epochs=update_epochs,
             )
             result = runner.train_client_matters(
-                tasks, rounds=rounds, output_dir=output_dir
+                tasks,
+                rounds=rounds,
+                output_dir=output_dir,
+                resume_from=resume_from,
+                checkpoint_every_round=checkpoint_every_round,
+                vllm_sync_client=sync_client,
             )
             typer.echo(json.dumps(result.to_dict(), indent=2))
             return
@@ -436,5 +466,71 @@ def tinker_rl(
         runner = TinkerRLRunner(cfg, judge=judge)
         result = runner.train_client_matters(output_dir=output_dir)
         typer.echo(json.dumps(result.to_dict(), indent=2))
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+@app.command("compile-sandbox")
+def compile_sandbox(
+    traces: Path | None = typer.Option(
+        None,
+        "--traces",
+        help="Path to production trace .json or .jsonl file (OpenAI chat or StateSet trace format).",
+    ),
+    demo: bool = typer.Option(
+        False,
+        "--demo",
+        help="Compile the 3 built-in multi-domain demo traces without an input file.",
+    ),
+    output_dir: Path = typer.Option(
+        Path("outputs/compiled_sandboxes"),
+        "--output-dir",
+        help="Output directory for compiled_tasks.jsonl, compiled_client_matters.jsonl, canary_report.json, and manifest.json.",
+    ),
+    min_separation: float = typer.Option(
+        0.25,
+        "--min-separation",
+        help="Minimum golden-vs-adversarial reward margin required for canary verification.",
+    ),
+    max_steps: int = typer.Option(
+        12,
+        "--max-steps",
+        help="Maximum confined tool steps per compiled replay episode.",
+    ),
+    include_failed: bool = typer.Option(
+        False,
+        "--include-failed/--skip-failed",
+        help="Include traces labeled passed=false (default skips failed traces).",
+    ),
+    require_canary_pass: bool = typer.Option(
+        True,
+        "--require-canary-pass/--allow-canary-warn",
+        help="Fail closed if any compiled rubric fails anti-reward-hacking canary separation.",
+    ),
+) -> None:
+    """Compile production agent traces into offline replay sandboxes, binary rubrics, and RL tasks."""
+    from stateset_agents.core.trace_sandbox_compiler import (
+        compile_traces_to_bundle,
+        demo_production_traces,
+        load_production_traces,
+    )
+
+    try:
+        if traces is None and not demo:
+            raise ValueError("Provide --traces <path.jsonl> or pass --demo.")
+        records = (
+            demo_production_traces()
+            if (demo and traces is None)
+            else load_production_traces(traces)  # type: ignore[arg-type]
+        )
+        report = compile_traces_to_bundle(
+            records,
+            output_dir,
+            min_separation=min_separation,
+            max_steps=max_steps,
+            include_failed_traces=include_failed,
+            require_canary_pass=require_canary_pass,
+        )
+        typer.echo(json.dumps(report.to_dict(), indent=2))
     except (ValueError, RuntimeError, OSError) as exc:
         raise typer.BadParameter(str(exc)) from exc

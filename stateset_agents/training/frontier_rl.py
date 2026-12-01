@@ -399,6 +399,7 @@ class FrontierRolloutSample:
     issue_group_pass_rate: float = 0.0
     all_criteria_passed: bool = False
     steps_taken: int = 0
+    policy_version: int | None = None
 
     def __post_init__(self) -> None:
         if len(self.input_ids) < 2:
@@ -430,6 +431,9 @@ class FrontierRLRoundSummary:
     kernel_backend: str
     max_ratio: float = 1.0
     approx_kl: float = 0.0
+    checkpoint_path: str | None = None
+    vllm_synced_adapter: str | None = None
+    dropped_stale_samples: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -454,6 +458,8 @@ class FrontierRLResult:
     metrics_path: str
     rounds: list[FrontierRLRoundSummary] = field(default_factory=list)
     tinker_result: dict[str, Any] | None = None
+    resumed_from: str | None = None
+    vllm_sync_history: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -472,6 +478,8 @@ class FrontierRLResult:
             "metrics_path": self.metrics_path,
             "rounds": [r.to_dict() for r in self.rounds],
             "tinker_result": self.tinker_result,
+            "resumed_from": self.resumed_from,
+            "vllm_sync_history": list(self.vllm_sync_history),
         }
 
 
@@ -1033,12 +1041,185 @@ class FrontierRLRunner:
             )
         return checkpoint_dir
 
+    def _config_fingerprint(self) -> str:
+        payload = {
+            "model": self.config.spec.key,
+            "backend": self.config.resolved_backend,
+            "objective": self.config.objective,
+            "lora_rank": self.config.lora_rank,
+            "lora_alpha": self.config.lora_alpha,
+            "learning_rate": self.config.learning_rate,
+            "rollout_group_size": self.config.rollout_group_size,
+        }
+        return hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+
+    def _save_resume_checkpoint(
+        self,
+        model: Any,
+        optimizer: Any,
+        round_dir: Path,
+        *,
+        completed_round: int,
+        global_step: int,
+        round_summaries: list[FrontierRLRoundSummary],
+        vllm_sync_history: list[dict[str, Any]],
+    ) -> Path:
+        """Persist a pickle-free resumable checkpoint (LoRA + AdamW moments + metadata)."""
+        round_dir.mkdir(parents=True, exist_ok=True)
+        adapter_dir = self._save_checkpoint(model, round_dir / "lora_adapter")
+
+        # Save AdamW first/second moments in safetensors (zero torch.save pickle risk)
+        opt_tensors: dict[str, Any] = {}
+        opt_steps: dict[str, int] = {}
+        param_to_name = {
+            id(p): name for name, p in model.named_parameters() if p.requires_grad
+        }
+        for group in optimizer.param_groups:
+            for p in group["params"]:
+                pname = param_to_name.get(id(p))
+                if pname is None:
+                    continue
+                st = optimizer.state.get(p)
+                if not st:
+                    continue
+                step_val = st.get("step")
+                if step_val is not None:
+                    opt_steps[pname] = int(
+                        step_val.item() if hasattr(step_val, "item") else step_val
+                    )
+                for key in ("exp_avg", "exp_avg_sq"):
+                    val = st.get(key)
+                    if val is not None and hasattr(val, "detach"):
+                        opt_tensors[f"{pname}::{key}"] = val.detach().cpu().contiguous()
+
+        has_opt_safetensors = False
+        if opt_tensors:
+            try:
+                from safetensors.torch import save_file as save_safetensors
+
+                save_safetensors(
+                    opt_tensors, str(round_dir / "optimizer_state.safetensors")
+                )
+                has_opt_safetensors = True
+            except ImportError:
+                pass
+        _atomic_write_json(
+            round_dir / "optimizer_meta.json",
+            {
+                "has_safetensors": has_opt_safetensors,
+                "steps": opt_steps,
+                "tensor_keys": sorted(opt_tensors),
+            },
+        )
+        _atomic_write_json(
+            round_dir / "training_state.json",
+            {
+                "schema_version": 1,
+                "config_sha256": self._config_fingerprint(),
+                "model_key": self.config.spec.key,
+                "completed_round": int(completed_round),
+                "next_round": int(completed_round) + 1,
+                "global_step": int(global_step),
+                "seed": int(self.config.seed),
+                "adapter_dir": str(adapter_dir),
+                "rounds": [r.to_dict() for r in round_summaries],
+                "vllm_sync_history": list(vllm_sync_history),
+            },
+        )
+        return round_dir
+
+    def _restore_resume_checkpoint(
+        self,
+        model: Any,
+        optimizer: Any,
+        resume_path: str | Path,
+    ) -> tuple[int, int, list[FrontierRLRoundSummary], list[dict[str, Any]], Path]:
+        """Restore a pickle-free resumable checkpoint with fail-closed config verification."""
+        import torch
+
+        target = Path(resume_path)
+        latest_ptr = target / "latest_checkpoint.json"
+        if latest_ptr.exists() and not (target / "training_state.json").exists():
+            ptr = json.loads(latest_ptr.read_text(encoding="utf-8"))
+            ckpt_raw = str(ptr.get("checkpoint_dir") or "").strip()
+            if not ckpt_raw:
+                raise ValueError(f"Invalid latest_checkpoint.json in {target}")
+            target = Path(ckpt_raw)
+
+        state_file = target / "training_state.json"
+        if not state_file.exists():
+            raise FileNotFoundError(
+                f"No training_state.json found in resume checkpoint directory {target}"
+            )
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        expected_sha = self._config_fingerprint()
+        saved_sha = str(state.get("config_sha256") or "")
+        if saved_sha != expected_sha:
+            raise ValueError(
+                f"Resume checkpoint config_sha256 mismatch ({saved_sha[:12]} != "
+                f"{expected_sha[:12]}); refusing to resume across incompatible RL configs."
+            )
+
+        # Restore LoRA adapter weights from pickle-free safetensors
+        adapter_file = target / "lora_adapter" / "adapter_model.safetensors"
+        if adapter_file.exists():
+            from safetensors.torch import load_file as load_safetensors
+
+            loaded_adapter = load_safetensors(str(adapter_file))
+            named_params = dict(model.named_parameters())
+            with torch.no_grad():
+                for pname, tensor in loaded_adapter.items():
+                    param = named_params.get(pname)
+                    if param is not None and tuple(param.shape) == tuple(tensor.shape):
+                        param.copy_(tensor.to(device=param.device, dtype=param.dtype))
+
+        # Restore AdamW moments from pickle-free safetensors
+        opt_file = target / "optimizer_state.safetensors"
+        opt_meta_file = target / "optimizer_meta.json"
+        if opt_file.exists() and opt_meta_file.exists():
+            from safetensors.torch import load_file as load_safetensors
+
+            opt_meta = json.loads(opt_meta_file.read_text(encoding="utf-8"))
+            opt_steps = opt_meta.get("steps") or {}
+            opt_tensors = load_safetensors(str(opt_file))
+            named_params = {
+                name: p for name, p in model.named_parameters() if p.requires_grad
+            }
+            for pname, param in named_params.items():
+                avg_k = f"{pname}::exp_avg"
+                sq_k = f"{pname}::exp_avg_sq"
+                if avg_k in opt_tensors and sq_k in opt_tensors:
+                    step_num = int(opt_steps.get(pname, 0))
+                    optimizer.state[param] = {
+                        "step": torch.tensor(float(step_num)),
+                        "exp_avg": opt_tensors[avg_k].to(
+                            device=param.device, dtype=param.dtype
+                        ),
+                        "exp_avg_sq": opt_tensors[sq_k].to(
+                            device=param.device, dtype=param.dtype
+                        ),
+                    }
+
+        restored_rounds = [
+            FrontierRLRoundSummary(**r) for r in (state.get("rounds") or [])
+        ]
+        restored_sync = list(state.get("vllm_sync_history") or [])
+        next_round = int(state.get("next_round", len(restored_rounds)))
+        global_step = int(state.get("global_step", 0))
+        return next_round, global_step, restored_rounds, restored_sync, target
+
     def train_client_matters(
         self,
         tasks: Sequence[ClientMatterTask] | None = None,
         *,
         rounds: int = 2,
         output_dir: str | Path = "outputs/frontier_rl",
+        resume_from: str | Path | None = None,
+        checkpoint_every_round: bool = False,
+        vllm_sync_client: VLLMLoRASyncClient | None = None,
+        max_policy_lag_rounds: int | None = None,
     ) -> FrontierRLResult:
         """Execute multi-round rank-64 RL over StateSet Client Matter Sandboxes."""
         if rounds < 1:
@@ -1150,7 +1331,23 @@ class FrontierRLRunner:
         )
 
         round_summaries: list[FrontierRLRoundSummary] = []
-        for round_idx in range(rounds):
+        vllm_sync_history: list[dict[str, Any]] = []
+        start_round = 0
+        global_step = 0
+        resumed_path_str: str | None = None
+        if resume_from is not None:
+            (
+                start_round,
+                global_step,
+                round_summaries,
+                vllm_sync_history,
+                resolved_resume,
+            ) = self._restore_resume_checkpoint(model, optimizer, resume_from)
+            resumed_path_str = str(resolved_resume)
+
+        torch.manual_seed(int(self.config.seed) + start_round)
+
+        for round_idx in range(start_round, rounds):
             round_rewards: list[float] = []
             round_crit: list[float] = []
             round_grp: list[float] = []
@@ -1165,6 +1362,7 @@ class FrontierRLRunner:
             approx_kls: list[float] = []
             trained_tokens = 0
             optimizer_steps = 0
+            dropped_stale = 0
             kernel_backend = "torch_chunked"
 
             for task in active_tasks:
@@ -1184,6 +1382,14 @@ class FrontierRLRunner:
                         sample = self._default_rollout_episode(
                             model, tokenizer, sandbox
                         )
+                    if (
+                        max_policy_lag_rounds is not None
+                        and sample.policy_version is not None
+                        and (round_idx - int(sample.policy_version))
+                        > int(max_policy_lag_rounds)
+                    ):
+                        dropped_stale += 1
+                        continue
                     reward, crit_rate, grp_rate, all_ok = self._grade_sample(
                         sandbox, sample
                     )
@@ -1193,6 +1399,10 @@ class FrontierRLRunner:
                     round_crit.append(crit_rate)
                     round_grp.append(grp_rate)
                     round_all_pass.append(1.0 if all_ok else 0.0)
+
+                if len(group_samples) < 2:
+                    skipped_groups += 1
+                    continue
 
                 advantages = _compute_frontier_advantages(
                     group_rewards, self.config.objective
@@ -1214,31 +1424,81 @@ class FrontierRLRunner:
                     approx_kls.append(float(step_stats["approx_kl"]))
                     trained_tokens += int(step_stats["trained_tokens"])
                     optimizer_steps += 1
+                    global_step += 1
                     kernel_backend = str(step_stats["kernel_backend"])
 
             n_ep = max(len(round_rewards), 1)
             n_opt = max(len(losses), 1)
-            round_summaries.append(
-                FrontierRLRoundSummary(
-                    round_index=round_idx,
-                    episodes=len(round_rewards),
-                    retained_groups=retained_groups,
-                    skipped_constant_groups=skipped_groups,
-                    mean_reward=sum(round_rewards) / n_ep,
-                    criteria_pass_rate=sum(round_crit) / n_ep,
-                    issue_group_pass_rate=sum(round_grp) / n_ep,
-                    all_pass_rate=sum(round_all_pass) / n_ep,
-                    loss=sum(losses) / n_opt if losses else 0.0,
-                    pg_loss=sum(pg_losses) / n_opt if pg_losses else 0.0,
-                    clip_fraction=sum(clip_fracs) / n_opt if clip_fracs else 0.0,
-                    mean_ratio=sum(ratios) / n_opt if ratios else 1.0,
-                    max_ratio=max(max_ratios) if max_ratios else 1.0,
-                    approx_kl=sum(approx_kls) / n_opt if approx_kls else 0.0,
-                    trained_tokens=trained_tokens,
-                    optimizer_steps=optimizer_steps,
-                    kernel_backend=kernel_backend,
-                )
+            round_ckpt_path: str | None = None
+            synced_adapter_name: str | None = None
+            summary = FrontierRLRoundSummary(
+                round_index=round_idx,
+                episodes=len(round_rewards),
+                retained_groups=retained_groups,
+                skipped_constant_groups=skipped_groups,
+                mean_reward=sum(round_rewards) / n_ep,
+                criteria_pass_rate=sum(round_crit) / n_ep,
+                issue_group_pass_rate=sum(round_grp) / n_ep,
+                all_pass_rate=sum(round_all_pass) / n_ep,
+                loss=sum(losses) / n_opt if losses else 0.0,
+                pg_loss=sum(pg_losses) / n_opt if pg_losses else 0.0,
+                clip_fraction=sum(clip_fracs) / n_opt if clip_fracs else 0.0,
+                mean_ratio=sum(ratios) / n_opt if ratios else 1.0,
+                max_ratio=max(max_ratios) if max_ratios else 1.0,
+                approx_kl=sum(approx_kls) / n_opt if approx_kls else 0.0,
+                trained_tokens=trained_tokens,
+                optimizer_steps=optimizer_steps,
+                kernel_backend=kernel_backend,
+                dropped_stale_samples=dropped_stale,
             )
+            round_summaries.append(summary)
+
+            if checkpoint_every_round or vllm_sync_client is not None:
+                round_dir = self._save_resume_checkpoint(
+                    model,
+                    optimizer,
+                    out_root / "checkpoints" / f"round_{round_idx:04d}",
+                    completed_round=round_idx,
+                    global_step=global_step,
+                    round_summaries=round_summaries,
+                    vllm_sync_history=vllm_sync_history,
+                )
+                round_ckpt_path = str(round_dir)
+                summary.checkpoint_path = round_ckpt_path
+                if vllm_sync_client is not None:
+                    adapter_tag = f"{self.config.spec.key}-r{round_idx:04d}"
+                    sync_event = vllm_sync_client.sync_adapter(
+                        adapter_name=adapter_tag,
+                        adapter_path=round_dir / "lora_adapter",
+                    )
+                    synced_adapter_name = adapter_tag
+                    summary.vllm_synced_adapter = synced_adapter_name
+                    vllm_sync_history.append(sync_event)
+                    # Refresh persisted training_state with sync record
+                    _atomic_write_json(
+                        round_dir / "training_state.json",
+                        {
+                            "schema_version": 1,
+                            "config_sha256": self._config_fingerprint(),
+                            "model_key": self.config.spec.key,
+                            "completed_round": int(round_idx),
+                            "next_round": int(round_idx) + 1,
+                            "global_step": int(global_step),
+                            "seed": int(self.config.seed),
+                            "adapter_dir": str(round_dir / "lora_adapter"),
+                            "rounds": [r.to_dict() for r in round_summaries],
+                            "vllm_sync_history": list(vllm_sync_history),
+                        },
+                    )
+                _atomic_write_json(
+                    out_root / "latest_checkpoint.json",
+                    {
+                        "checkpoint_dir": round_ckpt_path,
+                        "completed_round": int(round_idx),
+                        "global_step": int(global_step),
+                        "vllm_synced_adapter": synced_adapter_name,
+                    },
+                )
 
         ckpt_dir = self._save_checkpoint(model, out_root / "lora_adapter")
         metrics_path = _atomic_write_json(
@@ -1260,24 +1520,160 @@ class FrontierRLRunner:
             checkpoint_dir=str(ckpt_dir),
             metrics_path=str(metrics_path),
             rounds=round_summaries,
+            resumed_from=resumed_path_str,
+            vllm_sync_history=vllm_sync_history,
         )
         _atomic_write_json(out_root / "frontier_rl_summary.json", result.to_dict())
         return result
 
 
-def _validate_vllm_url(base_url: str) -> str:
+def _validate_vllm_root_url(base_url: str) -> str:
     parsed = urlparse(base_url.strip())
     if parsed.scheme not in {"https", "http"} or not parsed.netloc:
         raise ValueError(
-            f"Invalid vLLM rollout base_url {base_url!r}; expected https:// or http://localhost"
+            f"Invalid vLLM endpoint base_url {base_url!r}; expected https:// or http://localhost"
         )
     host = (parsed.hostname or "").lower()
     if parsed.scheme == "http" and host not in {"localhost", "127.0.0.1", "::1"}:
         raise ValueError(
             f"Plaintext http:// vLLM endpoint {base_url!r} is only allowed for localhost; use https://"
         )
-    root = base_url.rstrip("/")
-    return root if root.endswith("/chat/completions") else f"{root}/chat/completions"
+    root = base_url.strip().rstrip("/")
+    if root.endswith("/chat/completions"):
+        root = root[: -len("/chat/completions")].rstrip("/")
+    if root.endswith("/v1"):
+        root = root[: -len("/v1")].rstrip("/")
+    return root
+
+
+def _validate_vllm_url(base_url: str) -> str:
+    root = _validate_vllm_root_url(base_url)
+    return f"{root}/v1/chat/completions"
+
+
+class VLLMLoRASyncClient:
+    """Live disaggregated LoRA weight hot-swap client for vLLM rollout servers.
+
+    Calls vLLM's dynamic LoRA endpoints (``POST /v1/load_lora_adapter`` and
+    ``POST /v1/unload_lora_adapter``) after each RL round so rollout workers
+    sample from the latest updated policy weights with zero server restart.
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        api_key: str | None = None,
+        api_key_env: str = "VLLM_API_KEY",
+        timeout_seconds: float = 30.0,
+        unload_previous: bool = True,
+        max_retries: int = 2,
+        transport_fn: (
+            Callable[[str, dict[str, str], dict[str, Any], float], dict[str, Any]]
+            | None
+        ) = None,
+    ) -> None:
+        if timeout_seconds <= 0.0:
+            raise ValueError("timeout_seconds must be > 0")
+        if max_retries < 0:
+            raise ValueError("max_retries must be >= 0")
+        self.root_url = _validate_vllm_root_url(base_url)
+        self.api_key = (
+            api_key if api_key is not None else os.environ.get(api_key_env, "")
+        ).strip()
+        self.timeout_seconds = float(timeout_seconds)
+        self.unload_previous = bool(unload_previous)
+        self.max_retries = int(max_retries)
+        self._transport_fn = transport_fn
+        self.active_adapter: str | None = None
+        self.sync_events: list[dict[str, Any]] = []
+
+    def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        endpoint = f"{self.root_url}{path}"
+        headers = {"content-type": "application/json"}
+        if self.api_key:
+            headers["authorization"] = f"Bearer {self.api_key}"
+        req_timeout = float(self.timeout_seconds)
+        last_exc: Exception | None = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                if self._transport_fn is not None:
+                    return dict(
+                        self._transport_fn(endpoint, headers, payload, req_timeout)
+                    )
+                import httpx
+
+                with httpx.Client(timeout=req_timeout) as client:
+                    resp = client.post(
+                        endpoint, headers=headers, json=payload, timeout=req_timeout
+                    )
+                    resp.raise_for_status()
+                    if resp.content:
+                        try:
+                            data = resp.json()
+                            return data if isinstance(data, dict) else {"result": data}
+                        except ValueError:
+                            return {"text": resp.text}
+                    return {"status": "ok"}
+            except Exception as exc:
+                last_exc = exc
+                if attempt >= self.max_retries:
+                    raise
+        assert last_exc is not None
+        raise last_exc
+
+    def health_check(self) -> dict[str, Any]:
+        """Probe the disaggregated vLLM worker's ``/health`` endpoint."""
+        endpoint = f"{self.root_url}/health"
+        headers: dict[str, str] = {}
+        if self.api_key:
+            headers["authorization"] = f"Bearer {self.api_key}"
+        req_timeout = float(self.timeout_seconds)
+        if self._transport_fn is not None:
+            return dict(self._transport_fn(endpoint, headers, {}, req_timeout))
+        import httpx
+
+        with httpx.Client(timeout=req_timeout) as client:
+            resp = client.get(endpoint, headers=headers, timeout=req_timeout)
+            resp.raise_for_status()
+            return {"ok": True, "status_code": resp.status_code, "endpoint": endpoint}
+
+    def sync_adapter(
+        self,
+        *,
+        adapter_name: str,
+        adapter_path: str | Path,
+        unload_previous: bool | None = None,
+    ) -> dict[str, Any]:
+        """Hot-load a fresh LoRA adapter into vLLM and optionally unload the previous one."""
+        clean_name = adapter_name.strip()
+        if not clean_name:
+            raise ValueError("adapter_name must be non-empty")
+        resolved_path = str(Path(adapter_path).resolve())
+        previous = self.active_adapter
+
+        load_resp = self._post(
+            "/v1/load_lora_adapter",
+            {"lora_name": clean_name, "lora_path": resolved_path},
+        )
+        should_unload = (
+            self.unload_previous if unload_previous is None else bool(unload_previous)
+        )
+        unloaded: str | None = None
+        if should_unload and previous and previous != clean_name:
+            self._post("/v1/unload_lora_adapter", {"lora_name": previous})
+            unloaded = previous
+
+        self.active_adapter = clean_name
+        event = {
+            "version": len(self.sync_events) + 1,
+            "adapter_name": clean_name,
+            "adapter_path": resolved_path,
+            "unloaded_previous": unloaded,
+            "load_response": load_resp,
+        }
+        self.sync_events.append(event)
+        return event
 
 
 def create_vllm_rollout_fn(
@@ -1292,6 +1688,7 @@ def create_vllm_rollout_fn(
     max_tokens: int = 512,
     max_steps: int = 12,
     timeout_seconds: float = 60.0,
+    active_model_fn: Callable[[], str] | None = None,
     transport_fn: (
         Callable[[str, dict[str, str], dict[str, Any], float], dict[str, Any]] | None
     ) = None,
@@ -1369,9 +1766,12 @@ def create_vllm_rollout_fn(
             if not prompt_ids:
                 prompt_ids = [1]
 
+            served_model = (
+                active_model_fn().strip() if active_model_fn is not None else ""
+            ) or model_name
             data = _post(
                 {
-                    "model": model_name,
+                    "model": served_model,
                     "messages": messages,
                     "temperature": float(temperature),
                     "top_p": float(top_p),
@@ -1469,6 +1869,8 @@ def export_frontier_rl_launch_bundle(
     tasks_file: str | None = None,
     judge_model: str | None = None,
     vllm_rollout_url: str | None = None,
+    vllm_sync_url: str | None = None,
+    checkpoint_every_round: bool = True,
 ) -> dict[str, Any]:
     """Export cluster-ready FSDP2+vLLM or Tinker launch files for a frontier RL run."""
     if gpus_per_node < 1:
@@ -1603,6 +2005,10 @@ def export_frontier_rl_launch_bundle(
             cmd_parts.extend(["--judge-model", shlex.quote(judge_model)])
         if vllm_rollout_url:
             cmd_parts.extend(["--vllm-rollout-url", shlex.quote(vllm_rollout_url)])
+        if vllm_sync_url:
+            cmd_parts.extend(["--vllm-sync-url", shlex.quote(vllm_sync_url)])
+        if checkpoint_every_round:
+            cmd_parts.append("--checkpoint-every-round")
         launch_script = (
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
@@ -1639,6 +2045,7 @@ __all__ = [
     "FrontierRolloutSample",
     "VALID_FRONTIER_RL_BACKENDS",
     "VALID_FRONTIER_RL_OBJECTIVES",
+    "VLLMLoRASyncClient",
     "apply_frontier_text_lora",
     "create_vllm_rollout_fn",
     "describe_frontier_rl",

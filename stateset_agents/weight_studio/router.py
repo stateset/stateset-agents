@@ -1936,6 +1936,78 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
         )
         return {"count": len(rows), "trajectories": rows}
 
+    @api.post("/rl/compile-sandbox")
+    async def post_rl_compile_sandbox(request: Request) -> dict[str, Any]:
+        from ..core.trace_sandbox_compiler import (
+            ProductionTraceRecord,
+            compile_traces_to_bundle,
+            demo_production_traces,
+        )
+
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+
+        rt = _rt()
+        raw_traces = body.get("traces")
+        use_demo = bool(body.get("demo", not raw_traces))
+        min_separation = float(body.get("min_separation", 0.25))
+        max_steps = max(2, min(64, int(body.get("max_steps", 12))))
+        include_failed = bool(body.get("include_failed", False))
+        require_canary_pass = bool(body.get("require_canary_pass", True))
+        subdir = str(body.get("output_subdir") or "compiled_sandboxes").strip()
+        if not subdir or ".." in Path(subdir).parts or Path(subdir).is_absolute():
+            raise HTTPException(
+                status_code=400,
+                detail="output_subdir must be a relative path without parent traversal.",
+            )
+
+        out_dir = (
+            Path(rt.inspector.workspace_root).resolve()
+            / "outputs"
+            / "weight_studio_exports"
+            / subdir
+        )
+        try:
+            if use_demo or not raw_traces:
+                records = demo_production_traces()
+            else:
+                if not isinstance(raw_traces, list):
+                    raise ValueError("traces must be a list of trace objects.")
+                records = [
+                    ProductionTraceRecord.from_dict(r, default_id=f"trace_{i:04d}")
+                    for i, r in enumerate(raw_traces, 1)
+                    if isinstance(r, dict)
+                ]
+            report = compile_traces_to_bundle(
+                records,
+                out_dir,
+                min_separation=min_separation,
+                max_steps=max_steps,
+                include_failed_traces=include_failed,
+                require_canary_pass=require_canary_pass,
+            )
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        payload = report.to_dict()
+        rt.events.publish(
+            "rl_compile_sandbox",
+            source="studio_api",
+            tool="studio_compile_sandbox",
+            summary=(
+                f"Compiled {report.compiled_count} trace(s) into verifiable RL sandboxes "
+                f"(canaries_passed={report.all_canaries_passed})"
+            ),
+            mutated=True,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
     @api.post("/traces/calibration-audit")
     async def traces_calibration_audit(req: CalibrationAuditRequest) -> dict[str, Any]:
         rt = _rt()

@@ -5,7 +5,10 @@ This guide documents the complete fine-tuning & controlled closed-universe legal
 - **Reward:** [rubric_reward.py](../stateset_agents/rewards/rubric_reward.py) (`HierarchicalRubricReward`, `LLMRubricJudge`, `DeterministicRubricJudge`, enforced `length_penalty = 0.0`)
 - **Optimization:** Rank-64 LoRA + **`dr_cispo`** (`CISPO` per-token clipped importance weights + `Dr. GRPO` unscaled group-mean advantage & constant-length token-sum loss normalization) in [objectives.py](../stateset_agents/training/objectives.py), [chunked_rl_loss.py](../stateset_agents/training/chunked_rl_loss.py), and [river_rl.py](../stateset_agents/remote/river_rl.py)
 - **5-Model Frontier Fine-Tuning (SFT + RL):** [frontier_rl.py](../stateset_agents/training/frontier_rl.py), [frontier_models.py](../stateset_agents/core/frontier_models.py), [muse_spark.py](../stateset_agents/training/muse_spark.py), [nemotron_vl.py](../stateset_agents/training/nemotron_vl.py), [tinker.py](../stateset_agents/remote/tinker.py), and [tinker_rl.py](../stateset_agents/remote/tinker_rl.py)
+- **Production Trace-to-Sandbox Compiler:** [trace_sandbox_compiler.py](../stateset_agents/core/trace_sandbox_compiler.py) (CLI, REST, stdio MCP, Streamable HTTP MCP, and `@stateset/agents` TypeScript SDK parity)
+- **Native Rust Accelerator (`stateset_rl_core` v0.2.0):** [rust_accelerator.py](../stateset_agents/core/rust_accelerator.py) and [rust_core/](../rust_core/) (Rayon-parallel Dr. GRPO, CISPO, hierarchical binary rubric scoring, and VAPO GAE)
 - **Controlled Study, Sweep & Appendix:** [controlled_study.py](../stateset_agents/training/controlled_study.py)
+- **Local Verification Evidence Pack:** [benchmark_results/controlled_frontier_rl/README.md](../benchmark_results/controlled_frontier_rl/README.md)
 
 ## 1. Environments — Closed-Universe Client Matter Sandboxes
 
@@ -87,4 +90,43 @@ python examples/controlled_legal_rl_stack.py
 
 # Preview Beam 1.0 distributed FSDP SFT (rank-64 attention LoRA)
 stateset-agents frontier-sft --model beam-1.0
+
+# Compile production traces (OpenAI chat / JSONL) into replay sandboxes + binary rubrics + canary probes
+stateset-agents compile-sandbox --demo --output-dir outputs/compiled_sandboxes
+
+# Disaggregated async RL with live vLLM LoRA hot-swap sync and pickle-free checkpoint resume
+stateset-agents frontier-rl --model beam-1.0 --execute --rounds 4 \
+  --vllm-rollout-url http://127.0.0.1:8000/v1 \
+  --vllm-sync-url http://127.0.0.1:8000 \
+  --checkpoint-every-round \
+  --resume-from outputs/beam_rl
 ```
+
+## 5. Disaggregated Async RL Loop (vLLM LoRA Hot-Swap, Resume & Policy-Lag Guard)
+
+- **`VLLMLoRASyncClient`**: After each RL round, exports the freshly updated attention-only LoRA adapter to disk and calls vLLM's `/v1/load_lora_adapter` (with configurable transient retries, `/health` probing, SSRF localhost/HTTPS validation, and automatic `/v1/unload_lora_adapter` cleanup of the previous round's adapter).
+- **Dynamic Rollout Routing**: `create_vllm_rollout_fn(..., active_model_fn=lambda: sync_client.active_adapter or base_model)` routes subsequent rollouts to the newly synced LoRA adapter without restarting the inference server.
+- **Pickle-Free Resumable Checkpoints**: `FrontierRLRunner.train_client_matters(..., checkpoint_every_round=True, resume_from=...)` persists `adapter_model.safetensors`, `optimizer_state.safetensors`, `optimizer_meta.json`, and `training_state.json` with a fail-closed `config_sha256` fingerprint (refuses to resume across incompatible RL configs).
+- **Policy-Lag Backpressure**: `max_policy_lag_rounds` drops overly stale async rollouts based on `FrontierRolloutSample.policy_version` and reports `dropped_stale_samples` per round.
+
+## 6. Production Trace-to-Sandbox & Binary Rubric Compiler
+
+Convert real production OpenAI-chat or normalized agent logs into deterministic offline replay sandboxes (`CompiledTraceSandbox`, compatible with `MCPRLEnvironment` via `verify_mcp`) and `ClientMatterTask` JSONL datasets ready for `FrontierRLRunner` or `TinkerRLRunner`:
+
+- **Anti-Reward-Hacking Canary Suite**: Every compiled task runs golden vs. empty-deflection vs. forbidden-claim vs. 25x verbose-padding probes verifying strict reward separation and zero length-hack drift (`length_penalty == 0.0`).
+- **Full Control-Plane Parity**:
+  - CLI: `stateset-agents compile-sandbox --traces logs.jsonl --output-dir outputs/compiled`
+  - Weight Studio REST: `POST /api/weight-studio/rl/compile-sandbox`
+  - Stdio & Streamable HTTP MCP: `studio_compile_sandbox`
+  - TypeScript SDK (`@stateset/agents`): `await client.studio.compileSandbox({ traces, output_subdir })`
+
+## 7. Native Rust Accelerator (`stateset_rl_core` v0.2.0)
+
+Build or install the optional `abi3-py310` PyO3 extension (`pip install "stateset-agents[rust]"` or `cd rust_core && maturin build --release`) for Rayon-parallel execution of:
+
+- `compute_dr_grpo_advantages` (unscaled group-mean centering)
+- `compute_cispo_surrogate` and `compute_dr_cispo_batch_loss` (detached upper-capped IS weights + constant-length normalization)
+- `score_hierarchical_rubric` and `batch_score_hierarchical_rubrics` (enforced `length_penalty == 0.0`)
+- `compute_gae` / `batch_compute_gae` (VAPO GAE fast path) and GSPO/GRPO kernels
+
+All functions automatically fall back to bit-exact NumPy/Python implementations when the Rust wheel is not installed.

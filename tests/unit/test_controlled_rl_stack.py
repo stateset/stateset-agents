@@ -1197,13 +1197,14 @@ def test_controlled_frontier_rl_colab_notebook_cells_execute_cleanly(
     )
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     code_cells = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
-    assert len(code_cells) == 6
+    assert len(code_cells) == 7
 
     ns: dict[str, Any] = {"__name__": "__main__"}
     # Execute Cell 1 (imports + detect_colab_runtime), Cell 2 (5-model roster),
-    # Cell 3 (ClientMatterSandbox + JSONL loader), Cell 5 (sweep + Appendix), Cell 6 (Tinker preview).
+    # Cell 3 (ClientMatterSandbox + JSONL loader), Cell 5 (sweep + Appendix),
+    # Cell 6 (Tinker preview), Cell 7 (Trace-to-Sandbox Compiler & Rust parity).
     # Skip Cell 4 (live HF Qwen download) to stay deterministic & offline in CI.
-    for idx in (0, 1, 2, 4, 5):
+    for idx in (0, 1, 2, 4, 5, 6):
         src = code_cells[idx].replace(
             'Path("/content/controlled_rl_out") if Path("/content").exists() else Path("outputs/controlled_rl_colab")',
             f'Path({str(tmp_path / "nb_out")!r})',
@@ -1217,6 +1218,8 @@ def test_controlled_frontier_rl_colab_notebook_cells_execute_cleanly(
     assert Path(ns["bundle"]["appendix_path"]).is_file()
     assert ns["tinker_cfg"].lora_rank == 64
     assert ns["tinker_cfg"].loss_fn == "cispo"
+    assert ns["compiled_report"].all_canaries_passed is True
+    assert ns["rubric_score"]["length_penalty"] == 0.0
 
 
 def test_create_llm_rubric_judge_anthropic_openai_vllm_and_security_guards(

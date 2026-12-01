@@ -17,6 +17,16 @@ StateSet Agents ships a controlled closed-universe legal and enterprise RL stack
    # Preview online Tinker RL (Inkling 2 Small, rank-64 CISPO + Dr. GRPO)
    stateset-agents tinker-rl --base-model thinkingmachines/Inkling-2-Small --lora-rank 64 --loss-fn cispo --dry-run
 
+   # Compile production traces into deterministic replay sandboxes + binary rubrics + canary checks
+   stateset-agents compile-sandbox --demo --output-dir outputs/compiled_sandboxes
+
+Production Trace-to-Sandbox Compiler & Disaggregated Async RL
+-------------------------------------------------------------
+
+- **Trace-to-Sandbox Compiler:** ``stateset_agents.core.trace_sandbox_compiler`` converts production agent transcripts into offline replay sandboxes (``CompiledTraceSandbox``), binary issue-group rubrics, anti-reward-hacking canary reports, and ``ClientMatterTask`` JSONL bundles. Available via CLI (``compile-sandbox``), Weight Studio REST (``POST /api/weight-studio/rl/compile-sandbox``), stdio/HTTP MCP (``studio_compile_sandbox``), and ``@stateset/agents`` (``client.studio.compileSandbox(...)``).
+- **Disaggregated Async RL Production Loop:** ``VLLMLoRASyncClient`` hot-swaps updated LoRA adapters into vLLM between rounds with health checks and retries, ``FrontierRLRunner`` supports pickle-free safetensors resume checkpoints with fail-closed ``config_sha256`` validation, and ``max_policy_lag_rounds`` enforces stale-rollout backpressure.
+- **Native Rust Accelerator:** ``stateset_rl_core`` (``v0.2.0``, ``abi3-py310``) provides Rayon-parallel Dr. GRPO advantages, CISPO surrogate/batch loss, hierarchical binary rubric scoring, and VAPO GAE kernels with bit-exact NumPy/Python fallback.
+
 Google Colab (AI Ultra) Notebook
 --------------------------------
 

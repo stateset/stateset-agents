@@ -129,6 +129,17 @@ export class WeightStudioClient {
   runSandboxPool<T = Record<string, unknown>>(body?: SandboxPoolRequest, options?: RequestOptions): Promise<T>;
   recordRlTrajectory<T = Record<string, unknown>>(body: Record<string, unknown>, options?: RequestOptions): Promise<T>;
   queryRlTrajectories<T = Record<string, unknown>>(params?: RlTrajectoryQueryParams, options?: RequestOptions): Promise<T>;
+  compileSandbox<T = Record<string, unknown>>(
+    body?: {
+      traces?: Array<Record<string, unknown>>;
+      demo?: boolean;
+      output_subdir?: string;
+      min_separation?: number;
+      max_steps?: number;
+      require_canary_pass?: boolean;
+    },
+    options?: RequestOptions,
+  ): Promise<T>;
 }
 
 export class McpHttpClient {

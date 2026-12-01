@@ -214,8 +214,9 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
   await client.studio.runSandboxPool({ domains: ["commerce", "coding", "sql", "client_matter"] });
   await client.studio.recordRlTrajectory({ trajectory_id: "t-1", domain: "commerce", verified: true });
   await client.studio.queryRlTrajectories({ domain: "commerce", failed_only: true, limit: 10 });
+  await client.studio.compileSandbox({ demo: true, min_separation: 0.3 });
 
-  assert.equal(calls.length, 7);
+  assert.equal(calls.length, 8);
   assert.equal(
     calls[0].url,
     "http://127.0.0.1:8765/api/weight-studio/rl/telemetry?limit=25&run_name=gspo-1",
@@ -230,4 +231,6 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
     calls[6].url,
     "http://127.0.0.1:8765/api/weight-studio/rl/trajectories?domain=commerce&failed_only=true&limit=10",
   );
+  assert.equal(calls[7].url, "http://127.0.0.1:8765/api/weight-studio/rl/compile-sandbox");
+  assert.equal(calls[7].body.demo, true);
 });

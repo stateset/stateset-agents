@@ -1583,6 +1583,57 @@ def studio_query_rl_trajectories(
         return _studio_err(exc, rt)
 
 
+def studio_compile_sandbox(
+    traces: list[dict[str, Any]] | None = None,
+    demo: bool | None = None,
+    output_subdir: str = "compiled_sandboxes",
+    min_separation: float = 0.25,
+    max_steps: int = 12,
+    require_canary_pass: bool = True,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Compile production agent traces into offline replay sandboxes, binary rubrics, and RL tasks."""
+    rt = None
+    try:
+        from stateset_agents.core.trace_sandbox_compiler import (
+            ProductionTraceRecord,
+            compile_traces_to_bundle,
+            demo_production_traces,
+        )
+
+        rt = _get_mcp_studio_runtime(workspace)
+        subdir = str(output_subdir or "compiled_sandboxes").strip()
+        if not subdir or ".." in Path(subdir).parts or Path(subdir).is_absolute():
+            raise ValueError(
+                "output_subdir must be a relative path without parent traversal."
+            )
+        out_dir = (
+            Path(rt.inspector.workspace_root).resolve()
+            / "outputs"
+            / "weight_studio_exports"
+            / subdir
+        )
+        use_demo = (not traces) if demo is None else bool(demo)
+        if use_demo or not traces:
+            records = demo_production_traces()
+        else:
+            records = [
+                ProductionTraceRecord.from_dict(r, default_id=f"trace_{i:04d}")
+                for i, r in enumerate(traces, 1)
+                if isinstance(r, dict)
+            ]
+        report = compile_traces_to_bundle(
+            records,
+            out_dir,
+            min_separation=float(min_separation),
+            max_steps=max(2, min(64, int(max_steps))),
+            require_canary_pass=bool(require_canary_pass),
+        )
+        return report.to_dict()
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
 # ---------------------------------------------------------------------------
 # Live MCP Resources (stateset://studio/*)
 # ---------------------------------------------------------------------------
@@ -1923,6 +1974,7 @@ def create_server(*, workspace: str | Path | None = None) -> Any:
     mcp.tool(annotations=ro)(studio_rl_plan)
     mcp.tool(annotations=ro)(studio_run_sandbox_pool)
     mcp.tool(annotations=ro)(studio_query_rl_trajectories)
+    mcp.tool(annotations=mut)(studio_compile_sandbox)
 
     # Live MCP Resources (8)
     mcp.resource(

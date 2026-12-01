@@ -5,7 +5,9 @@ High-performance Rust implementations of reinforcement learning operations, with
 ## Features
 
 - **GAE (Generalized Advantage Estimation)** - Fast, parallel GAE computation
-- **Advantage Computation** - Group-relative advantages for GRPO/PPO training
+- **Advantage Computation** - Group-relative GRPO & Dr. GRPO unscaled group-mean advantages
+- **CISPO & Dr. GRPO Surrogate** - Detached upper-capped importance-sampling weights & constant-length batch loss
+- **Hierarchical Binary Rubric Scoring** - Issue-group binary pass/fail scoring with enforced `length_penalty = 0.0`
 - **Reward Normalization** - Welford's algorithm for numerically stable online normalization
 - **GSPO Support** - Sequence-level importance ratios and clipping for GSPO
 - **PPO Surrogate** - Clipped surrogate objective computation

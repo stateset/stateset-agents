@@ -2001,3 +2001,12 @@ Preview (`--dry-run`, default) or run online Thinking Machines Tinker RL (`Tinke
 ```bash
 stateset-agents tinker-rl --base-model thinkingmachines/Inkling-2-Small --lora-rank 64 --loss-fn cispo --dry-run
 ```
+
+### `stateset-agents compile-sandbox`
+
+Compile production agent traces (`.json` / `.jsonl` in OpenAI chat or StateSet trace format) into deterministic offline replay sandboxes (`compiled_tasks.jsonl`), binary issue-group rubrics (`length_penalty = 0.0`), anti-reward-hacking canary reports (`canary_report.json`), and standard `ClientMatterTask` RL datasets (`compiled_client_matters.jsonl`) ready for `stateset-agents frontier-rl --tasks-file`.
+
+```bash
+stateset-agents compile-sandbox --demo --output-dir outputs/compiled_sandboxes
+stateset-agents compile-sandbox --traces prod_traces.jsonl --output-dir outputs/prod_rl --min-separation 0.30
+```
