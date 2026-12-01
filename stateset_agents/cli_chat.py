@@ -172,8 +172,8 @@ def chat(
             except OSError:
                 pass
         readline.set_history_length(1000)
-    except ImportError:
-        pass  # readline unavailable — REPL still works, just no up-arrow
+    except (ImportError, OSError):
+        _readline_history_path = None  # readline or writable state dir unavailable
 
     _echo("")
     _echo("=" * 60)

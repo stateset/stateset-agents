@@ -385,10 +385,11 @@ omit = [
 # The v0.99.1 Open-Weight RL + 3D Weight Studio + River 0.11 suite measured
 # 72.95% across 9,150 tests, raising the floor to 72 to satisfy the CI ratchet.
 # Controlled Frontier RL v1.1 raised coverage to 73.30% (floor 73), v1.2
-# utils hardening raised coverage to 75.02%+ (floor 75), and v1.2 Rust v0.3.0
+# utils hardening raised coverage to 75.02%+ (floor 75), v1.2 Rust v0.3.0
 # + core RL/eval/monitoring/profiler/data_processing hardening raised coverage
-# to 76.3%+.
-fail_under = 76
+# to 76.3%+ (floor 76), and v1.2 training-spine/benchmark-rl/config/structured-output/
+# rewards/nemotron-vl hardening raised coverage to 77.5%+ (floor 77).
+fail_under = 77
 precision = 2
 show_missing = true
 skip_covered = false
