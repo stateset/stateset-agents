@@ -37,6 +37,21 @@ void client.studio.planRlRun({ model: "Qwen/Qwen3-8B", algorithm: "gspo", cloud:
 void client.studio.runSandboxPool({ domains: ["commerce", "coding", "sql"] });
 void client.studio.recordRlTrajectory({ trajectory_id: "t1", domain: "sql", verified: true });
 void client.studio.queryRlTrajectories({ domain: "sql", failed_only: false, limit: 10 });
+void client.studio.compileSandbox({ demo: true, min_separation: 0.25 });
+void client.studio.getCompiledSandbox();
+void client.studio.rustBench({ repeats: 2 });
+void client.studio.assessRolloutHealth({
+  logp_cur: [[-1.05, -0.82]],
+  logp_old: [[-1.0, -0.8]],
+  kl_estimator: "k3",
+  policy_lag: 0,
+});
+void client.studio.getRlBenchmark();
+void client.studio.runRlBenchmark({
+  objectives: ["dr_cispo", "gspo", "dapo", "grpo"],
+  rounds: 2,
+  group_size: 4,
+});
 void client.mcp.listTools();
 void client.mcp.callTool("studio_list_models", {});
 void client.mcp.readResource("stateset://studio/traces");

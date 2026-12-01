@@ -40,7 +40,7 @@ for await (const event of stateset.chat.completions.stream({
 }
 ```
 
-## 3D Weight Studio, Live RL Cockpit & 6-Domain Verifiable Sandboxes
+## 3D Weight Studio, Live RL Cockpit v1.2 & 7-Domain Verifiable Sandboxes
 
 Connect to a running `stateset-agents studio --port 8765` instance via `stateset.studio`:
 
@@ -50,13 +50,29 @@ const studio = new StateSet({ baseURL: "http://127.0.0.1:8765" });
 // Plan a reproducible Open-Weight RL run (local, Modal, RunPod, K8s, or River AI)
 const plan = await studio.studio.planRlRun({
   model: "Qwen/Qwen3.6-35B-A3B-FP8",
-  algorithm: "cispo",
+  algorithm: "dr_cispo",
   cloud: "river",
 });
 
-// Run concurrent verifiable enterprise RL sandboxes
+// Run concurrent verifiable enterprise RL sandboxes (all 7 domains)
 const pool = await studio.studio.runSandboxPool({
-  domains: ["commerce", "coding", "sql", "rest_api", "docker_code", "web_agent"],
+  domains: ["commerce", "coding", "sql", "rest_api", "docker_code", "web_agent", "client_matter"],
+});
+
+// Compile production traces into binary rubrics + canary separation proofs
+const compiled = await studio.studio.compileSandbox({ demo: true });
+
+// Benchmark Rust stateset_rl_core v0.3.0 kernels, assess Kish ESS/KL rollout health & compare RL objectives
+const rustBench = await studio.studio.rustBench({ repeats: 2 });
+const health = await studio.studio.assessRolloutHealth({
+  logp_cur: [[-1.05, -0.82, -1.21, -0.94]],
+  logp_old: [[-1.0, -0.8, -1.15, -0.9]],
+  kl_estimator: "k3",
+});
+const scorecard = await studio.studio.runRlBenchmark({
+  objectives: ["dr_cispo", "gspo", "dapo", "grpo"],
+  rounds: 2,
+  group_size: 4,
 });
 
 // Inspect RL telemetry, query SQLite WAL ledger, and send live Pause/Rollback controls
@@ -71,13 +87,15 @@ const calibration = await studio.studio.auditRewardCalibration();
 
 ## Streamable HTTP MCP Client
 
-Invoke any of StateSet's annotated MCP tools and live `stateset://studio/*` resources over HTTP JSON-RPC via `stateset.mcp`:
+Invoke any of StateSet's 36 canonical annotated Weight Studio MCP tools and 8 live `stateset://studio/*` resources over HTTP JSON-RPC via `stateset.mcp`:
 
 ```js
 await studio.mcp.initialize();
 const { tools } = await studio.mcp.listTools();
-const result = await studio.mcp.callTool("studio_run_sandbox_pool", {
-  domains: ["commerce", "coding", "sql", "rest_api", "docker_code", "web_agent"],
+const result = await studio.mcp.callTool("studio_rl_benchmark", {
+  objectives: ["dr_cispo", "gspo", "dapo", "grpo"],
+  rounds: 1,
+  group_size: 2,
 });
 const snapshot = await studio.mcp.readResource("stateset://studio/models");
 ```
