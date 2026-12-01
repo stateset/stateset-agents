@@ -99,6 +99,7 @@ class FrontierRLModelSpec:
 def _build_frontier_rl_registry() -> dict[str, FrontierRLModelSpec]:
     beam = get_frontier_model("beam-1.0")
     glm = get_frontier_model("glm5.3")
+    ergo_bf16 = get_frontier_model("ergo-bf16")
     entries = (
         FrontierRLModelSpec(
             key="muse-spark-open",
@@ -186,6 +187,24 @@ def _build_frontier_rl_registry() -> dict[str, FrontierRLModelSpec]:
                 "(supports rank-64 LoRA + CISPO + Dr. GRPO, including prior to weight release)."
             ),
         ),
+        FrontierRLModelSpec(
+            key="ergo-bf16",
+            display_name="Amazon Ergo",
+            model_id=ergo_bf16.model_id,
+            revision=ergo_bf16.revision,
+            architecture=ergo_bf16.architecture,
+            lora_target_regex=ergo_bf16.lora_regex,
+            default_backend="distributed_fsdp_vllm",
+            sft_entrypoint="stateset-agents frontier-sft --model ergo-bf16",
+            checkpoint_format=ergo_bf16.checkpoint_format,
+            trust_remote_code=ergo_bf16.trust_remote_code,
+            notes=(
+                "1.1T/55B-active MoE (64 layers: 1 dense + 63 MoE with 256 routed + 1 shared expert, "
+                "48 SWA-512 + 16 global GQA layers, 1M context, 128K output). Targets "
+                "layers.*.attention.{wqkv,wo} while leaving dense/MoE feed_forward blocks frozen; "
+                "pair BF16 FSDP learner with vLLM/SGLang MXFP4 rollout workers (Amazon-FMR/Ergo)."
+            ),
+        ),
     )
     return {e.key: e for e in entries}
 
@@ -196,6 +215,15 @@ FRONTIER_RL_MODELS: dict[str, FrontierRLModelSpec] = _build_frontier_rl_registry
 def resolve_frontier_rl_model(name: str) -> FrontierRLModelSpec:
     """Resolve a frontier RL model by key, display name, or official HF model ID."""
     needle = name.strip().casefold()
+    if needle in {"amazon-fmr/ergo", "amazon-fmr/ergo-mxfp8", "ergo-mxfp8"}:
+        raise ValueError(
+            f"{name!r} uses quantized MXFP4/MXFP8 packed experts that cannot be "
+            "backpropagated directly in local HF FSDP; use 'ergo-bf16' "
+            "('Amazon-FMR/Ergo-bf16') for RL training and pair with Amazon-FMR/Ergo "
+            "on vLLM/SGLang rollout workers."
+        )
+    if needle == "ergo":
+        return FRONTIER_RL_MODELS["ergo-bf16"]
     for spec in FRONTIER_RL_MODELS.values():
         if needle in {
             spec.key.casefold(),
@@ -1961,6 +1989,8 @@ _RECOMMENDED_CLUSTER_NODES: dict[str, int] = {
     "nemotron-3.5-super-vl": 2,
     "beam-1.0": 8,
     "glm5.3": 8,
+    "ergo-bf16": 32,
+    "ergo": 32,
     "inkling-2-small": 0,
 }
 

@@ -116,6 +116,27 @@ MODEL_CATALOG: tuple[ModelSupport, ...] = (
         recommended_provider="runpod",
     ),
     ModelSupport(
+        model="Amazon-FMR/Ergo",
+        aliases=("Amazon Ergo", "ergo"),
+        tier="frontier-preview",
+        certification="configured",
+        recommended_provider="runpod",
+    ),
+    ModelSupport(
+        model="Amazon-FMR/Ergo-mxfp8",
+        aliases=("Amazon Ergo MXFP8", "ergo-mxfp8"),
+        tier="frontier-preview",
+        certification="configured",
+        recommended_provider="runpod",
+    ),
+    ModelSupport(
+        model="Amazon-FMR/Ergo-bf16",
+        aliases=("Amazon Ergo BF16", "ergo-bf16"),
+        tier="frontier-preview",
+        certification="configured",
+        recommended_provider="runpod",
+    ),
+    ModelSupport(
         model="thinkingmachines/Inkling-Small",
         tier="frontier-preview",
         certification="configured",

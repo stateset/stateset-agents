@@ -441,6 +441,7 @@ def test_frontier_rl_registry_and_peft_attention_only_lora_for_all_five_models()
         "beam-1.0",
         "glm5.3",
         "inkling-2-small",
+        "ergo-bf16",
     }
 
     for key in FRONTIER_RL_MODELS:
@@ -517,6 +518,41 @@ def test_frontier_rl_registry_and_peft_attention_only_lora_for_all_five_models()
     assert not any(
         ("vision_tower" in n or "in_proj" in n) and p.requires_grad
         for n, p in nemo_peft.named_parameters()
+    )
+
+    # Amazon Ergo: "ergo" alias resolves to BF16 training checkpoint while MXFP4/MXFP8 fail closed
+    assert resolve_frontier_rl_model("ergo").model_id == "Amazon-FMR/Ergo-bf16"
+    assert resolve_frontier_rl_model("Amazon Ergo").key == "ergo-bf16"
+    for blocked_ergo in ("Amazon-FMR/Ergo", "Amazon-FMR/Ergo-mxfp8", "ergo-mxfp8"):
+        with pytest.raises(ValueError, match="ergo-bf16"):
+            FrontierRLConfig(model=blocked_ergo)
+
+    class _FakeErgoModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            layer0 = torch.nn.Module()
+            layer0.attention = torch.nn.ModuleDict(
+                {
+                    "wqkv": torch.nn.Linear(8, 24, bias=False),
+                    "wo": torch.nn.Linear(8, 8, bias=False),
+                }
+            )
+            layer0.feed_forward = torch.nn.ModuleDict(
+                {
+                    "up": torch.nn.Linear(8, 16, bias=False),
+                    "down": torch.nn.Linear(16, 8, bias=False),
+                }
+            )
+            self.layers = torch.nn.ModuleList([layer0])
+
+    ergo_spec = resolve_frontier_rl_model("ergo-bf16")
+    ergo_peft, ergo_stats = apply_frontier_text_lora(
+        _FakeErgoModel(), ergo_spec, lora_rank=4, lora_alpha=8
+    )
+    assert ergo_stats["matched_module_count"] == 2
+    assert ergo_stats["trainable_params"] > 0
+    assert not any(
+        "feed_forward" in n and p.requires_grad for n, p in ergo_peft.named_parameters()
     )
 
 
@@ -706,17 +742,18 @@ def test_frontier_rl_controlled_study_and_tinker_rl_cli_commands(
 
     runner = CliRunner()
 
-    # 1. frontier-rl --list returns all 5 audited frontier RL models
+    # 1. frontier-rl --list returns all 6 audited frontier RL models
     list_res = runner.invoke(app, ["frontier-rl", "--list"])
     assert list_res.exit_code == 0, list_res.output
     listed = json.loads(list_res.stdout)
-    assert len(listed) == 5
+    assert len(listed) == 6
     assert {row["key"] for row in listed} == {
         "muse-spark-open",
         "nemotron-3.5-super-vl",
         "beam-1.0",
         "glm5.3",
         "inkling-2-small",
+        "ergo-bf16",
     }
 
     # 2. frontier-rl --model beam-1.0 --write-config writes rank-64 dr_cispo preview

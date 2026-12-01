@@ -38,7 +38,7 @@ class FrontierModel:
         targets = "|".join(re.escape(name) for name in self.attention_targets)
         return (
             self.attention_prefix
-            + r"\.\d+\.(?:self_attn|linear_attn|attn)\.(?:(?:indexer|forget_gate)\.)?(?:"
+            + r"\.\d+\.(?:self_attn|linear_attn|attention|attn)\.(?:(?:indexer|forget_gate)\.)?(?:"
             + targets
             + ")"
         )
@@ -100,6 +100,10 @@ BEAM_TARGETS = (
     "v_proj",
     "o_proj",
     "gate_proj",
+)
+ERGO_TARGETS = (
+    "wqkv",
+    "wo",
 )
 
 FRONTIER_MODELS: tuple[FrontierModel, ...] = (
@@ -277,6 +281,55 @@ FRONTIER_MODELS: tuple[FrontierModel, ...] = (
         1002663700352,
         "apache-2.0",
         audit_date="2026-11-29",
+    ),
+    FrontierModel(
+        "ergo",
+        "Amazon-FMR/Ergo",
+        "5700ec7df58ec686f71aff5705e640c03aa530f9",
+        "ErgoForCausalLM",
+        "ergo",
+        "layers",
+        ERGO_TARGETS,
+        "mxfp4",
+        625993710592,
+        "amazon-ergo-open-weight-license",
+        (
+            "Released MXFP4 experts (quant_method=mxfp4, up_proj_scale/down_proj_scale) "
+            "are inference-only packed weights without a differentiable MXFP4 training "
+            "loader; fine-tune from Amazon-FMR/Ergo-bf16 (ergo-bf16) with attention LoRA instead.",
+        ),
+        audit_date="2026-12-01",
+    ),
+    FrontierModel(
+        "ergo-mxfp8",
+        "Amazon-FMR/Ergo-mxfp8",
+        "badd2eca7a6b08fac13d11766c3b207084f7737c",
+        "ErgoForCausalLM",
+        "ergo",
+        "layers",
+        ERGO_TARGETS,
+        "mxfp8",
+        1167159589888,
+        "amazon-ergo-open-weight-license",
+        (
+            "Released MXFP8 experts (quant_method=mxfp8, weight_block_size=[1, 32]) "
+            "require a validated MXFP8 dequantization training loader; fine-tune from "
+            "Amazon-FMR/Ergo-bf16 (ergo-bf16) with attention LoRA instead.",
+        ),
+        audit_date="2026-12-01",
+    ),
+    FrontierModel(
+        "ergo-bf16",
+        "Amazon-FMR/Ergo-bf16",
+        "f47e685ec4b5095a0880e05cc514a4026859f9ed",
+        "ErgoForCausalLM",
+        "ergo",
+        "layers",
+        ERGO_TARGETS,
+        "bfloat16",
+        2215668481024,
+        "amazon-ergo-open-weight-license",
+        audit_date="2026-12-01",
     ),
 )
 
