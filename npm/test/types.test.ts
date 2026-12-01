@@ -64,6 +64,22 @@ void client.studio.auditTurnCredit({
   turn_spans: [[[1, 3], [4, 6]], [[1, 3], [4, 6]]],
   seq_len: 8,
 });
+void client.studio.previewOpdDistillation({
+  student_logprobs: [[-2.0, -1.0]],
+  teacher_logprobs: [[-1.0, -1.0]],
+  mask: [[1, 1]],
+  rl_advantages: [[0.5, -0.2]],
+  opd_coef: 0.5,
+});
+void client.studio.auditTreeCredit({
+  nodes: [
+    { parent_id: -1, reward: 0, is_leaf: false },
+    { parent_id: 0, reward: 1.0, is_leaf: true },
+    { parent_id: 0, reward: 0.2, is_leaf: true },
+  ],
+  gamma: 1.0,
+  leave_one_out: true,
+});
 void client.mcp.listTools();
 void client.mcp.callTool("studio_list_models", {});
 void client.mcp.readResource("stateset://studio/traces");

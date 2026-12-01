@@ -1091,6 +1091,281 @@ def batch_expand_turn_advantages(
     return cast(np.ndarray, out)
 
 
+def compute_opd_reverse_kl_advantages(
+    student_logprobs: np.ndarray,
+    teacher_logprobs: np.ndarray,
+    mask: np.ndarray | None = None,
+    *,
+    rl_advantages: np.ndarray | None = None,
+    opd_coef: float = 1.0,
+    rl_coef: float = 1.0,
+    adv_clip: float = 5.0,
+    center_per_token: bool = False,
+) -> dict[str, Any]:
+    """Compute dense On-Policy Reverse-KL Distillation (OPD) + optional RL blend.
+
+    Uses Rust ``stateset_rl_core.compute_opd_reverse_kl_advantages`` when installed
+    with a bit-exact NumPy fallback. Inactive mask positions remain exact ``0.0``.
+    """
+    s = np.ascontiguousarray(student_logprobs, dtype=np.float64)
+    t = np.ascontiguousarray(teacher_logprobs, dtype=np.float64)
+    if s.ndim == 1:
+        s = s.reshape(1, -1)
+    if t.ndim == 1:
+        t = t.reshape(1, -1)
+    if s.shape != t.shape:
+        raise ValueError("Shape mismatch between student_logprobs and teacher_logprobs")
+    if mask is None:
+        m = np.ones_like(s, dtype=np.float64)
+    else:
+        m = np.ascontiguousarray(mask, dtype=np.float64)
+        if m.ndim == 1:
+            m = m.reshape(1, -1)
+        if m.shape != s.shape:
+            raise ValueError("Shape mismatch between student_logprobs and mask")
+
+    rl_arr: np.ndarray | None = None
+    if rl_advantages is not None:
+        rl_raw = np.asarray(rl_advantages, dtype=np.float64)
+        if rl_raw.ndim == 1 and rl_raw.shape[0] == s.shape[0]:
+            rl_arr = np.ascontiguousarray(
+                np.broadcast_to(rl_raw[:, None], s.shape), dtype=np.float64
+            )
+        else:
+            if rl_raw.ndim == 1:
+                rl_raw = rl_raw.reshape(1, -1)
+            if rl_raw.shape != s.shape:
+                raise ValueError(
+                    "Shape mismatch between rl_advantages and student_logprobs"
+                )
+            rl_arr = np.ascontiguousarray(rl_raw, dtype=np.float64)
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_opd_reverse_kl_advantages"):
+        raw = cast(
+            dict[str, Any],
+            _rust_core.compute_opd_reverse_kl_advantages(
+                s,
+                t,
+                m,
+                rl_arr,
+                float(opd_coef),
+                float(rl_coef),
+                float(adv_clip),
+                bool(center_per_token),
+            ),
+        )
+        return {
+            "advantages": np.asarray(raw["advantages"], dtype=np.float64),
+            "reverse_kl_mean": float(raw["reverse_kl_mean"]),
+            "mean_logprob_gap": float(raw["mean_logprob_gap"]),
+            "clipped_fraction": float(raw["clipped_fraction"]),
+            "active_tokens": int(raw["active_tokens"]),
+            "rust_accelerated": True,
+        }
+
+    if s.size == 0:
+        return {
+            "advantages": np.zeros_like(s, dtype=np.float64),
+            "reverse_kl_mean": 0.0,
+            "mean_logprob_gap": 0.0,
+            "clipped_fraction": 0.0,
+            "active_tokens": 0,
+            "rust_accelerated": False,
+        }
+
+    m_clean = np.where(np.isfinite(m), m, 0.0)
+    active = m_clean > 0.0
+    active_tokens = int(np.sum(active))
+    mask_sum = float(np.sum(np.where(active, m_clean, 0.0)))
+    if active_tokens == 0 or mask_sum <= 0.0:
+        return {
+            "advantages": np.zeros_like(s, dtype=np.float64),
+            "reverse_kl_mean": 0.0,
+            "mean_logprob_gap": 0.0,
+            "clipped_fraction": 0.0,
+            "active_tokens": 0,
+            "rust_accelerated": False,
+        }
+
+    clip_bound = max(
+        abs(float(adv_clip) if np.isfinite(float(adv_clip)) else 0.0), 1e-6
+    )
+    w_opd = float(opd_coef) if np.isfinite(float(opd_coef)) else 0.0
+    w_rl = float(rl_coef) if np.isfinite(float(rl_coef)) else 0.0
+
+    s_clean = np.where(np.isfinite(s), s, 0.0)
+    t_clean = np.where(np.isfinite(t), t, 0.0)
+    gap = t_clean - s_clean
+    d_kl = np.clip(gap, -20.0, 20.0)
+    k3 = np.exp(d_kl) - d_kl - 1.0
+    clipped_gap = np.clip(gap, -clip_bound, clip_bound)
+
+    w_act = np.where(active, m_clean, 0.0)
+    kl_mean = float(np.sum(k3 * w_act) / mask_sum)
+    gap_mean = float(np.sum(gap * w_act) / mask_sum)
+    clipped_frac = float(
+        np.sum(np.where(active & (np.abs(gap) > clip_bound), m_clean, 0.0)) / mask_sum
+    )
+    opd_mean = (
+        float(np.sum(clipped_gap * w_act) / mask_sum) if center_per_token else 0.0
+    )
+
+    rl_term = (
+        w_rl * np.where(np.isfinite(rl_arr), rl_arr, 0.0)
+        if rl_arr is not None
+        else np.zeros_like(s, dtype=np.float64)
+    )
+    adv_out = np.where(active, rl_term + w_opd * (clipped_gap - opd_mean), 0.0)
+    return {
+        "advantages": cast(np.ndarray, adv_out.astype(np.float64)),
+        "reverse_kl_mean": kl_mean,
+        "mean_logprob_gap": gap_mean,
+        "clipped_fraction": clipped_frac,
+        "active_tokens": active_tokens,
+        "rust_accelerated": False,
+    }
+
+
+def compute_tree_branch_advantages(
+    parent_ids: list[int],
+    node_rewards: list[float],
+    is_leaf: list[bool],
+    *,
+    gamma: float = 1.0,
+    normalize_std: bool = False,
+    leave_one_out: bool = False,
+) -> dict[str, Any]:
+    """Bottom-up TreeRPO / TreePO branching credit assignment over a rollout tree.
+
+    Uses Rust ``stateset_rl_core.compute_tree_branch_advantages`` when installed,
+    failing closed on invalid parent links or cycles.
+    """
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_tree_branch_advantages"):
+        raw = cast(
+            dict[str, Any],
+            _rust_core.compute_tree_branch_advantages(
+                parent_ids,
+                node_rewards,
+                is_leaf,
+                float(gamma),
+                bool(normalize_std),
+                bool(leave_one_out),
+            ),
+        )
+        raw["rust_accelerated"] = True
+        return raw
+
+    from collections import deque
+
+    n = min(len(parent_ids), len(node_rewards), len(is_leaf))
+    if n == 0:
+        return {
+            "node_values": [],
+            "node_advantages": [],
+            "branch_point_count": 0,
+            "leaf_count": 0,
+            "max_depth": 0,
+            "prefix_sharing_savings": 0.0,
+            "rust_accelerated": False,
+        }
+
+    g = max(0.0, min(1.0, float(gamma) if np.isfinite(float(gamma)) else 0.0))
+    children: list[list[int]] = [[] for _ in range(n)]
+    roots: list[int] = []
+    for i in range(n):
+        p = int(parent_ids[i])
+        if p < 0:
+            roots.append(i)
+        else:
+            if p >= n or p == i:
+                raise ValueError(f"Invalid parent_id {p} for node {i} (n={n})")
+            children[p].append(i)
+    if not roots:
+        raise ValueError(
+            "Rollout tree must have at least one root node (parent_id < 0)"
+        )
+
+    depths = [0] * n
+    visited = [False] * n
+    order: list[int] = []
+    q: deque[int] = deque()
+    for r in roots:
+        visited[r] = True
+        q.append(r)
+    while q:
+        u = q.popleft()
+        order.append(u)
+        for v in children[u]:
+            if visited[v]:
+                raise ValueError(f"Cycle or multi-parent detected at node {v}")
+            visited[v] = True
+            depths[v] = depths[u] + 1
+            q.append(v)
+    if len(order) != n:
+        raise ValueError(
+            f"Disconnected cycle detected: only {len(order)}/{n} nodes reachable from roots"
+        )
+
+    node_values = [0.0] * n
+    leaf_count = 0
+    max_depth = 0
+    sum_leaf_depths = 0
+    for u in reversed(order):
+        r_val = float(node_rewards[u]) if np.isfinite(float(node_rewards[u])) else 0.0
+        if depths[u] > max_depth:
+            max_depth = depths[u]
+        if not children[u] or bool(is_leaf[u]):
+            node_values[u] = r_val
+            leaf_count += 1
+            sum_leaf_depths += depths[u]
+        else:
+            node_values[u] = r_val + g * (
+                sum(node_values[c] for c in children[u]) / len(children[u])
+            )
+
+    node_advantages = [0.0] * n
+    branch_point_count = 0
+    for u in range(n):
+        kids = children[u]
+        m = len(kids)
+        if m < 2:
+            continue
+        branch_point_count += 1
+        total_v = sum(node_values[c] for c in kids)
+        mean_v = total_v / m
+        if leave_one_out:
+            denom = float(m - 1)
+            for c in kids:
+                node_advantages[c] = node_values[c] - (
+                    (total_v - node_values[c]) / denom
+                )
+        elif normalize_std:
+            var = sum((node_values[c] - mean_v) ** 2 for c in kids) / m
+            std = float(np.sqrt(var))
+            if std > 1e-8:
+                for c in kids:
+                    node_advantages[c] = (node_values[c] - mean_v) / std
+        else:
+            for c in kids:
+                node_advantages[c] = node_values[c] - mean_v
+
+    unique_edges = max(0, n - len(roots))
+    savings = (
+        1.0 - (unique_edges / sum_leaf_depths)
+        if sum_leaf_depths > 0 and sum_leaf_depths >= unique_edges
+        else 0.0
+    )
+    return {
+        "node_values": node_values,
+        "node_advantages": node_advantages,
+        "branch_point_count": branch_point_count,
+        "leaf_count": leaf_count,
+        "max_depth": max_depth,
+        "prefix_sharing_savings": savings,
+        "rust_accelerated": False,
+    }
+
+
 def compute_reward_statistics(rewards: list[float]) -> dict[str, float]:
     """Compute comprehensive reward statistics."""
     if _RUST_AVAILABLE:
@@ -1176,6 +1451,13 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
     gigpo_steps = [rng.normal(0.0, 0.5, size=(8,)).tolist() for _ in range(512)]
     gigpo_anchors = [[int(t * 16 + (i % 16)) for t in range(8)] for i in range(512)]
     expand_spans = [[(t * 60 + 4, t * 60 + 48) for t in range(8)] for _ in range(512)]
+    tree_parents: list[int] = [-1]
+    tree_is_leaf: list[bool] = [False]
+    for idx in range(1, 1365):
+        tree_parents.append((idx - 1) // 4)
+        tree_is_leaf.append(idx >= 341)
+    tree_rewards = [float(rng.random()) if leaf else 0.0 for leaf in tree_is_leaf]
+    rl_adv_2d = rng.normal(0.0, 1.0, size=(128, 256))
 
     workloads: list[tuple[str, Any, Any]] = [
         (
@@ -1238,6 +1520,32 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
             lambda: batch_expand_turn_advantages(gigpo_steps, expand_spans, 512),
             lambda a, b: float(np.max(np.abs(a - b))),
         ),
+        (
+            "compute_opd_reverse_kl_advantages",
+            lambda: compute_opd_reverse_kl_advantages(
+                lp_cur, lp_old, mask, rl_advantages=rl_adv_2d, opd_coef=0.5, rl_coef=1.0
+            ),
+            lambda a, b: float(
+                max(
+                    float(np.max(np.abs(a["advantages"] - b["advantages"]))),
+                    abs(float(a["reverse_kl_mean"]) - float(b["reverse_kl_mean"])),
+                )
+            ),
+        ),
+        (
+            "compute_tree_branch_advantages",
+            lambda: compute_tree_branch_advantages(
+                tree_parents, tree_rewards, tree_is_leaf, gamma=0.98
+            ),
+            lambda a, b: float(
+                max(
+                    abs(x - y)
+                    for x, y in zip(
+                        a["node_advantages"], b["node_advantages"], strict=True
+                    )
+                )
+            ),
+        ),
     ]
 
     kernels: dict[str, dict[str, float]] = {}
@@ -1269,6 +1577,8 @@ __all__ = [
     "compute_dr_grpo_advantages",
     "compute_gigpo_step_advantages",
     "batch_expand_turn_advantages",
+    "compute_opd_reverse_kl_advantages",
+    "compute_tree_branch_advantages",
     "compute_gae",
     "batch_compute_gae",
     "normalize_rewards",

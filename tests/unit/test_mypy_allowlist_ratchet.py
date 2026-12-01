@@ -12,11 +12,11 @@ from pathlib import Path
 
 MYPY_INI = Path(__file__).resolve().parents[2] / "mypy.ini"
 
-# Floor = all 426 packaged Python files (the whole package is gated). Raised
-# from 425 in v1.2 to lock in stateset_agents/evaluation/rl_benchmark.py
-# alongside the Controlled Multi-Model Frontier RL Stack, ClientMatterSandbox,
-# HierarchicalRubricReward, Tinker RL, and Trace-to-Sandbox Compiler.
-ALLOWLIST_FLOOR = 426
+# Floor = all 427 packaged Python files (the whole package is gated). Raised
+# from 426 in v1.3 to lock in stateset_agents/training/on_policy_distill.py
+# alongside rl_benchmark.py, the Controlled Multi-Model Frontier RL Stack,
+# ClientMatterSandbox, HierarchicalRubricReward, Tinker RL, and Trace-to-Sandbox Compiler.
+ALLOWLIST_FLOOR = 427
 
 
 def _allowlisted_files() -> list[str]:

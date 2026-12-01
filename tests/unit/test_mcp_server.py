@@ -671,6 +671,8 @@ class TestLiveProtocolSession:
                     "studio_assess_rollout_health",
                     "studio_rl_benchmark",
                     "studio_turn_credit_audit",
+                    "studio_opd_preview",
+                    "studio_tree_credit_audit",
                 }
                 assert set(tool_by_name) == expected_tools
                 assert len(tools_result.tools) == len(expected_tools)

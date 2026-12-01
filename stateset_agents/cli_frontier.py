@@ -189,6 +189,17 @@ def frontier_rl(
         "--adaptive-curriculum/--no-adaptive-curriculum",
         help="Prioritize 20-80% frontier-band tasks and synthesize harder self-play variants on mastery.",
     ),
+    opd_coef: float = typer.Option(
+        0.0,
+        "--opd-coef",
+        min=0.0,
+        help="On-Policy Reverse-KL Policy Distillation coefficient (0.0 disables OPD).",
+    ),
+    opd_adv_clip: float = typer.Option(
+        5.0,
+        "--opd-adv-clip",
+        help="Symmetric clip bound for dense per-token OPD reverse-KL advantages.",
+    ),
 ) -> None:
     """Preview, export cluster launch bundles, or execute rank-64 Dr. GRPO + CISPO RL."""
     from stateset_agents.core.client_matter_sandbox import load_client_matter_tasks
@@ -279,6 +290,8 @@ def frontier_rl(
                 turn_credit_mode=turn_credit_mode,
                 step_credit_weight=step_credit_weight,
                 use_adaptive_curriculum=adaptive_curriculum,
+                opd_coef=opd_coef,
+                opd_adv_clip=opd_adv_clip,
             )
             typer.echo(json.dumps(result.to_dict(), indent=2))
             return

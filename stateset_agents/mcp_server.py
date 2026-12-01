@@ -1798,6 +1798,73 @@ def studio_turn_credit_audit(
         return _studio_err(exc, rt)
 
 
+def studio_opd_preview(
+    student_logprobs: list[list[float]] | list[float],
+    teacher_logprobs: list[list[float]] | list[float],
+    mask: list[list[float]] | list[float] | None = None,
+    rl_advantages: list[list[float]] | list[float] | None = None,
+    opd_coef: float = 1.0,
+    rl_coef: float = 1.0,
+    adv_clip: float = 5.0,
+    center_per_token: bool = False,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Compute dense On-Policy Reverse-KL Policy Distillation (OPD) + optional RL blend via Rust v0.4.0."""
+    rt = None
+    try:
+        from stateset_agents.training.on_policy_distill import (
+            compute_hybrid_opd_advantages,
+        )
+
+        rt = _get_mcp_studio_runtime(workspace)
+        res = compute_hybrid_opd_advantages(
+            student_logprobs,  # type: ignore[arg-type]
+            teacher_logprobs,  # type: ignore[arg-type]
+            mask,  # type: ignore[arg-type]
+            rl_advantages=rl_advantages,
+            opd_coef=float(opd_coef),
+            rl_coef=float(rl_coef),
+            adv_clip=float(adv_clip),
+            center_per_token=bool(center_per_token),
+        )
+        return {
+            "advantages": res["advantages"].tolist(),
+            "reverse_kl_mean": round(float(res["reverse_kl_mean"]), 6),
+            "mean_logprob_gap": round(float(res["mean_logprob_gap"]), 6),
+            "clipped_fraction": round(float(res["clipped_fraction"]), 6),
+            "active_tokens": int(res["active_tokens"]),
+            "rust_accelerated": bool(res["rust_accelerated"]),
+        }
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
+def studio_tree_credit_audit(
+    nodes: list[dict[str, Any]],
+    gamma: float = 1.0,
+    normalize_std: bool = False,
+    leave_one_out: bool = False,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Compute bottom-up TreeRPO / TreePO branching values, sibling advantages, and KV prefix savings."""
+    rt = None
+    try:
+        from stateset_agents.training.on_policy_distill import compute_tree_rpo_credits
+
+        rt = _get_mcp_studio_runtime(workspace)
+        if not isinstance(nodes, list) or not nodes:
+            raise ValueError("nodes must be a non-empty list of rollout tree nodes")
+        res = compute_tree_rpo_credits(
+            nodes,
+            gamma=float(gamma),
+            normalize_std=bool(normalize_std),
+            leave_one_out=bool(leave_one_out),
+        )
+        return res.to_dict()
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
 # ---------------------------------------------------------------------------
 # Live MCP Resources (stateset://studio/*)
 # ---------------------------------------------------------------------------
@@ -2143,6 +2210,8 @@ def create_server(*, workspace: str | Path | None = None) -> Any:
     mcp.tool(annotations=ro)(studio_assess_rollout_health)
     mcp.tool(annotations=ro)(studio_rl_benchmark)
     mcp.tool(annotations=ro)(studio_turn_credit_audit)
+    mcp.tool(annotations=ro)(studio_opd_preview)
+    mcp.tool(annotations=ro)(studio_tree_credit_audit)
 
     # Live MCP Resources (8)
     mcp.resource(

@@ -437,6 +437,7 @@ class FrontierRolloutSample:
     turn_token_spans: list[tuple[int, int]] = field(default_factory=list)
     turn_process_rewards: list[float] = field(default_factory=list)
     turn_state_hashes: list[int] = field(default_factory=list)
+    teacher_logprobs: list[float] | None = None
 
     def __post_init__(self) -> None:
         if len(self.input_ids) < 2:
@@ -445,6 +446,11 @@ class FrontierRolloutSample:
             raise ValueError("response_mask must have the same length as input_ids")
         if len(self.old_logprobs) != len(self.input_ids) - 1:
             raise ValueError("old_logprobs must have length len(input_ids) - 1")
+        if (
+            self.teacher_logprobs is not None
+            and len(self.teacher_logprobs) != len(self.input_ids) - 1
+        ):
+            raise ValueError("teacher_logprobs must have length len(input_ids) - 1")
 
 
 @dataclass
@@ -481,6 +487,9 @@ class FrontierRLRoundSummary:
     shared_step_fraction: float = 0.0
     curriculum_frontier_fraction: float | None = None
     curriculum_synthesized_variants: int = 0
+    opd_reverse_kl: float = 0.0
+    opd_mean_logprob_gap: float = 0.0
+    opd_active_tokens: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1091,6 +1100,10 @@ class FrontierRLRunner:
         health_min_ess_ratio: float = 0.25,
         health_max_policy_lag: int = 2,
         token_advantages: list[list[float]] | None = None,
+        opd_coef: float = 0.0,
+        opd_rl_coef: float = 1.0,
+        opd_adv_clip: float = 5.0,
+        teacher_model: Any | None = None,
     ) -> dict[str, Any]:
         """Run one ``dr_cispo`` / chunked policy-gradient backward & optimizer step."""
         import numpy as np
@@ -1099,6 +1112,9 @@ class FrontierRLRunner:
         from stateset_agents.core import rust_accelerator
         from stateset_agents.training.chunked_rl_loss import chunked_rl_policy_loss
         from stateset_agents.training.objectives import OBJECTIVES, policy_loss
+        from stateset_agents.training.on_policy_distill import (
+            compute_teacher_logprobs_local,
+        )
         from stateset_agents.training.rl_losses import gather_token_logprobs
 
         device = self._model_device(model)
@@ -1144,6 +1160,63 @@ class FrontierRLRunner:
             adv_tensor = adv_tensor * response_mask[:, 1:]
         else:
             adv_tensor = torch.tensor(advantages, dtype=torch.float32, device=device)
+
+        opd_reverse_kl = 0.0
+        opd_mean_gap = 0.0
+        opd_active_tokens = 0
+        has_sample_teacher = all(s.teacher_logprobs is not None for s in samples)
+        if float(opd_coef) > 0.0 and (has_sample_teacher or teacher_model is not None):
+            if has_sample_teacher:
+                teacher_np = np.zeros((bsz, max_len - 1), dtype=np.float64)
+                for idx, sample in enumerate(samples):
+                    t_lps = sample.teacher_logprobs or []
+                    cols = min(len(t_lps), max_len - 1)
+                    if cols > 0:
+                        teacher_np[idx, :cols] = np.asarray(
+                            t_lps[:cols], dtype=np.float64
+                        )
+            else:
+                t_lp_tensor = compute_teacher_logprobs_local(
+                    teacher_model,
+                    input_ids,
+                    response_mask,
+                    chunk_size=self.chunk_size,
+                )
+                teacher_np = np.asarray(
+                    t_lp_tensor.detach().cpu().to(torch.float64).numpy()
+                )
+            student_old_np = np.asarray(
+                old_logprobs.detach().cpu().to(torch.float64).numpy()
+            )
+            shift_mask_np = np.asarray(
+                response_mask[:, 1:].detach().cpu().to(torch.float64).numpy()
+            )
+            if adv_tensor.ndim == 2:
+                rl_adv_np = np.asarray(
+                    adv_tensor.detach().cpu().to(torch.float64).numpy()
+                )
+            else:
+                rl_adv_np = np.broadcast_to(
+                    np.asarray(advantages, dtype=np.float64)[:, None],
+                    (bsz, max_len - 1),
+                ).copy()
+            opd_res = rust_accelerator.compute_opd_reverse_kl_advantages(
+                student_old_np,
+                teacher_np,
+                shift_mask_np,
+                rl_advantages=rl_adv_np,
+                opd_coef=float(opd_coef),
+                rl_coef=float(opd_rl_coef),
+                adv_clip=float(opd_adv_clip),
+                center_per_token=False,
+            )
+            opd_reverse_kl = float(opd_res["reverse_kl_mean"])
+            opd_mean_gap = float(opd_res["mean_logprob_gap"])
+            opd_active_tokens = int(opd_res["active_tokens"])
+            adv_tensor = (
+                torch.tensor(opd_res["advantages"], dtype=torch.float32, device=device)
+                * response_mask[:, 1:]
+            )
 
         model.train()
         optimizer.zero_grad()
@@ -1288,6 +1361,9 @@ class FrontierRLRunner:
             "step_skipped_by_health_guard": step_skipped,
             "trained_tokens": 0 if step_skipped else trained_tokens,
             "kernel_backend": kernel_backend,
+            "opd_reverse_kl": opd_reverse_kl,
+            "opd_mean_logprob_gap": opd_mean_gap,
+            "opd_active_tokens": opd_active_tokens,
         }
 
     def _save_checkpoint(self, model: Any, checkpoint_dir: Path) -> Path:
@@ -1511,6 +1587,10 @@ class FrontierRLRunner:
         use_adaptive_curriculum: bool = False,
         curriculum_batch_size: int | None = None,
         curriculum_synthesize_self_play: bool = True,
+        opd_coef: float = 0.0,
+        opd_rl_coef: float = 1.0,
+        opd_adv_clip: float = 5.0,
+        teacher_model: Any | None = None,
     ) -> FrontierRLResult:
         """Execute multi-round rank-64 RL over StateSet Client Matter Sandboxes."""
         if rounds < 1:
@@ -1685,6 +1765,9 @@ class FrontierRLRunner:
             ess_ratios: list[float] = []
             round_anchor_groups = 0
             round_shared_fracs: list[float] = []
+            round_opd_kls: list[float] = []
+            round_opd_gaps: list[float] = []
+            round_opd_tokens = 0
             round_health_reasons: list[str] = []
             health_severity = {
                 "CONTINUE": 0,
@@ -1776,7 +1859,11 @@ class FrontierRLRunner:
                 round_anchor_groups += grp_anchors
                 if resolved_credit_mode != "none":
                     round_shared_fracs.append(grp_shared_frac)
-                if not has_signal:
+                group_opd_active = float(opd_coef) > 0.0 and (
+                    teacher_model is not None
+                    or all(s.teacher_logprobs is not None for s in group_samples)
+                )
+                if not has_signal and not group_opd_active:
                     skipped_groups += 1
                     continue
 
@@ -1806,6 +1893,10 @@ class FrontierRLRunner:
                         health_min_ess_ratio=health_min_ess_ratio,
                         health_max_policy_lag=eff_max_lag,
                         token_advantages=token_adv_2d,
+                        opd_coef=float(opd_coef),
+                        opd_rl_coef=float(opd_rl_coef),
+                        opd_adv_clip=float(opd_adv_clip),
+                        teacher_model=teacher_model,
                     )
                     losses.append(float(step_stats["loss"]))
                     pg_losses.append(float(step_stats["pg_loss"]))
@@ -1815,6 +1906,14 @@ class FrontierRLRunner:
                     approx_kls.append(float(step_stats["approx_kl"]))
                     kl_k3s.append(float(step_stats["kl_k3"]))
                     ess_ratios.append(float(step_stats["ess_ratio"]))
+                    if int(step_stats.get("opd_active_tokens", 0)) > 0:
+                        round_opd_kls.append(
+                            float(step_stats.get("opd_reverse_kl", 0.0))
+                        )
+                        round_opd_gaps.append(
+                            float(step_stats.get("opd_mean_logprob_gap", 0.0))
+                        )
+                        round_opd_tokens += int(step_stats.get("opd_active_tokens", 0))
                     act = str(step_stats.get("health_action", "CONTINUE"))
                     if health_severity.get(act, 0) > health_severity.get(
                         worst_health_action, 0
@@ -1889,6 +1988,17 @@ class FrontierRLRunner:
                 ),
                 curriculum_frontier_fraction=frontier_frac,
                 curriculum_synthesized_variants=synth_count,
+                opd_reverse_kl=(
+                    round(sum(round_opd_kls) / len(round_opd_kls), 6)
+                    if round_opd_kls
+                    else 0.0
+                ),
+                opd_mean_logprob_gap=(
+                    round(sum(round_opd_gaps) / len(round_opd_gaps), 6)
+                    if round_opd_gaps
+                    else 0.0
+                ),
+                opd_active_tokens=round_opd_tokens,
             )
             round_summaries.append(summary)
 

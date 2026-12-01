@@ -240,8 +240,22 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
     step_weight: 1.0,
     gamma: 0.9,
   });
+  await client.studio.previewOpdDistillation({
+    student_logprobs: [[-2.0, -1.0]],
+    teacher_logprobs: [[-1.0, -1.0]],
+    mask: [[1, 1]],
+    opd_coef: 0.5,
+  });
+  await client.studio.auditTreeCredit({
+    nodes: [
+      { parent_id: -1, reward: 0, is_leaf: false },
+      { parent_id: 0, reward: 1.0, is_leaf: true },
+      { parent_id: 0, reward: 0.2, is_leaf: true },
+    ],
+    gamma: 1.0,
+  });
 
-  assert.equal(calls.length, 14);
+  assert.equal(calls.length, 16);
   assert.equal(
     calls[0].url,
     "http://127.0.0.1:8765/api/weight-studio/rl/telemetry?limit=25&run_name=gspo-1",
@@ -273,4 +287,10 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
   assert.equal(calls[13].url, "http://127.0.0.1:8765/api/weight-studio/rl/turn-credit");
   assert.equal(calls[13].method, "POST");
   assert.equal(calls[13].body.episodes.length, 2);
+  assert.equal(calls[14].url, "http://127.0.0.1:8765/api/weight-studio/rl/opd-preview");
+  assert.equal(calls[14].method, "POST");
+  assert.equal(calls[14].body.opd_coef, 0.5);
+  assert.equal(calls[15].url, "http://127.0.0.1:8765/api/weight-studio/rl/tree-credit");
+  assert.equal(calls[15].method, "POST");
+  assert.equal(calls[15].body.nodes.length, 3);
 });

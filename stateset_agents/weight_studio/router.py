@@ -1663,6 +1663,7 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
                 include_turn_credit_ablation=bool(
                     body.get("include_turn_credit_ablation", True)
                 ),
+                include_opd_proof=bool(body.get("include_opd_proof", True)),
             )
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1755,6 +1756,106 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
             summary=(
                 f"GiGPO Turn Credit audit: {len(res.episodes)} episodes · "
                 f"anchors={res.anchor_group_count} · shared={res.shared_step_fraction:.2f}"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
+    @api.post("/rl/opd-preview")
+    async def post_rl_opd_preview(request: Request) -> dict[str, Any]:
+        from ..training.on_policy_distill import compute_hybrid_opd_advantages
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        s_lp = body.get("student_logprobs")
+        t_lp = body.get("teacher_logprobs")
+        if s_lp is None or t_lp is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Both student_logprobs and teacher_logprobs are required.",
+            )
+        try:
+            res = compute_hybrid_opd_advantages(
+                s_lp,
+                t_lp,
+                body.get("mask"),
+                rl_advantages=body.get("rl_advantages"),
+                opd_coef=float(body.get("opd_coef", 1.0)),
+                rl_coef=float(body.get("rl_coef", 1.0)),
+                adv_clip=float(body.get("adv_clip", 5.0)),
+                center_per_token=bool(body.get("center_per_token", False)),
+            )
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        payload = {
+            "advantages": res["advantages"].tolist(),
+            "reverse_kl_mean": round(float(res["reverse_kl_mean"]), 6),
+            "mean_logprob_gap": round(float(res["mean_logprob_gap"]), 6),
+            "clipped_fraction": round(float(res["clipped_fraction"]), 6),
+            "active_tokens": int(res["active_tokens"]),
+            "rust_accelerated": bool(res["rust_accelerated"]),
+        }
+        rt = _rt()
+        rt.events.publish(
+            "rl_opd_preview",
+            source="studio_api",
+            tool="studio_opd_preview",
+            summary=(
+                f"OPD Reverse-KL preview: KL={payload['reverse_kl_mean']:.4f} · "
+                f"gap={payload['mean_logprob_gap']:+.4f} · tokens={payload['active_tokens']}"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
+    @api.post("/rl/tree-credit")
+    async def post_rl_tree_credit(request: Request) -> dict[str, Any]:
+        from ..training.on_policy_distill import compute_tree_rpo_credits
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        raw_nodes = body.get("nodes")
+        if not isinstance(raw_nodes, list) or not raw_nodes:
+            raise HTTPException(
+                status_code=400,
+                detail="nodes must be a non-empty list of rollout tree nodes.",
+            )
+        try:
+            res = compute_tree_rpo_credits(
+                raw_nodes,
+                gamma=float(body.get("gamma", 1.0)),
+                normalize_std=bool(body.get("normalize_std", False)),
+                leave_one_out=bool(body.get("leave_one_out", False)),
+            )
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        payload = res.to_dict()
+        rt = _rt()
+        rt.events.publish(
+            "rl_tree_credit",
+            source="studio_api",
+            tool="studio_tree_credit_audit",
+            summary=(
+                f"TreeRPO audit: {res.leaf_count} leaves · {res.branch_point_count} forks · "
+                f"prefix savings={res.prefix_sharing_savings * 100:.1f}%"
             ),
             mutated=False,
             pulse="forward",

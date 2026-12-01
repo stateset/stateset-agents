@@ -445,6 +445,22 @@ export class WeightStudioClient {
       ...options,
     });
   }
+
+  previewOpdDistillation(body, options) {
+    return this._client.request("/api/weight-studio/rl/opd-preview", {
+      method: "POST",
+      body,
+      ...options,
+    });
+  }
+
+  auditTreeCredit(body, options) {
+    return this._client.request("/api/weight-studio/rl/tree-credit", {
+      method: "POST",
+      body,
+      ...options,
+    });
+  }
 }
 
 /** Typed JSON-RPC 2.0 client for the Streamable HTTP MCP endpoint. */

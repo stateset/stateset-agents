@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "config_sha256": "6bc8a12a88501594d69618a5c8d7e4ae5b014ced6130a75c56acd8eaf152690c",
+  "config_sha256": "a8e0638299b1e4c523eb3ed7f60672c771cc6182c6bfae4400d29616c79929b7",
   "metrics_sha256": "16e609a44b65069596475c24c95519d8567bf862b844fc62dc1d65b1472f82f6",
-  "created_at": "2026-12-01T23:31:59.834903+00:00",
+  "created_at": "2026-12-01T23:48:25.250399+00:00",
   "config": {
     "objectives": [
       "dr_cispo",
@@ -22,7 +22,8 @@
     "include_rust_kernel_bench": true,
     "rust_bench_repeats": 3,
     "traces_path": null,
-    "include_turn_credit_ablation": true
+    "include_turn_credit_ablation": true,
+    "include_opd_proof": true
   },
   "sandbox_summary": {
     "compiled_count": 3,
@@ -49,7 +50,7 @@
       "max_ratio": 1.6708,
       "worst_health_action": "THROTTLE_ROLLOUTS",
       "parameter_l2_delta": 0.17764,
-      "elapsed_ms": 9551.99,
+      "elapsed_ms": 23939.59,
       "stability_score": 83.02
     },
     {
@@ -69,7 +70,7 @@
       "max_ratio": 1.6708,
       "worst_health_action": "THROTTLE_ROLLOUTS",
       "parameter_l2_delta": 0.176039,
-      "elapsed_ms": 104.71,
+      "elapsed_ms": 109.5,
       "stability_score": 83.02
     },
     {
@@ -89,7 +90,7 @@
       "max_ratio": 1.6708,
       "worst_health_action": "THROTTLE_ROLLOUTS",
       "parameter_l2_delta": 0.174886,
-      "elapsed_ms": 97.54,
+      "elapsed_ms": 93.17,
       "stability_score": 79.73
     },
     {
@@ -109,7 +110,7 @@
       "max_ratio": 1.6708,
       "worst_health_action": "THROTTLE_ROLLOUTS",
       "parameter_l2_delta": 0.174886,
-      "elapsed_ms": 99.2,
+      "elapsed_ms": 179.52,
       "stability_score": 79.73
     }
   ],
@@ -139,58 +140,81 @@
     "rust_accelerated": true,
     "proof_passed": true
   },
+  "opd_distillation_proof": {
+    "initial_reverse_kl_k3": 0.68072,
+    "final_reverse_kl_k3": 0.020913,
+    "kl_reduction_pct": 96.93,
+    "opd_optimizer_steps": 4,
+    "outcome_only_optimizer_steps": 0,
+    "opd_parameter_l2_delta": 2.872361,
+    "outcome_only_parameter_l2_delta": 0.0,
+    "rust_accelerated": true,
+    "proof_passed": true
+  },
   "rust_kernel_benchmark": {
     "rust_available": true,
     "rust_core_version": "0.4.0",
     "repeats": 3,
     "kernels": {
       "compute_dr_grpo_advantages": {
-        "rust_ms": 0.056,
-        "python_ms": 0.163,
-        "speedup_x": 2.91,
+        "rust_ms": 0.064,
+        "python_ms": 0.232,
+        "speedup_x": 3.62,
         "max_abs_err": 2.220446049250313e-16
       },
       "compute_dr_cispo_batch_loss": {
-        "rust_ms": 0.775,
-        "python_ms": 0.776,
-        "speedup_x": 1.0,
+        "rust_ms": 0.553,
+        "python_ms": 1.569,
+        "speedup_x": 2.84,
         "max_abs_err": 2.220446049250313e-16
       },
       "batch_score_hierarchical_rubrics": {
-        "rust_ms": 1.274,
-        "python_ms": 46.546,
-        "speedup_x": 36.54,
+        "rust_ms": 0.5,
+        "python_ms": 32.968,
+        "speedup_x": 65.94,
         "max_abs_err": 0.0
       },
       "batch_compute_gae": {
-        "rust_ms": 2.814,
-        "python_ms": 37.126,
-        "speedup_x": 13.19,
+        "rust_ms": 0.653,
+        "python_ms": 27.831,
+        "speedup_x": 42.62,
         "max_abs_err": 0.0
       },
       "compute_token_kl_divergence": {
-        "rust_ms": 0.289,
-        "python_ms": 0.701,
-        "speedup_x": 2.43,
+        "rust_ms": 2.369,
+        "python_ms": 0.509,
+        "speedup_x": 0.21,
         "max_abs_err": 5.551115123125783e-17
       },
       "compute_sequence_ratio_stats": {
-        "rust_ms": 1.681,
-        "python_ms": 1.824,
-        "speedup_x": 1.09,
+        "rust_ms": 0.575,
+        "python_ms": 1.163,
+        "speedup_x": 2.02,
         "max_abs_err": 3.637978807091713e-12
       },
       "compute_gigpo_step_advantages": {
-        "rust_ms": 2.021,
-        "python_ms": 13.619,
-        "speedup_x": 6.74,
+        "rust_ms": 1.743,
+        "python_ms": 10.98,
+        "speedup_x": 6.3,
         "max_abs_err": 6.661338147750939e-16
       },
       "batch_expand_turn_advantages": {
-        "rust_ms": 2.091,
-        "python_ms": 15.995,
-        "speedup_x": 7.65,
+        "rust_ms": 1.846,
+        "python_ms": 13.634,
+        "speedup_x": 7.39,
         "max_abs_err": 0.0
+      },
+      "compute_opd_reverse_kl_advantages": {
+        "rust_ms": 0.7,
+        "python_ms": 0.915,
+        "speedup_x": 1.31,
+        "max_abs_err": 2.3314683517128287e-15
+      },
+      "compute_tree_branch_advantages": {
+        "rust_ms": 0.181,
+        "python_ms": 3.656,
+        "speedup_x": 20.2,
+        "max_abs_err": 1.1102230246251565e-16
       }
     }
   },

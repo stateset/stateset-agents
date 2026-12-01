@@ -654,6 +654,44 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
         ["episodes"],
         read_only=True,
     ),
+    _tool_spec(
+        "studio_opd_preview",
+        "Compute dense per-token On-Policy Reverse-KL Policy Distillation (OPD) advantages and optional verifiable RL/GiGPO hybrid blending using Rust v0.4.0.",
+        {
+            "student_logprobs": {"type": "array"},
+            "teacher_logprobs": {"type": "array"},
+            "mask": {"type": "array"},
+            "rl_advantages": {"type": "array"},
+            "opd_coef": {"type": "number", "default": 1.0},
+            "rl_coef": {"type": "number", "default": 1.0},
+            "adv_clip": {"type": "number", "default": 5.0},
+            "center_per_token": {"type": "boolean", "default": False},
+        },
+        ["student_logprobs", "teacher_logprobs"],
+        read_only=True,
+    ),
+    _tool_spec(
+        "studio_tree_credit_audit",
+        "Compute bottom-up TreeRPO / TreePO branching credit assignment, zero-sum sibling advantages, and KV-prefix sharing savings over a rollout tree using Rust v0.4.0.",
+        {
+            "nodes": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "parent_id": {"type": "integer"},
+                        "reward": {"type": "number"},
+                        "is_leaf": {"type": "boolean"},
+                    },
+                },
+            },
+            "gamma": {"type": "number", "default": 1.0},
+            "normalize_std": {"type": "boolean", "default": False},
+            "leave_one_out": {"type": "boolean", "default": False},
+        },
+        ["nodes"],
+        read_only=True,
+    ),
 ]
 
 TOOL_READ_ONLY_MAP: dict[str, bool] = {
@@ -1836,6 +1874,58 @@ def _dispatch_studio_tool(
             False,
             "forward",
             f"GiGPO Turn Credit audit: {len(res.episodes)} episodes (anchors={res.anchor_group_count})",
+        )
+
+    if name == "studio_opd_preview":
+        from ..training.on_policy_distill import compute_hybrid_opd_advantages
+
+        s_lp = args.get("student_logprobs")
+        t_lp = args.get("teacher_logprobs")
+        if s_lp is None or t_lp is None:
+            raise ValueError("student_logprobs and teacher_logprobs are required")
+        opd_res = compute_hybrid_opd_advantages(
+            s_lp,
+            t_lp,
+            args.get("mask"),
+            rl_advantages=args.get("rl_advantages"),
+            opd_coef=float(args.get("opd_coef", 1.0)),
+            rl_coef=float(args.get("rl_coef", 1.0)),
+            adv_clip=float(args.get("adv_clip", 5.0)),
+            center_per_token=bool(args.get("center_per_token", False)),
+        )
+        opd_payload = {
+            "advantages": opd_res["advantages"].tolist(),
+            "reverse_kl_mean": round(float(opd_res["reverse_kl_mean"]), 6),
+            "mean_logprob_gap": round(float(opd_res["mean_logprob_gap"]), 6),
+            "clipped_fraction": round(float(opd_res["clipped_fraction"]), 6),
+            "active_tokens": int(opd_res["active_tokens"]),
+            "rust_accelerated": bool(opd_res["rust_accelerated"]),
+        }
+        return (
+            opd_payload,
+            False,
+            "forward",
+            f"OPD Reverse-KL preview: KL={opd_payload['reverse_kl_mean']:.4f} (tokens={opd_payload['active_tokens']})",
+        )
+
+    if name == "studio_tree_credit_audit":
+        from ..training.on_policy_distill import compute_tree_rpo_credits
+
+        raw_nodes = args.get("nodes")
+        if not isinstance(raw_nodes, list) or not raw_nodes:
+            raise ValueError("nodes must be a non-empty list of rollout tree nodes")
+        tree_res = compute_tree_rpo_credits(
+            raw_nodes,
+            gamma=float(args.get("gamma", 1.0)),
+            normalize_std=bool(args.get("normalize_std", False)),
+            leave_one_out=bool(args.get("leave_one_out", False)),
+        )
+        tree_payload = tree_res.to_dict()
+        return (
+            tree_payload,
+            False,
+            "forward",
+            f"TreeRPO audit: {tree_res.leaf_count} leaves, {tree_res.branch_point_count} forks",
         )
 
     raise KeyError(f"Unknown MCP tool: {name}")
