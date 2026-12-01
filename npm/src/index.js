@@ -396,6 +396,14 @@ export class WeightStudioClient {
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     return this._client.request(`/api/weight-studio/rl/trajectories${suffix}`, options);
   }
+
+  compileSandbox(body = {}, options) {
+    return this._client.request("/api/weight-studio/rl/compile-sandbox", {
+      method: "POST",
+      body,
+      ...options,
+    });
+  }
 }
 
 /** Typed JSON-RPC 2.0 client for the Streamable HTTP MCP endpoint. */

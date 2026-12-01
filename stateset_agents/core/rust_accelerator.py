@@ -353,6 +353,269 @@ def compute_ppo_surrogate(
     return cast(np.ndarray, np.minimum(unclipped, clipped))
 
 
+def compute_dr_grpo_advantages(rewards: np.ndarray) -> np.ndarray:
+    """Compute Dr. GRPO unscaled group-mean advantages (zero std division).
+
+    Uses Rayon-parallel Rust ``stateset_rl_core.compute_dr_grpo_advantages``
+    when available and falls back to NumPy with identical output.
+    """
+    arr = np.asarray(rewards, dtype=np.float64)
+    if arr.size == 0:
+        return cast(np.ndarray, np.array([], dtype=np.float64))
+    if arr.ndim == 1:
+        arr_2d = arr.reshape(1, -1)
+    else:
+        arr_2d = arr
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_dr_grpo_advantages"):
+        return cast(
+            np.ndarray,
+            np.asarray(_rust_core.compute_dr_grpo_advantages(arr_2d), dtype=np.float64),
+        )
+
+    if arr_2d.shape[1] <= 1:
+        return cast(np.ndarray, np.zeros(arr_2d.size, dtype=np.float64))
+    means = np.mean(arr_2d, axis=1, keepdims=True)
+    return cast(np.ndarray, (arr_2d - means).reshape(-1).astype(np.float64))
+
+
+def compute_cispo_surrogate(
+    ratios: np.ndarray,
+    advantages: np.ndarray,
+    logp_cur: np.ndarray,
+    is_cap: float = 5.0,
+) -> np.ndarray:
+    """Compute per-element CISPO surrogate loss: ``-min(ratio, is_cap) * adv * logp_cur``."""
+    r = np.asarray(ratios, dtype=np.float64)
+    a = np.asarray(advantages, dtype=np.float64)
+    lp = np.asarray(logp_cur, dtype=np.float64)
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_cispo_surrogate"):
+        return cast(
+            np.ndarray,
+            np.asarray(
+                _rust_core.compute_cispo_surrogate(r, a, lp, float(is_cap)),
+                dtype=np.float64,
+            ),
+        )
+
+    weight = np.minimum(r, float(is_cap))
+    return cast(np.ndarray, (-weight * a * lp).astype(np.float64))
+
+
+def compute_dr_cispo_batch_loss(
+    logp_cur: np.ndarray,
+    logp_old: np.ndarray,
+    advantages: np.ndarray,
+    mask: np.ndarray,
+    *,
+    is_cap: float = 5.0,
+    ratio_clamp: float = 20.0,
+    max_completion_length: int | None = None,
+) -> tuple[float, float, float]:
+    """Compute scalar Dr. GRPO + CISPO batch loss, clip fraction, and mean ratio."""
+    cur = np.asarray(logp_cur, dtype=np.float64)
+    old = np.asarray(logp_old, dtype=np.float64)
+    adv = np.asarray(advantages, dtype=np.float64).reshape(-1)
+    m = np.asarray(mask, dtype=np.float64)
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_dr_cispo_batch_loss"):
+        loss_v, clip_v, ratio_v = _rust_core.compute_dr_cispo_batch_loss(
+            cur,
+            old,
+            adv,
+            m,
+            float(is_cap),
+            float(ratio_clamp),
+            int(max_completion_length) if max_completion_length is not None else None,
+        )
+        return float(loss_v), float(clip_v), float(ratio_v)
+
+    if cur.size == 0:
+        return 0.0, 0.0, 1.0
+    diff = np.clip(cur - old, -float(ratio_clamp), float(ratio_clamp))
+    ratio = np.exp(diff)
+    weight = np.minimum(ratio, float(is_cap))
+    per_tok = -weight * adv[:, None] * cur
+    active = m > 0.0
+    loss_sum = float(np.sum(per_tok * np.where(active, m, 0.0)))
+    mask_sum = float(np.sum(np.where(active, m, 0.0)))
+    clipped_sum = float(np.sum(np.where(active & (ratio > float(is_cap)), m, 0.0)))
+    ratio_sum = float(np.sum(np.where(active, ratio * m, 0.0)))
+    if max_completion_length is not None and max_completion_length > 0:
+        denom = float(cur.shape[0] * int(max_completion_length))
+    else:
+        denom = max(mask_sum, 1.0)
+    safe_mask = max(mask_sum, 1.0)
+    return loss_sum / denom, clipped_sum / safe_mask, ratio_sum / safe_mask
+
+
+def score_hierarchical_rubric(
+    passed: list[bool],
+    issue_groups: list[str],
+    *,
+    criteria_weight: float = 0.50,
+    issue_group_weight: float = 0.35,
+    all_pass_bonus: float = 0.15,
+) -> dict[str, Any]:
+    """Score binary rubric verdicts across issue groups with enforced zero length penalty."""
+    if _RUST_AVAILABLE and hasattr(_rust_core, "score_hierarchical_rubric"):
+        return dict(
+            _rust_core.score_hierarchical_rubric(
+                [bool(p) for p in passed],
+                [str(g) for g in issue_groups],
+                float(criteria_weight),
+                float(issue_group_weight),
+                float(all_pass_bonus),
+            )
+        )
+
+    total = min(len(passed), len(issue_groups))
+    if total == 0:
+        return {
+            "reward": 0.0,
+            "criteria_passed": 0,
+            "criteria_total": 0,
+            "criteria_fraction": 0.0,
+            "issue_groups_passed": 0,
+            "issue_groups_total": 0,
+            "issue_group_fraction": 0.0,
+            "all_criteria_passed": False,
+            "all_pass_bonus_awarded": 0.0,
+            "length_penalty": 0.0,
+        }
+
+    c_pass = sum(1 for i in range(total) if passed[i])
+    c_frac = c_pass / total
+    grouped: dict[str, list[bool]] = {}
+    for i in range(total):
+        grouped.setdefault(str(issue_groups[i]), []).append(bool(passed[i]))
+    g_total = len(grouped)
+    g_pass = sum(1 for items in grouped.values() if all(items))
+    g_frac = g_pass / g_total
+    all_ok = c_pass == total
+    bonus = float(all_pass_bonus) if all_ok else 0.0
+    reward = (
+        float(criteria_weight) * c_frac + float(issue_group_weight) * g_frac + bonus
+    )
+    return {
+        "reward": round(float(reward), 6),
+        "criteria_passed": c_pass,
+        "criteria_total": total,
+        "criteria_fraction": round(float(c_frac), 6),
+        "issue_groups_passed": g_pass,
+        "issue_groups_total": g_total,
+        "issue_group_fraction": round(float(g_frac), 6),
+        "all_criteria_passed": all_ok,
+        "all_pass_bonus_awarded": round(float(bonus), 6),
+        "length_penalty": 0.0,
+    }
+
+
+def batch_score_hierarchical_rubrics(
+    batch_passed: list[list[bool]] | np.ndarray,
+    batch_issue_groups: list[list[str]] | list[str] | np.ndarray,
+    *,
+    criteria_weight: float = 0.50,
+    issue_group_weight: float = 0.35,
+    all_pass_bonus: float = 0.15,
+) -> np.ndarray:
+    """Batch-score multiple rubric verdict sequences (Rayon-parallel when Rust is installed).
+
+    Accepts either:
+    - Homogeneous zero-copy matrix form: ``batch_passed`` as 2D bool array ``[N, C]``
+      and ``batch_issue_groups`` as 1D group labels/IDs ``[C]`` (shared rubric), OR
+    - Ragged per-row lists: ``batch_passed: list[list[bool]]`` and
+      ``batch_issue_groups: list[list[str]]``.
+    """
+    is_shared_matrix = isinstance(batch_passed, np.ndarray) and batch_passed.ndim == 2
+    if is_shared_matrix:
+        mat = np.ascontiguousarray(batch_passed, dtype=np.bool_)
+        if isinstance(batch_issue_groups, np.ndarray) and np.issubdtype(
+            batch_issue_groups.dtype, np.integer
+        ):
+            gids = np.ascontiguousarray(batch_issue_groups, dtype=np.int64)
+        else:
+            label_map: dict[str, int] = {}
+            raw_labels = (
+                batch_issue_groups[0]
+                if isinstance(batch_issue_groups, list)
+                and batch_issue_groups
+                and isinstance(batch_issue_groups[0], list)
+                else batch_issue_groups
+            )
+            gids = np.array(
+                [label_map.setdefault(str(lbl), len(label_map)) for lbl in raw_labels],
+                dtype=np.int64,
+            )
+        if _RUST_AVAILABLE and hasattr(
+            _rust_core, "batch_score_hierarchical_rubrics_matrix"
+        ):
+            return cast(
+                np.ndarray,
+                np.asarray(
+                    _rust_core.batch_score_hierarchical_rubrics_matrix(
+                        mat,
+                        gids,
+                        float(criteria_weight),
+                        float(issue_group_weight),
+                        float(all_pass_bonus),
+                    ),
+                    dtype=np.float64,
+                ),
+            )
+        groups_str = [str(g) for g in gids.tolist()]
+        return cast(
+            np.ndarray,
+            np.array(
+                [
+                    score_hierarchical_rubric(
+                        row.tolist(),
+                        groups_str,
+                        criteria_weight=criteria_weight,
+                        issue_group_weight=issue_group_weight,
+                        all_pass_bonus=all_pass_bonus,
+                    )["reward"]
+                    for row in mat
+                ],
+                dtype=np.float64,
+            ),
+        )
+
+    passed_rows = cast(list[list[bool]], batch_passed)
+    group_rows = cast(list[list[str]], batch_issue_groups)
+    if _RUST_AVAILABLE and hasattr(_rust_core, "batch_score_hierarchical_rubrics"):
+        return cast(
+            np.ndarray,
+            np.asarray(
+                _rust_core.batch_score_hierarchical_rubrics(
+                    passed_rows,
+                    group_rows,
+                    float(criteria_weight),
+                    float(issue_group_weight),
+                    float(all_pass_bonus),
+                ),
+                dtype=np.float64,
+            ),
+        )
+    return cast(
+        np.ndarray,
+        np.array(
+            [
+                score_hierarchical_rubric(
+                    p,
+                    g,
+                    criteria_weight=criteria_weight,
+                    issue_group_weight=issue_group_weight,
+                    all_pass_bonus=all_pass_bonus,
+                )["reward"]
+                for p, g in zip(passed_rows, group_rows, strict=False)
+            ],
+            dtype=np.float64,
+        ),
+    )
+
+
 def compute_reward_statistics(rewards: list[float]) -> dict[str, float]:
     """Compute comprehensive reward statistics."""
     if _RUST_AVAILABLE:
@@ -411,6 +674,7 @@ class RunningRewardNormalizer:
 __all__ = [
     "is_rust_available",
     "compute_group_advantages",
+    "compute_dr_grpo_advantages",
     "compute_gae",
     "batch_compute_gae",
     "normalize_rewards",
@@ -418,6 +682,10 @@ __all__ = [
     "compute_gspo_importance_ratios",
     "apply_gspo_clipping",
     "compute_ppo_surrogate",
+    "compute_cispo_surrogate",
+    "compute_dr_cispo_batch_loss",
+    "score_hierarchical_rubric",
+    "batch_score_hierarchical_rubrics",
     "compute_reward_statistics",
     "RunningRewardNormalizer",
 ]

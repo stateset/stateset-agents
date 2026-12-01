@@ -288,7 +288,7 @@ def river_mcp_sandbox_factory(
     """Bridge any of StateSet's 6 enterprise verifiable sandboxes to River's RL engine.
 
     Supported domains match :class:`~stateset_agents.core.sandbox_pool.MultiDomainSandboxPool`:
-    ``commerce``, ``coding``, ``sql``, ``rest_api``, ``docker_code``, and ``web_agent``.
+    ``commerce``, ``coding``, ``sql``, ``rest_api``, ``docker_code``, ``web_agent``, and ``client_matter``.
     Each rollout trajectory gets its own isolated sandbox instance and reset state.
     """
     from stateset_agents.core.mcp_rl_env import (
@@ -361,6 +361,19 @@ def river_mcp_sandbox_factory(
                         tool_executor=dc.call_tool,
                         state_verifier=dc.verify,
                         max_turns=max_turns,
+                    )
+                if normalized == "client_matter":
+                    from stateset_agents.core.client_matter_sandbox import (
+                        ClientMatterSandbox,
+                        default_client_matter_tasks,
+                    )
+
+                    cm = ClientMatterSandbox(task=default_client_matter_tasks()[0])
+                    return MCPRLEnvironment(
+                        tool_executor=cm.call_tool,
+                        state_verifier=cm.verify,
+                        max_turns=max_turns,
+                        process_reward_weight=0.0,
                     )
                 wb = BrowserDOMSandbox()
                 return MCPRLEnvironment(

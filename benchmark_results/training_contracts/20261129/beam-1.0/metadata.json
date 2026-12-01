@@ -1,0 +1,52 @@
+[
+  {
+    "key": "beam-1.0",
+    "model_id": "reflection/Beam-1.0-501B-A23B",
+    "revision": "877a5d6973c6ae6a55335483002c06717662d23c",
+    "architecture": "BeamForCausalLM",
+    "model_type": "beam",
+    "attention_prefix": "model\\.layers",
+    "attention_targets": [
+      "q_proj",
+      "k_proj",
+      "v_proj",
+      "o_proj",
+      "gate_proj"
+    ],
+    "checkpoint_format": "bfloat16",
+    "checkpoint_bytes": 1002663700352,
+    "license": "apache-2.0",
+    "blockers": [],
+    "trust_remote_code": false,
+    "lora_regex": "model\\.layers\\.\\d+\\.(?:self_attn|linear_attn|attn)\\.(?:(?:indexer|forget_gate)\\.)?(?:q_proj|k_proj|v_proj|o_proj|gate_proj)",
+    "source": "https://huggingface.co/reflection/Beam-1.0-501B-A23B/tree/877a5d6973c6ae6a55335483002c06717662d23c",
+    "training_path_available": true,
+    "full_size_training_verified": false,
+    "multimodal_training_verified": false,
+    "optimizer_resume_supported": false,
+    "training_dtype": "bfloat16",
+    "memory_note": "Checkpoint bytes describe stored tensors, not training memory. Dequantized base weights, adapters, activations and sharding buffers must fit; active parameter counts do not determine capacity.",
+    "audit_date": "2026-11-29",
+    "config_sha256": "c5dcc35e5f0135faaf50f91cedde15f66a50859663b4f669b077b3bc75bb65fd",
+    "index_sha256": "b93dcaad5b69f74d3b448bd4150d63f6fad1361da57fd3a021b9eadd63366a6b",
+    "tokenizer_config_sha256": "541c6bd22dc51ed3315447ebce3ec5120841f06f849304d8e4ccd8933cec8f96",
+    "index_metadata": {
+      "total_size": 1002663700352
+    },
+    "index_tensor_count": 38366,
+    "index_shard_count": 188,
+    "representative_attention_modules": [
+      "model.layers.0.self_attn.q_proj",
+      "model.layers.0.self_attn.k_proj",
+      "model.layers.0.self_attn.v_proj",
+      "model.layers.0.self_attn.o_proj",
+      "model.layers.0.self_attn.gate_proj"
+    ],
+    "published_safetensors": {
+      "total": 501267612352
+    },
+    "quantization_config": null,
+    "chat_template_jinja_present": true,
+    "evidence_scope": "Pinned public HF API, config.json, model.safetensors.index.json, and tokenizer_config.json inspection only; no model weight shards downloaded or full-size GPU training executed."
+  }
+]

@@ -21,7 +21,14 @@ from stateset_agents.training.gspo_config import GSPOConfig
 
 # Families without a native transformers implementation (they ship custom
 # modelling code), so their curated presets opt in explicitly.
-_REMOTE_CODE_FAMILIES = ("moonshotai/Kimi-", "zai-org/GLM-5", "meta-models/Muse-")
+_REMOTE_CODE_FAMILIES = (
+    "moonshotai/Kimi-",
+    "zai-org/GLM-5.1",
+    "zai-org/GLM-5.2",
+    "meta-models/Muse-Glimmer-",
+    "XiaomiMiMo/MiMo-V2.6-",
+    "nvidia/NVIDIA-Nemotron-3.5-Super-VL",
+)
 
 
 def test_training_config_defaults_off_and_is_keyword_only():

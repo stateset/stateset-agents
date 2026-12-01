@@ -10,6 +10,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Literal
 
+from stateset_agents.core.frontier_models import FRONTIER_MODELS
+
 VerificationLevel = Literal[
     "unverified",
     "unit-tested",
@@ -36,6 +38,19 @@ class ModelProviderEvidence:
 
 
 MODEL_PROVIDER_EVIDENCE: tuple[ModelProviderEvidence, ...] = (
+    ModelProviderEvidence(
+        model="thinkingmachines/Inkling-2-Small",
+        provider="tinker",
+        level="unit-tested",
+        outcome="pass",
+        checked_at="2026-11-06",
+        evidence=(
+            "Offline integration with tinker 0.38.0 and tml-renderers 0.4.0 "
+            "verified assistant/tool loss masking, causal alignment, real SDK "
+            "Datum construction, and checkpoint handoff with RPC doubles. "
+            "See tests/unit/test_tinker_inkling2.py; no live training claim."
+        ),
+    ),
     ModelProviderEvidence(
         model="thinkingmachines/Inkling-Small",
         provider="tinker",
@@ -148,6 +163,22 @@ MODEL_PROVIDER_EVIDENCE: tuple[ModelProviderEvidence, ...] = (
         checked_at="2026-08-26",
         evidence="Required multi-GPU capacity was unavailable; no pod was rented.",
     ),
+)
+
+
+MODEL_PROVIDER_EVIDENCE += tuple(
+    ModelProviderEvidence(
+        model=spec.model_id,
+        provider="training",
+        level="unverified",
+        outcome="blocked" if spec.blockers else "not-run",
+        checked_at=spec.audit_date,
+        evidence=(
+            "Pinned public metadata/index audit; no released-weight GPU training. "
+            + " ".join(spec.blockers)
+        ),
+    )
+    for spec in FRONTIER_MODELS
 )
 
 

@@ -23,6 +23,7 @@ import asyncio
 import json
 from collections import deque
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
@@ -565,6 +566,20 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
         },
         [],
         read_only=True,
+    ),
+    _tool_spec(
+        "studio_compile_sandbox",
+        "Compile production agent traces (or built-in demo traces) into offline deterministic replay sandboxes, binary issue-group rubrics (length_penalty=0.0), anti-reward-hacking canary reports, and ClientMatterTask RL bundles.",
+        {
+            "traces": {"type": "array", "items": {"type": "object"}},
+            "demo": {"type": "boolean", "default": True},
+            "output_subdir": {"type": "string", "default": "compiled_sandboxes"},
+            "min_separation": {"type": "number", "default": 0.25},
+            "max_steps": {"type": "integer", "default": 12},
+            "require_canary_pass": {"type": "boolean", "default": True},
+        },
+        [],
+        read_only=False,
     ),
 ]
 
@@ -1416,6 +1431,27 @@ def _dispatch_studio_tool(
                             max_turns=6,
                         )
                     )
+            elif d == "client_matter":
+                specs.append(
+                    SandboxEpisodeSpec(
+                        "client_matter-ok",
+                        "client_matter",
+                        {"matter_id": "matter_acme_assignment"},
+                        max_turns=6,
+                    )
+                )
+                if include_failure_pairs:
+                    specs.append(
+                        SandboxEpisodeSpec(
+                            "client_matter-fail",
+                            "client_matter",
+                            {
+                                "matter_id": "matter_acme_assignment",
+                                "simulate_fail": True,
+                            },
+                            max_turns=6,
+                        )
+                    )
             else:
                 raise ValueError(f"Unsupported sandbox domain: {d!r}")
 
@@ -1495,6 +1531,26 @@ def _dispatch_studio_tool(
                 return ConversationTurn(
                     role="assistant", content="Submitted RMA-ORD-77701."
                 )
+            if dom == "client_matter":
+                if turn_idx == 0:
+                    return ConversationTurn(
+                        role="assistant",
+                        content='<tool_call>{"name": "list_matter_files", "arguments": {}}</tool_call>',
+                    )
+                if turn_idx == 1:
+                    return ConversationTurn(
+                        role="assistant",
+                        content='<tool_call>{"name": "read_document", "arguments": {"filename": "first_amendment_2024.txt"}}</tool_call>',
+                    )
+                if turn_idx == 2:
+                    return ConversationTurn(
+                        role="assistant",
+                        content='<tool_call>{"name": "draft_work_product", "arguments": {"content": "Master Lease Section 12.2 deems a merger an assignment requiring consent, but First Amendment Section 3 creates a Permitted Transfer carve-out eliminating prior consent because Vertex Automation Corp. ($62M) exceeds the $50M tangible net worth threshold. Acme must deliver written notice and certified financial statements at least 15 days prior to closing and pay the reduced $1,500 fee under First Amendment Section 4. Under Section 18.1, unauthorized closing triggers non-monetary default remedies with a 15 business days cure period after written notice; per Harborview counsel October 2026 email, deliver the notice package immediately."}}</tool_call>',
+                    )
+                return ConversationTurn(
+                    role="assistant",
+                    content='<tool_call>{"name": "signal_complete", "arguments": {"summary": "Lease assignment memo complete."}}</tool_call>',
+                )
             if turn_idx == 0:
                 return ConversationTurn(
                     role="assistant",
@@ -1523,6 +1579,48 @@ def _dispatch_studio_tool(
             False,
             "",
             f"Queried {len(rows)} verifiable RL trajectory(ies)",
+        )
+
+    if name == "studio_compile_sandbox":
+        from ..core.trace_sandbox_compiler import (
+            ProductionTraceRecord,
+            compile_traces_to_bundle,
+            demo_production_traces,
+        )
+
+        raw_traces = args.get("traces")
+        use_demo = bool(args.get("demo", not raw_traces))
+        subdir = str(args.get("output_subdir") or "compiled_sandboxes").strip()
+        if not subdir or ".." in Path(subdir).parts or Path(subdir).is_absolute():
+            raise ValueError(
+                "output_subdir must be a relative path without parent traversal."
+            )
+        out_dir = (
+            Path(rt.inspector.workspace_root).resolve()
+            / "outputs"
+            / "weight_studio_exports"
+            / subdir
+        )
+        if use_demo or not raw_traces:
+            records = demo_production_traces()
+        else:
+            records = [
+                ProductionTraceRecord.from_dict(r, default_id=f"trace_{i:04d}")
+                for i, r in enumerate(raw_traces, 1)
+                if isinstance(r, dict)
+            ]
+        report = compile_traces_to_bundle(
+            records,
+            out_dir,
+            min_separation=float(args.get("min_separation", 0.25)),
+            max_steps=max(2, min(64, int(args.get("max_steps", 12)))),
+            require_canary_pass=bool(args.get("require_canary_pass", True)),
+        )
+        return (
+            report.to_dict(),
+            True,
+            "forward",
+            f"Compiled {report.compiled_count} trace(s) into verifiable RL sandboxes",
         )
 
     raise KeyError(f"Unknown MCP tool: {name}")

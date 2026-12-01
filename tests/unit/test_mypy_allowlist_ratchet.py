@@ -12,10 +12,11 @@ from pathlib import Path
 
 MYPY_INI = Path(__file__).resolve().parents[2] / "mypy.ini"
 
-# Floor = all 409 packaged Python files (the whole package is gated). Raised
-# from 379 in v0.99.1 to lock in the new 3D Weight Studio, Open-Weight RL,
-# and River 0.11 serving/deployment modules.
-ALLOWLIST_FLOOR = 410
+# Floor = all 425 packaged Python files (the whole package is gated). Raised
+# from 410 in v1.1 to lock in the Controlled Multi-Model Frontier RL Stack,
+# Closed-Universe ClientMatterSandbox, HierarchicalRubricReward, Tinker RL,
+# and the Production Trace-to-Sandbox & Binary Rubric Compiler.
+ALLOWLIST_FLOOR = 425
 
 
 def _allowlisted_files() -> list[str]:

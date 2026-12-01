@@ -1,0 +1,536 @@
+"""Frontier model readiness and distributed text fine-tuning commands."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import typer
+
+from stateset_agents.cli import app
+from stateset_agents.core.frontier_models import FRONTIER_MODELS, get_frontier_model
+from stateset_agents.training.frontier_sft import (
+    FrontierSFTConfig,
+    describe_frontier_sft,
+    train_frontier_sft,
+)
+
+
+@app.command("frontier-models")
+def frontier_models(
+    model: str | None = typer.Option(
+        None, "--model", help="Preset key or official model ID"
+    ),
+) -> None:
+    """List pinned checkpoints, adapter targets and explicit training blockers."""
+    try:
+        models = (get_frontier_model(model),) if model else FRONTIER_MODELS
+        typer.echo(json.dumps([item.describe() for item in models], indent=2))
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+@app.command("frontier-sft")
+def frontier_sft(
+    model: str | None = typer.Option(
+        None, "--model", help="Preset key or official model ID"
+    ),
+    config: Path | None = typer.Option(None, "--config", help="SFT JSON configuration"),
+    train_data: Path | None = typer.Option(None, "--train-data"),
+    validation_data: Path | None = typer.Option(None, "--validation-data"),
+    output_dir: Path | None = typer.Option(None, "--output-dir"),
+    write_config: Path | None = typer.Option(None, "--write-config"),
+    check_data: bool = typer.Option(False, "--check-data"),
+    dry_run: bool = typer.Option(True, "--dry-run/--no-dry-run"),
+) -> None:
+    """Preview or train a pinned frontier checkpoint with distributed text LoRA."""
+    try:
+        values = json.loads(config.read_text(encoding="utf-8")) if config else {}
+        if not isinstance(values, dict):
+            raise ValueError("configuration must be a JSON object")
+        values.update(
+            {
+                name: str(value)
+                for name, value in (
+                    ("model", model),
+                    ("train_data", train_data),
+                    ("validation_data", validation_data),
+                    ("output_dir", output_dir),
+                )
+                if value is not None
+            }
+        )
+        settings = FrontierSFTConfig.model_validate(values)
+        if write_config:
+            write_config.parent.mkdir(parents=True, exist_ok=True)
+            write_config.write_text(
+                settings.model_dump_json(indent=2) + "\n", encoding="utf-8"
+            )
+            typer.echo(str(write_config))
+            return
+        report = (
+            describe_frontier_sft(settings, check_data=check_data)
+            if dry_run
+            else train_frontier_sft(settings)
+        )
+        typer.echo(json.dumps(report, indent=2))
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+@app.command("frontier-rl")
+def frontier_rl(
+    model: str | None = typer.Option(
+        None,
+        "--model",
+        help="Frontier RL model key, display name, or HF ID (omit or use --list to list all 5).",
+    ),
+    backend: str | None = typer.Option(
+        None,
+        "--backend",
+        help="Training backend override (distributed_fsdp_vllm, tinker, river, runpod).",
+    ),
+    objective: str = typer.Option(
+        "dr_cispo",
+        "--objective",
+        help="RL objective preset (dr_cispo, cispo, dr_grpo, gspo, dapo, grpo).",
+    ),
+    lora_rank: int = typer.Option(64, "--lora-rank", min=1, max=256),
+    lora_alpha: int = typer.Option(128, "--lora-alpha", min=1),
+    learning_rate: float = typer.Option(1e-4, "--learning-rate"),
+    group_size: int = typer.Option(8, "--group-size", min=2),
+    max_completion_length: int = typer.Option(4096, "--max-completion-length", min=1),
+    sandbox_domain: str = typer.Option("client_matter", "--sandbox-domain"),
+    write_config: Path | None = typer.Option(
+        None, "--write-config", help="Write validated RL preview JSON to a file."
+    ),
+    list_models: bool = typer.Option(
+        False, "--list", help="List all 5 audited frontier RL models and exit."
+    ),
+    execute: bool = typer.Option(
+        False,
+        "--execute",
+        help="Run live FrontierRLRunner rank-64 RL updates instead of previewing.",
+    ),
+    rounds: int = typer.Option(2, "--rounds", min=1),
+    update_epochs: int = typer.Option(
+        1,
+        "--update-epochs",
+        min=1,
+        help="Off-policy CISPO optimizer epochs per rollout group (default 1).",
+    ),
+    tasks_file: Path | None = typer.Option(
+        None,
+        "--tasks-file",
+        help="Optional JSON/JSONL file of custom closed-universe client matter tasks.",
+    ),
+    output_dir: Path = typer.Option(
+        Path("outputs/frontier_rl"),
+        "--output-dir",
+        help="Output directory for LoRA checkpoints and frontier_rl_metrics.json.",
+    ),
+    export_bundle: Path | None = typer.Option(
+        None,
+        "--export-bundle",
+        help="Export cluster FSDP2+vLLM or Tinker launch bundle (rl_config.json, launch.sh).",
+    ),
+    model_path: str | None = typer.Option(
+        None,
+        "--model-path",
+        help="Optional local or HF proxy model override when executing on single-GPU/Colab.",
+    ),
+    lora_regex: str | None = typer.Option(
+        None,
+        "--lora-regex",
+        help="Optional attention LoRA target regex override for proxy models.",
+    ),
+    judge_model: str | None = typer.Option(
+        None,
+        "--judge-model",
+        help="Optional live binary LLM judge model (e.g. claude-sonnet-4-6, gpt-4.1).",
+    ),
+    judge_base_url: str | None = typer.Option(
+        None,
+        "--judge-base-url",
+        help="Optional OpenAI-compatible judge base URL (e.g. http://localhost:8000/v1).",
+    ),
+    vllm_rollout_url: str | None = typer.Option(
+        None,
+        "--vllm-rollout-url",
+        help="Optional disaggregated vLLM OpenAI-compatible base URL for async rollouts.",
+    ),
+    vllm_sync_url: str | None = typer.Option(
+        None,
+        "--vllm-sync-url",
+        help="Optional disaggregated vLLM server URL for live per-round LoRA hot-swap sync.",
+    ),
+    resume_from: Path | None = typer.Option(
+        None,
+        "--resume-from",
+        help="Optional checkpoint directory (or output_dir with latest_checkpoint.json) to resume from.",
+    ),
+    checkpoint_every_round: bool = typer.Option(
+        False,
+        "--checkpoint-every-round/--no-checkpoint-every-round",
+        help="Persist pickle-free LoRA + AdamW safetensors checkpoints after each RL round.",
+    ),
+) -> None:
+    """Preview, export cluster launch bundles, or execute rank-64 Dr. GRPO + CISPO RL."""
+    from stateset_agents.core.client_matter_sandbox import load_client_matter_tasks
+    from stateset_agents.rewards.rubric_reward import create_llm_rubric_judge
+    from stateset_agents.training.frontier_rl import (
+        FRONTIER_RL_MODELS,
+        FrontierRLConfig,
+        FrontierRLRunner,
+        VLLMLoRASyncClient,
+        create_vllm_rollout_fn,
+        describe_frontier_rl,
+        export_frontier_rl_launch_bundle,
+    )
+
+    try:
+        if list_models or model is None:
+            typer.echo(
+                json.dumps(
+                    [spec.to_dict() for spec in FRONTIER_RL_MODELS.values()], indent=2
+                )
+            )
+            return
+        cfg = FrontierRLConfig(
+            model=model,
+            backend=backend,
+            objective=objective,
+            lora_rank=lora_rank,
+            lora_alpha=lora_alpha,
+            learning_rate=learning_rate,
+            rollout_group_size=group_size,
+            max_completion_length=max_completion_length,
+            sandbox_domain=sandbox_domain,
+        )
+        if export_bundle is not None:
+            bundle = export_frontier_rl_launch_bundle(
+                cfg,
+                export_bundle,
+                rounds=rounds,
+                update_epochs=update_epochs,
+                tasks_file=str(tasks_file) if tasks_file is not None else None,
+                judge_model=judge_model,
+                vllm_rollout_url=vllm_rollout_url,
+                vllm_sync_url=vllm_sync_url,
+                checkpoint_every_round=checkpoint_every_round or bool(vllm_sync_url),
+            )
+            typer.echo(json.dumps(bundle, indent=2))
+            return
+        if execute:
+            tasks = (
+                load_client_matter_tasks(tasks_file) if tasks_file is not None else None
+            )
+            judge = (
+                create_llm_rubric_judge(judge_model, base_url=judge_base_url)
+                if judge_model
+                else None
+            )
+            sync_client = VLLMLoRASyncClient(vllm_sync_url) if vllm_sync_url else None
+            base_served_model = model_path or cfg.spec.model_id
+            rollout_fn = (
+                create_vllm_rollout_fn(
+                    base_url=vllm_rollout_url,
+                    model=base_served_model,
+                    max_steps=cfg.max_steps,
+                    active_model_fn=(
+                        (lambda: sync_client.active_adapter or base_served_model)
+                        if sync_client is not None
+                        else None
+                    ),
+                )
+                if vllm_rollout_url
+                else None
+            )
+            runner = FrontierRLRunner(
+                cfg,
+                model_path_override=model_path,
+                lora_target_regex_override=lora_regex,
+                judge=judge,
+                rollout_fn=rollout_fn,
+                update_epochs=update_epochs,
+            )
+            result = runner.train_client_matters(
+                tasks,
+                rounds=rounds,
+                output_dir=output_dir,
+                resume_from=resume_from,
+                checkpoint_every_round=checkpoint_every_round,
+                vllm_sync_client=sync_client,
+            )
+            typer.echo(json.dumps(result.to_dict(), indent=2))
+            return
+        preview = describe_frontier_rl(cfg)
+        if write_config is not None:
+            write_config.parent.mkdir(parents=True, exist_ok=True)
+            write_config.write_text(
+                json.dumps(preview, indent=2) + "\n", encoding="utf-8"
+            )
+            typer.echo(str(write_config))
+            return
+        typer.echo(json.dumps(preview, indent=2))
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+@app.command("controlled-study")
+def controlled_study(
+    output_dir: Path | None = typer.Option(
+        None,
+        "--output-dir",
+        help="Optional directory to write study_manifest.json and appendix_training_config.md.",
+    ),
+    primary_backend: str = typer.Option(
+        "distributed_fsdp_vllm",
+        "--primary-backend",
+        help="Backend for Muse Spark Open, Nemotron 3.5 Super VL, Beam 1.0, and GLM-5.3.",
+    ),
+    pre_release_backend: str = typer.Option(
+        "tinker",
+        "--pre-release-backend",
+        help="Backend for Inkling 2 Small (supports fine-tuning prior to weight release).",
+    ),
+    lora_rank: int = typer.Option(64, "--lora-rank", min=1, max=256),
+    learning_rate: float = typer.Option(1e-4, "--learning-rate"),
+    group_size: int = typer.Option(8, "--group-size", min=2),
+    smoke: bool = typer.Option(
+        False,
+        "--smoke",
+        help="Run offline closed-universe ClientMatterSandbox Dr. GRPO smoke rollouts.",
+    ),
+    export_bundles: bool = typer.Option(
+        False,
+        "--export-bundles",
+        help="Also emit per-model cluster FSDP2+vLLM/Tinker launch bundles and run_all_5_models.sh inside --output-dir.",
+    ),
+    rounds: int = typer.Option(4, "--rounds", min=1),
+    update_epochs: int = typer.Option(2, "--update-epochs", min=1),
+    tasks_file: Path | None = typer.Option(
+        None,
+        "--tasks-file",
+        help="Optional custom JSON/JSONL closed-universe client matter tasks file.",
+    ),
+    judge_model: str | None = typer.Option(
+        None,
+        "--judge-model",
+        help="Shared binary LLM judge model for all 5 models (default: study config).",
+    ),
+    vllm_rollout_url: str | None = typer.Option(
+        None,
+        "--vllm-rollout-url",
+        help="Optional disaggregated vLLM rollout server URL for FSDP bundles.",
+    ),
+) -> None:
+    """Validate the 5-model controlled RL study controls and export its Appendix/cluster kit."""
+    from stateset_agents.core.client_matter_sandbox import load_client_matter_tasks
+    from stateset_agents.training.controlled_study import (
+        ControlledStudyConfig,
+        OptimizationStackConfig,
+        build_controlled_run_plans,
+        default_frontier_study_models,
+        export_study_bundle,
+        export_study_launch_bundles,
+        run_offline_sandbox_stack_smoke_sync,
+        validate_study_controls,
+    )
+
+    try:
+        custom_tasks = (
+            tuple(load_client_matter_tasks(tasks_file))
+            if tasks_file is not None
+            else None
+        )
+        cfg_kwargs: dict[str, object] = {
+            "models": default_frontier_study_models(
+                primary_training_backend=primary_backend,
+                pre_release_backend=pre_release_backend,
+            ),
+            "optimization": OptimizationStackConfig(
+                lora_rank=lora_rank,
+                lora_alpha=lora_rank * 2,
+                learning_rate=learning_rate,
+                rollout_group_size=group_size,
+            ),
+        }
+        if judge_model:
+            cfg_kwargs["judge_model"] = judge_model
+        if custom_tasks is not None:
+            cfg_kwargs["tasks"] = custom_tasks
+        cfg = ControlledStudyConfig(**cfg_kwargs)  # type: ignore[arg-type]
+        plans = build_controlled_run_plans(cfg)
+        controls = validate_study_controls(plans)
+        payload: dict[str, object] = {
+            "study_name": cfg.study_name,
+            "controls": controls,
+            "models": [p.model.to_dict() for p in plans],
+        }
+        if smoke:
+            payload["sandbox_smoke"] = run_offline_sandbox_stack_smoke_sync(cfg)
+        if export_bundles and output_dir is None:
+            raise ValueError("--export-bundles requires --output-dir")
+        if output_dir is not None:
+            if export_bundles:
+                payload["bundle"] = export_study_launch_bundles(
+                    output_dir,
+                    cfg,
+                    plans,
+                    rounds=rounds,
+                    update_epochs=update_epochs,
+                    tasks_file=str(tasks_file) if tasks_file is not None else None,
+                    judge_model=judge_model,
+                    vllm_rollout_url=vllm_rollout_url,
+                )
+            else:
+                payload["bundle"] = export_study_bundle(output_dir, cfg, plans)
+        typer.echo(json.dumps(payload, indent=2))
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+@app.command("tinker-rl")
+def tinker_rl(
+    base_model: str = typer.Option(
+        "thinkingmachines/Inkling-2-Small",
+        "--base-model",
+        help="Tinker base model ID (default: thinkingmachines/Inkling-2-Small).",
+    ),
+    lora_rank: int = typer.Option(64, "--lora-rank", min=1, max=256),
+    learning_rate: float = typer.Option(1e-4, "--learning-rate"),
+    group_size: int = typer.Option(8, "--group-size", min=2),
+    rounds: int = typer.Option(4, "--rounds", min=1),
+    max_tokens: int = typer.Option(1024, "--max-tokens", min=1),
+    max_steps: int = typer.Option(12, "--max-steps", min=1),
+    loss_fn: str = typer.Option(
+        "cispo", "--loss-fn", help="Tinker RL loss (cispo, importance_sampling, ppo)."
+    ),
+    output_dir: Path = typer.Option(
+        Path("outputs/tinker_rl"),
+        "--output-dir",
+        help="Directory for tinker_checkpoint.json and round metrics.",
+    ),
+    judge_model: str | None = typer.Option(
+        None,
+        "--judge-model",
+        help="Optional live binary LLM judge model (e.g. claude-sonnet-4-6, gpt-4.1).",
+    ),
+    judge_base_url: str | None = typer.Option(
+        None,
+        "--judge-base-url",
+        help="Optional OpenAI-compatible judge base URL (e.g. http://localhost:8000/v1).",
+    ),
+    dry_run: bool = typer.Option(
+        True,
+        "--dry-run/--no-dry-run",
+        help="Preview validated config (default) or execute live TinkerRLRunner.",
+    ),
+) -> None:
+    """Preview or execute online Tinker RL (Inkling 2 Small, r=64 CISPO + Dr. GRPO)."""
+    from stateset_agents.remote.tinker_rl import TinkerRLConfig, TinkerRLRunner
+    from stateset_agents.rewards.rubric_reward import create_llm_rubric_judge
+
+    try:
+        cfg = TinkerRLConfig(
+            base_model=base_model,
+            lora_rank=lora_rank,
+            learning_rate=learning_rate,
+            rollout_group_size=group_size,
+            rounds=rounds,
+            max_tokens=max_tokens,
+            max_steps=max_steps,
+            loss_fn=loss_fn,
+        )
+        if dry_run:
+            typer.echo(
+                json.dumps(
+                    {
+                        "dry_run": True,
+                        "provider": "tinker",
+                        "rollout_backend": "stateset_sandboxes",
+                        "judge_model": judge_model or "deterministic",
+                        "config": cfg.to_dict(),
+                        "loss_fn_config": cfg.loss_fn_config(),
+                    },
+                    indent=2,
+                )
+            )
+            return
+        judge = (
+            create_llm_rubric_judge(judge_model, base_url=judge_base_url)
+            if judge_model
+            else None
+        )
+        runner = TinkerRLRunner(cfg, judge=judge)
+        result = runner.train_client_matters(output_dir=output_dir)
+        typer.echo(json.dumps(result.to_dict(), indent=2))
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+@app.command("compile-sandbox")
+def compile_sandbox(
+    traces: Path | None = typer.Option(
+        None,
+        "--traces",
+        help="Path to production trace .json or .jsonl file (OpenAI chat or StateSet trace format).",
+    ),
+    demo: bool = typer.Option(
+        False,
+        "--demo",
+        help="Compile the 3 built-in multi-domain demo traces without an input file.",
+    ),
+    output_dir: Path = typer.Option(
+        Path("outputs/compiled_sandboxes"),
+        "--output-dir",
+        help="Output directory for compiled_tasks.jsonl, compiled_client_matters.jsonl, canary_report.json, and manifest.json.",
+    ),
+    min_separation: float = typer.Option(
+        0.25,
+        "--min-separation",
+        help="Minimum golden-vs-adversarial reward margin required for canary verification.",
+    ),
+    max_steps: int = typer.Option(
+        12,
+        "--max-steps",
+        help="Maximum confined tool steps per compiled replay episode.",
+    ),
+    include_failed: bool = typer.Option(
+        False,
+        "--include-failed/--skip-failed",
+        help="Include traces labeled passed=false (default skips failed traces).",
+    ),
+    require_canary_pass: bool = typer.Option(
+        True,
+        "--require-canary-pass/--allow-canary-warn",
+        help="Fail closed if any compiled rubric fails anti-reward-hacking canary separation.",
+    ),
+) -> None:
+    """Compile production agent traces into offline replay sandboxes, binary rubrics, and RL tasks."""
+    from stateset_agents.core.trace_sandbox_compiler import (
+        compile_traces_to_bundle,
+        demo_production_traces,
+        load_production_traces,
+    )
+
+    try:
+        if traces is None and not demo:
+            raise ValueError("Provide --traces <path.jsonl> or pass --demo.")
+        records = (
+            demo_production_traces()
+            if (demo and traces is None)
+            else load_production_traces(traces)  # type: ignore[arg-type]
+        )
+        report = compile_traces_to_bundle(
+            records,
+            output_dir,
+            min_separation=min_separation,
+            max_steps=max_steps,
+            include_failed_traces=include_failed,
+            require_canary_pass=require_canary_pass,
+        )
+        typer.echo(json.dumps(report.to_dict(), indent=2))
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from exc

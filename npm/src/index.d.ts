@@ -82,8 +82,8 @@ export interface RlControlRequest {
 
 export interface RlPlanRequest {
   model?: string;
-  algorithm?: "grpo" | "gspo" | "dapo" | "vapo" | "gepo" | "cispo";
-  cloud?: "local" | "runpod" | "modal" | "k8s" | "river" | "colab";
+  algorithm?: "grpo" | "gspo" | "dapo" | "vapo" | "gepo" | "cispo" | "dr_cispo" | "dr_grpo";
+  cloud?: "local" | "runpod" | "modal" | "k8s" | "river" | "colab" | "tinker";
   gpus?: number;
   chunked_loss_chunk_size?: number;
   live_vllm_endpoint?: string;
@@ -91,7 +91,9 @@ export interface RlPlanRequest {
 }
 
 export interface SandboxPoolRequest {
-  domains?: Array<"commerce" | "coding" | "sql" | "rest_api" | "docker_code" | "web_agent">;
+  domains?: Array<
+    "commerce" | "coding" | "sql" | "rest_api" | "docker_code" | "web_agent" | "client_matter"
+  >;
   include_failure_pairs?: boolean;
   max_concurrency?: number;
 }
@@ -127,6 +129,17 @@ export class WeightStudioClient {
   runSandboxPool<T = Record<string, unknown>>(body?: SandboxPoolRequest, options?: RequestOptions): Promise<T>;
   recordRlTrajectory<T = Record<string, unknown>>(body: Record<string, unknown>, options?: RequestOptions): Promise<T>;
   queryRlTrajectories<T = Record<string, unknown>>(params?: RlTrajectoryQueryParams, options?: RequestOptions): Promise<T>;
+  compileSandbox<T = Record<string, unknown>>(
+    body?: {
+      traces?: Array<Record<string, unknown>>;
+      demo?: boolean;
+      output_subdir?: string;
+      min_separation?: number;
+      max_steps?: number;
+      require_canary_pass?: boolean;
+    },
+    options?: RequestOptions,
+  ): Promise<T>;
 }
 
 export class McpHttpClient {

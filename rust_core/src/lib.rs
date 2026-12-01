@@ -20,7 +20,8 @@ pub use gae::*;
 pub use trajectory::*;
 pub use rewards::{
     normalize_with_running_stats, batch_normalize, exponential_moving_average,
-    shape_rewards, auto_scale_rewards, clip_rewards, RewardStatistics,
+    shape_rewards, auto_scale_rewards, clip_rewards, score_hierarchical_rubric_internal,
+    HierarchicalRubricScore, RewardStatistics,
 };
 
 // The PyO3 bindings below are only compiled when the `python` feature is
@@ -31,6 +32,7 @@ pub use rewards::{
 #[cfg(feature = "python")]
 mod python_bindings {
     use pyo3::prelude::*;
+    use pyo3::types::PyDict;
     use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, ToPyArray as _};
     use ndarray::Array1;
     use rayon::prelude::*;
@@ -190,6 +192,7 @@ fn normalize_rewards<'py>(
 
 /// Clip rewards to a specified range
 #[pyfunction]
+#[pyo3(name = "clip_rewards")]
 fn clip_rewards_py<'py>(
     py: Python<'py>,
     rewards: PyReadonlyArray1<'py, f64>,
@@ -350,10 +353,300 @@ fn compute_reward_statistics(rewards: Vec<f64>) -> PyResult<HashMap<String, f64>
     ]))
 }
 
+/// Compute Dr. GRPO unscaled group-mean advantages with zero per-group heap allocations.
+#[pyfunction]
+fn compute_dr_grpo_advantages<'py>(
+    py: Python<'py>,
+    rewards: PyReadonlyArray2<'py, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let arr = rewards.as_array();
+    let (num_groups, group_size) = arr.dim();
+    let total = num_groups * group_size;
+    let mut out = vec![0.0_f64; total];
+
+    if group_size <= 1 || total == 0 {
+        return Ok(Array1::from_vec(out).to_pyarray(py));
+    }
+
+    let inv_k = 1.0 / (group_size as f64);
+    if let Some(slice) = arr.as_slice() {
+        if total >= 65_536 {
+            out.par_chunks_exact_mut(group_size)
+                .zip(slice.par_chunks_exact(group_size))
+                .for_each(|(dst, src)| {
+                    let mean = src.iter().sum::<f64>() * inv_k;
+                    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                        *d = s - mean;
+                    }
+                });
+        } else {
+            for (dst, src) in out
+                .chunks_exact_mut(group_size)
+                .zip(slice.chunks_exact(group_size))
+            {
+                let mean = src.iter().sum::<f64>() * inv_k;
+                for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                    *d = s - mean;
+                }
+            }
+        }
+    } else {
+        for g in 0..num_groups {
+            let mut sum = 0.0;
+            for i in 0..group_size {
+                sum += arr[[g, i]];
+            }
+            let mean = sum * inv_k;
+            let base = g * group_size;
+            for i in 0..group_size {
+                out[base + i] = arr[[g, i]] - mean;
+            }
+        }
+    }
+
+    Ok(Array1::from_vec(out).to_pyarray(py))
+}
+
+/// Compute per-element CISPO surrogate policy loss: ``-min(ratio, is_cap) * adv * logp_cur``.
+#[pyfunction]
+#[pyo3(signature = (ratios, advantages, logp_cur, is_cap=5.0))]
+fn compute_cispo_surrogate<'py>(
+    py: Python<'py>,
+    ratios: PyReadonlyArray1<'py, f64>,
+    advantages: PyReadonlyArray1<'py, f64>,
+    logp_cur: PyReadonlyArray1<'py, f64>,
+    is_cap: f64,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let ratios = ratios.as_slice()?;
+    let advantages = advantages.as_slice()?;
+    let logp_cur = logp_cur.as_slice()?;
+
+    let losses: Vec<f64> = ratios
+        .par_iter()
+        .zip(advantages.par_iter())
+        .zip(logp_cur.par_iter())
+        .map(|((&r, &a), &lp)| -(r.min(is_cap)) * a * lp)
+        .collect();
+
+    Ok(Array1::from_vec(losses).to_pyarray(py))
+}
+
+/// Compute scalar Dr. GRPO + CISPO batch loss, clip fraction, and mean ratio over ``[B, T]``.
+#[pyfunction]
+#[pyo3(signature = (logp_cur, logp_old, advantages, mask, is_cap=5.0, ratio_clamp=20.0, max_completion_length=None))]
+#[allow(clippy::too_many_arguments)]
+fn compute_dr_cispo_batch_loss<'py>(
+    logp_cur: PyReadonlyArray2<'py, f64>,
+    logp_old: PyReadonlyArray2<'py, f64>,
+    advantages: PyReadonlyArray1<'py, f64>,
+    mask: PyReadonlyArray2<'py, f64>,
+    is_cap: f64,
+    ratio_clamp: f64,
+    max_completion_length: Option<usize>,
+) -> PyResult<(f64, f64, f64)> {
+    let cur = logp_cur.as_array();
+    let old = logp_old.as_array();
+    let adv = advantages.as_slice()?;
+    let m = mask.as_array();
+    let (batch_size, seq_len) = cur.dim();
+
+    if old.dim() != (batch_size, seq_len) || m.dim() != (batch_size, seq_len) || adv.len() != batch_size {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "Shape mismatch between logp_cur, logp_old, mask, and advantages",
+        ));
+    }
+
+    let row_stats: Vec<(f64, f64, f64, f64)> = (0..batch_size)
+        .into_par_iter()
+        .map(|b| {
+            let a = adv[b];
+            let mut l_sum = 0.0;
+            let mut m_sum = 0.0;
+            let mut c_sum = 0.0;
+            let mut r_sum = 0.0;
+            for t in 0..seq_len {
+                let w_m = m[[b, t]];
+                if w_m <= 0.0 {
+                    continue;
+                }
+                let diff = (cur[[b, t]] - old[[b, t]]).clamp(-ratio_clamp, ratio_clamp);
+                let ratio = diff.exp();
+                let weight = ratio.min(is_cap);
+                l_sum += (-weight * a * cur[[b, t]]) * w_m;
+                m_sum += w_m;
+                if ratio > is_cap {
+                    c_sum += w_m;
+                }
+                r_sum += ratio * w_m;
+            }
+            (l_sum, m_sum, c_sum, r_sum)
+        })
+        .collect();
+
+    let mut loss_sum = 0.0;
+    let mut mask_sum = 0.0;
+    let mut clipped_sum = 0.0;
+    let mut ratio_sum = 0.0;
+    for (ls, ms, cs, rs) in row_stats {
+        loss_sum += ls;
+        mask_sum += ms;
+        clipped_sum += cs;
+        ratio_sum += rs;
+    }
+
+    let denom = match max_completion_length {
+        Some(max_len) if max_len > 0 => (batch_size * max_len) as f64,
+        _ => mask_sum.max(1.0),
+    };
+    let safe_mask = mask_sum.max(1.0);
+    Ok((loss_sum / denom, clipped_sum / safe_mask, ratio_sum / safe_mask))
+}
+
+/// Score binary rubric verdicts grouped by issue group (enforces ``length_penalty == 0.0``).
+#[pyfunction]
+#[pyo3(signature = (passed, issue_groups, criteria_weight=0.50, issue_group_weight=0.35, all_pass_bonus=0.15))]
+fn score_hierarchical_rubric<'py>(
+    py: Python<'py>,
+    passed: Vec<bool>,
+    issue_groups: Vec<String>,
+    criteria_weight: f64,
+    issue_group_weight: f64,
+    all_pass_bonus: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let group_refs: Vec<&str> = issue_groups.iter().map(|s| s.as_str()).collect();
+    let score = rewards::score_hierarchical_rubric_internal(
+        &passed,
+        &group_refs,
+        criteria_weight,
+        issue_group_weight,
+        all_pass_bonus,
+    );
+    let out = PyDict::new(py);
+    out.set_item("reward", score.reward)?;
+    out.set_item("criteria_passed", score.criteria_passed)?;
+    out.set_item("criteria_total", score.criteria_total)?;
+    out.set_item("criteria_fraction", score.criteria_fraction)?;
+    out.set_item("issue_groups_passed", score.issue_groups_passed)?;
+    out.set_item("issue_groups_total", score.issue_groups_total)?;
+    out.set_item("issue_group_fraction", score.issue_group_fraction)?;
+    out.set_item("all_criteria_passed", score.all_criteria_passed)?;
+    out.set_item("all_pass_bonus_awarded", score.all_pass_bonus_awarded)?;
+    out.set_item("length_penalty", score.length_penalty)?;
+    Ok(out)
+}
+
+/// Score a batch of binary rubric verdict matrices with integer group IDs (zero-copy NumPy fast path).
+#[pyfunction]
+#[pyo3(signature = (passed_matrix, group_ids, criteria_weight=0.50, issue_group_weight=0.35, all_pass_bonus=0.15))]
+fn batch_score_hierarchical_rubrics_matrix<'py>(
+    py: Python<'py>,
+    passed_matrix: PyReadonlyArray2<'py, bool>,
+    group_ids: PyReadonlyArray1<'py, i64>,
+    criteria_weight: f64,
+    issue_group_weight: f64,
+    all_pass_bonus: f64,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let mat = passed_matrix.as_array();
+    let gids = group_ids.as_slice()?;
+    let (num_rows, num_cols) = mat.dim();
+    let cols = num_cols.min(gids.len());
+    if num_rows == 0 || cols == 0 {
+        return Ok(Array1::from_vec(vec![0.0; num_rows]).to_pyarray(py));
+    }
+
+    // Compact group IDs into dense 0..num_groups indices once for the entire batch
+    let mut unique_gids: Vec<i64> = Vec::with_capacity(8);
+    let mut col_to_grp: Vec<usize> = Vec::with_capacity(cols);
+    for &gid in &gids[..cols] {
+        if let Some(pos) = unique_gids.iter().position(|&x| x == gid) {
+            col_to_grp.push(pos);
+        } else {
+            col_to_grp.push(unique_gids.len());
+            unique_gids.push(gid);
+        }
+    }
+    let num_groups = unique_gids.len();
+    let mut grp_totals = vec![0usize; num_groups];
+    for &g in &col_to_grp {
+        grp_totals[g] += 1;
+    }
+
+    let inv_cols = 1.0 / (cols as f64);
+    let inv_groups = 1.0 / (num_groups as f64);
+    let slice_opt = mat.as_slice();
+
+    let rewards: Vec<f64> = (0..num_rows)
+        .into_par_iter()
+        .map(|row| {
+            let mut c_pass = 0usize;
+            let mut g_pass = vec![0usize; num_groups];
+            if let Some(s) = slice_opt {
+                let offset = row * num_cols;
+                for c in 0..cols {
+                    if s[offset + c] {
+                        c_pass += 1;
+                        g_pass[col_to_grp[c]] += 1;
+                    }
+                }
+            } else {
+                for c in 0..cols {
+                    if mat[[row, c]] {
+                        c_pass += 1;
+                        g_pass[col_to_grp[c]] += 1;
+                    }
+                }
+            }
+            let full_groups = g_pass
+                .iter()
+                .zip(grp_totals.iter())
+                .filter(|&(&p, &t)| p == t && t > 0)
+                .count();
+            let bonus = if c_pass == cols { all_pass_bonus } else { 0.0 };
+            let r = criteria_weight * (c_pass as f64 * inv_cols)
+                + issue_group_weight * (full_groups as f64 * inv_groups)
+                + bonus;
+            (r * 1_000_000.0).round() / 1_000_000.0
+        })
+        .collect();
+
+    Ok(Array1::from_vec(rewards).to_pyarray(py))
+}
+
+/// Score a batch of binary rubric verdict sequences in parallel via Rayon.
+#[pyfunction]
+#[pyo3(signature = (batch_passed, batch_issue_groups, criteria_weight=0.50, issue_group_weight=0.35, all_pass_bonus=0.15))]
+fn batch_score_hierarchical_rubrics<'py>(
+    py: Python<'py>,
+    batch_passed: Vec<Vec<bool>>,
+    batch_issue_groups: Vec<Vec<String>>,
+    criteria_weight: f64,
+    issue_group_weight: f64,
+    all_pass_bonus: f64,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let rewards: Vec<f64> = batch_passed
+        .par_iter()
+        .zip(batch_issue_groups.par_iter())
+        .map(|(p, g)| {
+            let refs: Vec<&str> = g.iter().map(|s| s.as_str()).collect();
+            rewards::score_hierarchical_rubric_internal(
+                p,
+                &refs,
+                criteria_weight,
+                issue_group_weight,
+                all_pass_bonus,
+            )
+            .reward
+        })
+        .collect();
+
+    Ok(Array1::from_vec(rewards).to_pyarray(py))
+}
+
 /// Python module definition
 #[pymodule]
 fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_group_advantages, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_dr_grpo_advantages, m)?)?;
     m.add_function(wrap_pyfunction!(compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(batch_compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(normalize_rewards, m)?)?;
@@ -361,6 +654,11 @@ fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_gspo_importance_ratios, m)?)?;
     m.add_function(wrap_pyfunction!(apply_gspo_clipping, m)?)?;
     m.add_function(wrap_pyfunction!(compute_ppo_surrogate, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_cispo_surrogate, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_dr_cispo_batch_loss, m)?)?;
+    m.add_function(wrap_pyfunction!(score_hierarchical_rubric, m)?)?;
+    m.add_function(wrap_pyfunction!(batch_score_hierarchical_rubrics, m)?)?;
+    m.add_function(wrap_pyfunction!(batch_score_hierarchical_rubrics_matrix, m)?)?;
     m.add_function(wrap_pyfunction!(compute_reward_statistics, m)?)?;
 
     // Add version info
