@@ -2011,3 +2011,13 @@ Compile production agent traces (`.json` / `.jsonl` in OpenAI chat or StateSet t
 stateset-agents compile-sandbox --demo --output-dir outputs/compiled_sandboxes
 stateset-agents compile-sandbox --traces prod_traces.jsonl --output-dir outputs/prod_rl --min-separation 0.30
 ```
+
+### `stateset-agents benchmark-rl`
+
+Run a controlled, deterministic multi-algorithm RL benchmark comparing `dr_cispo`, `gspo`, `dapo`, `grpo`, `cispo`, and `dr_grpo` from identical initial weights on compiled verifiable agent sandboxes (`length_penalty = 0.0`, anti-reward-hacking canary proofs), complete with Rust v0.3.0 Kish ESS / Schulman k3 KL stability diagnostics, a guarded-vs-unguarded poisoned stale-batch stress test, native Rust kernel speedups, and SHA-256 attested `scorecard.json` + `scorecard.md` outputs.
+
+```bash
+stateset-agents benchmark-rl --objectives dr_cispo,gspo,dapo,grpo --rounds 3 --output-dir outputs/rl_benchmark
+stateset-agents benchmark-rl --objectives dr_cispo,gspo --rounds 2 --markdown
+stateset-agents benchmark-rl --traces prod_traces.jsonl --output-dir outputs/prod_benchmark
+```

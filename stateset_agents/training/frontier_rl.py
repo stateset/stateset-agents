@@ -986,10 +986,17 @@ class FrontierRLRunner:
                 objective=obj,
             )
             loss = pl_res.loss
-            clip_frac = float(pl_res.metrics.get("clip_frac", 0.0))
+            clip_frac = float(
+                pl_res.metrics.get(
+                    "clip_fraction", pl_res.metrics.get("clip_frac", 0.0)
+                )
+            )
             mean_ratio = float(pl_res.metrics.get("ratio_mean", 1.0))
             pg_loss_val = float(
-                pl_res.metrics.get("pg_loss", float(pl_res.loss.detach().item()))
+                pl_res.metrics.get(
+                    "policy_loss",
+                    pl_res.metrics.get("pg_loss", float(pl_res.loss.detach().item())),
+                )
             )
             kernel_backend = "torch_full_logits"
             with torch.no_grad():

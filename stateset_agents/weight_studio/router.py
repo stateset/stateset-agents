@@ -74,6 +74,7 @@ class StudioRuntime:
         self.rl_telemetry: list[dict[str, Any]] = []
         self.last_compiled_sandbox: dict[str, Any] | None = None
         self.last_rust_benchmark: dict[str, Any] | None = None
+        self.last_rl_benchmark: dict[str, Any] | None = None
         self.rl_control_state: dict[str, Any] = {
             "status": "running",
             "last_action": "resume",
@@ -1611,6 +1612,68 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
             payload=verdict,
         )
         return verdict
+
+    @api.post("/rl/benchmark")
+    async def post_rl_benchmark(request: Request) -> dict[str, Any]:
+        from ..evaluation.rl_benchmark import RLBenchmarkConfig, run_rl_benchmark
+
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+
+        raw_objs = body.get("objectives")
+        if isinstance(raw_objs, str):
+            objectives = tuple(
+                o.strip().lower() for o in raw_objs.split(",") if o.strip()
+            )
+        elif isinstance(raw_objs, list):
+            objectives = tuple(
+                str(o).strip().lower() for o in raw_objs if str(o).strip()
+            )
+        else:
+            objectives = ("dr_cispo", "gspo", "dapo", "grpo")
+
+        try:
+            cfg = RLBenchmarkConfig(
+                objectives=objectives,
+                rounds=max(1, min(10, int(body.get("rounds", 2)))),
+                group_size=max(2, min(16, int(body.get("group_size", 4)))),
+                seed=int(body.get("seed", 42)),
+                rollout_health_guard=bool(body.get("rollout_health_guard", True)),
+                include_poisoned_stress_test=bool(
+                    body.get("include_poisoned_stress_test", True)
+                ),
+                include_rust_kernel_bench=bool(
+                    body.get("include_rust_kernel_bench", True)
+                ),
+                rust_bench_repeats=max(
+                    1, min(5, int(body.get("rust_bench_repeats", 2)))
+                ),
+            )
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt = _rt()
+        scorecard = await asyncio.to_thread(run_rl_benchmark, cfg)
+        payload = scorecard.to_dict()
+        payload["markdown"] = scorecard.render_markdown()
+        rt.last_rl_benchmark = payload
+        rt.events.publish(
+            "rl_benchmark",
+            source="studio_api",
+            tool="studio_rl_benchmark",
+            summary=(
+                f"RL Benchmark complete: {len(scorecard.objectives)} objectives · "
+                f"top={scorecard.top_objective} · sha={scorecard.metrics_sha256[:8]}"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
 
     @api.get("/rl/control")
     async def get_rl_control() -> dict[str, Any]:
