@@ -153,9 +153,24 @@ def test_benchmark_rl_cli_and_weight_studio_rest_endpoint(tmp_path: Path) -> Non
     )
     assert r_bad.exit_code != 0
 
-    # 3. Weight Studio REST POST /api/weight-studio/rl/benchmark
+    # 3. Weight Studio REST GET/POST /api/weight-studio/rl/benchmark + HTML DOM
     studio_app = create_studio_app(tmp_path)
     client = TestClient(studio_app)
+
+    r_html = client.get("/studio")
+    assert r_html.status_code == 200
+    for dom_id in (
+        "btn-rl-benchmark",
+        "rl-benchmark-drawer",
+        "rl-benchmark-top",
+        "rl-benchmark-scorecard",
+    ):
+        assert dom_id in r_html.text
+
+    r_get_empty = client.get("/api/weight-studio/rl/benchmark")
+    assert r_get_empty.status_code == 200
+    assert r_get_empty.json() == {"available": False, "scorecard": None}
+
     r_rest = client.post(
         "/api/weight-studio/rl/benchmark",
         json={
@@ -171,8 +186,52 @@ def test_benchmark_rl_cli_and_weight_studio_rest_endpoint(tmp_path: Path) -> Non
     assert "markdown" in rest_payload
     assert rest_payload["poisoned_guard_stress"]["weights_protected"] is True
 
+    r_get_cached = client.get("/api/weight-studio/rl/benchmark")
+    assert r_get_cached.status_code == 200
+    cached = r_get_cached.json()
+    assert cached["available"] is True
+    assert cached["scorecard"]["metrics_sha256"] == rest_payload["metrics_sha256"]
+
     r_rest_bad = client.post(
         "/api/weight-studio/rl/benchmark",
         json={"objectives": ["does_not_exist"]},
     )
     assert r_rest_bad.status_code == 400
+
+    # 4. Streamable HTTP MCP tools/call for studio_rl_benchmark
+    r_mcp = client.post(
+        "/api/weight-studio/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "studio_rl_benchmark",
+                "arguments": {
+                    "objectives": ["dr_cispo", "gspo"],
+                    "rounds": 1,
+                    "group_size": 2,
+                    "include_rust_kernel_bench": False,
+                },
+            },
+        },
+    )
+    assert r_mcp.status_code == 200, r_mcp.text
+    mcp_body = r_mcp.json()
+    assert "result" in mcp_body and not mcp_body["result"].get("isError")
+    mcp_sc = json.loads(mcp_body["result"]["content"][0]["text"])
+    assert len(mcp_sc["objectives"]) == 2
+    assert mcp_sc["poisoned_guard_stress"]["weights_protected"] is True
+
+    # 5. Stdio MCP tool parity (studio_rl_benchmark)
+    from stateset_agents import mcp_server
+
+    stdio_sc = mcp_server.studio_rl_benchmark(
+        objectives=["dr_cispo", "dapo"],
+        rounds=1,
+        group_size=2,
+        include_rust_kernel_bench=False,
+    )
+    assert isinstance(stdio_sc, dict)
+    assert len(stdio_sc["objectives"]) == 2
+    assert stdio_sc["poisoned_guard_stress"]["weights_protected"] is True

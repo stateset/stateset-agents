@@ -1689,6 +1689,53 @@ def studio_assess_rollout_health(
         return _studio_err(exc, rt)
 
 
+def studio_rl_benchmark(
+    objectives: list[str] | str | None = None,
+    rounds: int = 2,
+    group_size: int = 4,
+    seed: int = 42,
+    rollout_health_guard: bool = True,
+    include_poisoned_stress_test: bool = True,
+    include_rust_kernel_bench: bool = True,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Run a controlled multi-algorithm RL benchmark scorecard (dr_cispo vs gspo vs dapo vs grpo)."""
+    rt = None
+    try:
+        from stateset_agents.evaluation.rl_benchmark import (
+            RLBenchmarkConfig,
+            run_rl_benchmark,
+        )
+
+        rt = _get_mcp_studio_runtime(workspace)
+        if isinstance(objectives, str):
+            parsed = tuple(
+                o.strip().lower() for o in objectives.split(",") if o.strip()
+            )
+        elif isinstance(objectives, list):
+            parsed = tuple(str(o).strip().lower() for o in objectives if str(o).strip())
+        else:
+            parsed = ("dr_cispo", "gspo", "dapo", "grpo")
+
+        cfg = RLBenchmarkConfig(
+            objectives=parsed,
+            rounds=max(1, min(10, int(rounds))),
+            group_size=max(2, min(16, int(group_size))),
+            seed=int(seed),
+            rollout_health_guard=bool(rollout_health_guard),
+            include_poisoned_stress_test=bool(include_poisoned_stress_test),
+            include_rust_kernel_bench=bool(include_rust_kernel_bench),
+            rust_bench_repeats=2,
+        )
+        scorecard = run_rl_benchmark(cfg)
+        payload = scorecard.to_dict()
+        payload["markdown"] = scorecard.render_markdown()
+        rt.last_rl_benchmark = payload
+        return payload
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
 # ---------------------------------------------------------------------------
 # Live MCP Resources (stateset://studio/*)
 # ---------------------------------------------------------------------------
@@ -2032,6 +2079,7 @@ def create_server(*, workspace: str | Path | None = None) -> Any:
     mcp.tool(annotations=mut)(studio_compile_sandbox)
     mcp.tool(annotations=ro)(studio_rust_bench)
     mcp.tool(annotations=ro)(studio_assess_rollout_health)
+    mcp.tool(annotations=ro)(studio_rl_benchmark)
 
     # Live MCP Resources (8)
     mcp.resource(

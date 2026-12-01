@@ -614,6 +614,66 @@ export function initAutopilotAndMcpPanel({
     }
   };
 
+  const renderRlBenchmarkScorecard = (sc, openDrawer = false) => {
+    const topEl = $('rl-benchmark-top');
+    const bodyEl = $('rl-benchmark-scorecard');
+    const drawer = $('rl-benchmark-drawer');
+    if (!sc || !Array.isArray(sc.objectives)) return;
+    const topName = String(sc.top_objective || sc.objectives[0]?.objective || 'DONE').toUpperCase();
+    const sha = String(sc.metrics_sha256 || '').slice(0, 8);
+    if (topEl) topEl.textContent = sha ? `${topName} · ${sha}` : topName;
+    if (openDrawer && drawer) drawer.open = true;
+    if (!bodyEl) return;
+    bodyEl.textContent = '';
+
+    sc.objectives.forEach((row, idx) => {
+      const card = document.createElement('div');
+      card.style.cssText =
+        'padding:5px 6px;border-radius:5px;background:rgba(15,23,42,0.45);margin-bottom:4px;font-size:11px;';
+      const hdr = document.createElement('div');
+      hdr.className = 'mono';
+      const rank = idx === 0 ? '🏆' : `#${idx + 1}`;
+      hdr.textContent = `${rank} ${String(row.objective || '').toUpperCase()} · Stability ${Number(row.stability_score ?? 0).toFixed(1)}/100`;
+      card.appendChild(hdr);
+
+      const meta = document.createElement('div');
+      meta.className = 'mono';
+      meta.style.cssText = 'opacity:0.82;font-size:10px;margin-top:2px;';
+      meta.textContent =
+        `ESS ${Number(row.mean_ess_ratio ?? 1).toFixed(2)} · ` +
+        `KL ${Number(row.mean_kl_k3 ?? 0).toFixed(4)} · ` +
+        `Clip ${Number(row.mean_clip_fraction ?? 0).toFixed(3)} · ` +
+        `${String(row.worst_health_action || 'CONTINUE')}`;
+      card.appendChild(meta);
+      bodyEl.appendChild(card);
+    });
+
+    if (sc.poisoned_guard_stress) {
+      const ps = sc.poisoned_guard_stress;
+      const stressCard = document.createElement('div');
+      stressCard.style.cssText =
+        'padding:5px 6px;border-radius:5px;background:rgba(16,185,129,0.14);margin-top:4px;font-size:10px;';
+      stressCard.className = 'mono';
+      const status = ps.weights_protected ? '🛡️ PROTECTED' : '⚠️ UNPROTECTED';
+      stressCard.textContent =
+        `${status} (${ps.guarded_health_action || 'ROLLBACK'}) · ` +
+        `guarded Δ=${Number(ps.guarded_parameter_l2_delta ?? 0).toFixed(4)} vs ` +
+        `unguarded Δ=${Number(ps.unguarded_parameter_l2_delta ?? 0).toFixed(4)}`;
+      bodyEl.appendChild(stressCard);
+    }
+  };
+
+  const loadRlBenchmark = async () => {
+    try {
+      const res = await apiGet('/rl/benchmark');
+      if (res && res.available && res.scorecard) {
+        renderRlBenchmarkScorecard(res.scorecard, false);
+      }
+    } catch (_err) {
+      // Ignore if endpoint unavailable
+    }
+  };
+
   const loadRlTelemetry = async (runName = '') => {
     try {
       const qs = runName ? `&run_name=${encodeURIComponent(runName)}` : '';
@@ -705,6 +765,7 @@ export function initAutopilotAndMcpPanel({
   loadRlTelemetry();
   loadRlTrajectories();
   loadCompiledSandbox();
+  loadRlBenchmark();
 
   $('rl-run-select')?.addEventListener('change', (e) => {
     loadRlTelemetry(e.target.value || '');
@@ -839,6 +900,38 @@ export function initAutopilotAndMcpPanel({
     } catch (err) {
       if (out) out.textContent = err.message;
       showToast(`Rust bench error: ${err.message}`, 3200);
+    }
+  });
+
+  $('btn-rl-benchmark')?.addEventListener('click', async () => {
+    const btn = $('btn-rl-benchmark');
+    const topEl = $('rl-benchmark-top');
+    const bodyEl = $('rl-benchmark-scorecard');
+    const drawer = $('rl-benchmark-drawer');
+    if (btn) btn.disabled = true;
+    if (topEl) topEl.textContent = 'RUNNING…';
+    if (drawer) drawer.open = true;
+    if (bodyEl) bodyEl.textContent = 'Running controlled Dr. CISPO vs GSPO vs DAPO vs GRPO benchmark…';
+    try {
+      const sc = await apiPost('/rl/benchmark', {
+        objectives: ['dr_cispo', 'gspo', 'dapo', 'grpo'],
+        rounds: 1,
+        group_size: 2,
+        include_poisoned_stress_test: true,
+        include_rust_kernel_bench: false,
+      });
+      renderRlBenchmarkScorecard(sc, true);
+      renderer.triggerPulse('forward');
+      showToast(
+        `🏆 RL Benchmark: top=${String(sc.top_objective || '').toUpperCase()} (sha:${String(sc.metrics_sha256 || '').slice(0, 8)})`,
+        2800
+      );
+    } catch (err) {
+      if (topEl) topEl.textContent = 'ERR';
+      if (bodyEl) bodyEl.textContent = err.message;
+      showToast(`RL benchmark error: ${err.message}`, 3400);
+    } finally {
+      if (btn) btn.disabled = false;
     }
   });
 
@@ -1025,6 +1118,9 @@ export function initAutopilotAndMcpPanel({
         }
         if (ev.type === 'rl_rollout_health' && ev.payload) {
           renderRolloutHealth(ev.payload);
+        }
+        if (ev.type === 'rl_benchmark' && ev.payload) {
+          renderRlBenchmarkScorecard(ev.payload, true);
         }
         if (ev.pulse) renderer.triggerPulse(ev.pulse);
         if (ev.summary) showToast(`🤖 MCP Agent: ${ev.summary}`, 2600);

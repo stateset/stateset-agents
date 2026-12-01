@@ -607,6 +607,21 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
         ["logp_cur", "logp_old"],
         read_only=True,
     ),
+    _tool_spec(
+        "studio_rl_benchmark",
+        "Run a controlled multi-algorithm RL benchmark scorecard comparing dr_cispo, gspo, dapo, grpo, cispo, and dr_grpo from identical initial weights on compiled verifiable sandboxes with Rust v0.3.0 ESS/KL stability scoring and poisoned stale-batch stress testing.",
+        {
+            "objectives": {"type": "array", "items": {"type": "string"}},
+            "rounds": {"type": "integer", "default": 2},
+            "group_size": {"type": "integer", "default": 4},
+            "seed": {"type": "integer", "default": 42},
+            "rollout_health_guard": {"type": "boolean", "default": True},
+            "include_poisoned_stress_test": {"type": "boolean", "default": True},
+            "include_rust_kernel_bench": {"type": "boolean", "default": True},
+        },
+        [],
+        read_only=True,
+    ),
 ]
 
 TOOL_READ_ONLY_MAP: dict[str, bool] = {
@@ -1695,6 +1710,44 @@ def _dispatch_studio_tool(
             False,
             "forward",
             f"Rollout health verdict: {verdict['action']} (ESS ratio={verdict['ess_ratio']:.3f})",
+        )
+
+    if name == "studio_rl_benchmark":
+        from ..evaluation.rl_benchmark import RLBenchmarkConfig, run_rl_benchmark
+
+        raw_objs = args.get("objectives")
+        if isinstance(raw_objs, str):
+            objectives = tuple(
+                o.strip().lower() for o in raw_objs.split(",") if o.strip()
+            )
+        elif isinstance(raw_objs, list):
+            objectives = tuple(
+                str(o).strip().lower() for o in raw_objs if str(o).strip()
+            )
+        else:
+            objectives = ("dr_cispo", "gspo", "dapo", "grpo")
+
+        bench_cfg = RLBenchmarkConfig(
+            objectives=objectives,
+            rounds=max(1, min(10, int(args.get("rounds", 2)))),
+            group_size=max(2, min(16, int(args.get("group_size", 4)))),
+            seed=int(args.get("seed", 42)),
+            rollout_health_guard=bool(args.get("rollout_health_guard", True)),
+            include_poisoned_stress_test=bool(
+                args.get("include_poisoned_stress_test", True)
+            ),
+            include_rust_kernel_bench=bool(args.get("include_rust_kernel_bench", True)),
+            rust_bench_repeats=max(1, min(5, int(args.get("rust_bench_repeats", 2)))),
+        )
+        scorecard = run_rl_benchmark(bench_cfg)
+        payload = scorecard.to_dict()
+        payload["markdown"] = scorecard.render_markdown()
+        rt.last_rl_benchmark = payload
+        return (
+            payload,
+            False,
+            "forward",
+            f"RL Benchmark complete: top={scorecard.top_objective} ({len(scorecard.objectives)} objectives)",
         )
 
     raise KeyError(f"Unknown MCP tool: {name}")

@@ -1613,6 +1613,14 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
         )
         return verdict
 
+    @api.get("/rl/benchmark")
+    async def get_rl_benchmark() -> dict[str, Any]:
+        rt = _rt()
+        return {
+            "available": rt.last_rl_benchmark is not None,
+            "scorecard": rt.last_rl_benchmark,
+        }
+
     @api.post("/rl/benchmark")
     async def post_rl_benchmark(request: Request) -> dict[str, Any]:
         from ..evaluation.rl_benchmark import RLBenchmarkConfig, run_rl_benchmark

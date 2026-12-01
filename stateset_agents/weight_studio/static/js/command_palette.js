@@ -51,6 +51,8 @@ export function initCommandPalette({
     { label: 'Audit Reward Calibration & Reward-Hacking', kbd: 'CAL', run: () => { document.querySelector('.wb-tab[data-tab="edit"]')?.click(); $('btn-audit-calibration')?.click(); } },
     { label: 'Heal Model from Live Production Traces', kbd: 'TRACE', run: () => { document.querySelector('.wb-tab[data-tab="edit"]')?.click(); $('btn-heal-live-traces')?.click(); } },
     { label: 'Run Live vLLM / Ollama Shadow A/B', kbd: 'LIVE', run: () => { document.querySelector('.wb-tab[data-tab="edit"]')?.click(); $('btn-run-live-ab')?.click(); } },
+    { label: 'Run RL Objective Benchmark (Dr. CISPO vs GSPO vs DAPO vs GRPO)', kbd: 'BENCH', run: () => { document.querySelector('.wb-tab[data-tab="edit"]')?.click(); $('btn-rl-benchmark')?.click(); } },
+    { label: 'Run Native Rust Kernel Benchmark (GAE/CISPO/KL/ESS)', kbd: 'RUST', run: () => { document.querySelector('.wb-tab[data-tab="edit"]')?.click(); $('btn-rl-rust-bench')?.click(); } },
     { label: 'Connect AI Agent (Live HTTP / Stdio MCP)', kbd: 'MCP', run: () => $('btn-mcp-modal')?.click() },
     { label: 'Analyze SAE Monosemantic Features', kbd: 'SAE', run: () => { document.querySelector('.wb-tab[data-tab="infer"]')?.click(); analyzeSaeFeatures(); } },
     { label: 'Profile Auto-Sensitivity (Wanda/Fisher)', kbd: 'SENS', run: () => { document.querySelector('.wb-tab[data-tab="analyze"]')?.click(); $('btn-run-sensitivity')?.click(); } },
