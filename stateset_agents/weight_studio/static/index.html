@@ -494,6 +494,10 @@
               <span class="helper-copy" style="margin:0;">Policy / LoRA Sync</span>
               <span id="rl-policy-sync-badge" class="mono-accent" title="Latest disaggregated async RL policy version, rollout staleness lag, and hot-swapped LoRA adapter">v0 · lag 0</span>
             </div>
+            <div class="card-title-row mb-6">
+              <span class="helper-copy" style="margin:0;">Off-Policy Health</span>
+              <span id="rl-health-guard-badge" class="mono-accent" title="Sub-millisecond Rust v0.3.0 Kish ESS, Schulman k3 KL, and CISPO rollout health verdict">ESS 1.00 · KL 0.000 · CONTINUE</span>
+            </div>
             <div class="form-grid-2 mb-6">
               <select id="rl-run-select" class="precision-input mono" title="Select primary persisted SQLite RL run">
                 <option value="">All Persisted RL Runs</option>
@@ -515,6 +519,7 @@
             <div class="op-action-row mb-6">
               <button id="btn-rl-compile-sandbox" class="mini-btn full" title="Compile production agent traces into offline replay sandboxes, binary rubrics &amp; anti-reward-hacking canary probes">🛠 Compile Traces → Sandbox</button>
               <button id="btn-rl-rust-bench" class="mini-btn" title="Benchmark native Rust stateset_rl_core kernels (Dr. GRPO, CISPO, KL k3, GAE, Rubric) vs NumPy fallback">⚡ Rust Bench</button>
+              <button id="btn-rl-health-guard" class="mini-btn" title="Run sub-millisecond Rust Kish ESS + Schulman k3 KL off-policy rollout health guard">🩺 Health</button>
             </div>
             <div id="rl-rust-bench-summary" class="empty-hint mb-6">Run ⚡ Rust Bench to measure live native Rust vs NumPy kernel speedups &amp; float64 parity.</div>
             <div id="rl-compile-sandbox-summary" class="empty-hint mb-6">Compiles OTLP/OpenAI traces into zero-length-penalty binary rubrics + canary separation proofs.</div>

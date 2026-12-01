@@ -264,6 +264,78 @@ def test_live_http_vllm_lora_hotswap_retry_crash_resume_and_policy_lag(
         assert state["served_models"][6:9] == ["beam-1.0-r0001"] * 3
         assert state["unloaded_adapters"] == ["beam-1.0-r0000", "beam-1.0-r0001"]
         assert any(p.detach().abs().sum().item() > 0.0 for p in m2.parameters())
+        # Verify Rust v0.3.0 ESS/KL health telemetry is captured on every round
+        for rnd in res2.rounds:
+            assert 0.0 <= rnd.ess_ratio <= 1.0001
+            assert rnd.kl_k3 >= 0.0
+            assert rnd.health_action in {
+                "CONTINUE",
+                "THROTTLE_ROLLOUTS",
+                "SYNC_WEIGHTS_NOW",
+                "ROLLBACK",
+            }
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_frontier_rl_rollout_health_guard_skips_poisoned_rollback_step(
+    tmp_path: Path,
+) -> None:
+    """Verify Rust v0.3.0 health guard halts poisoned ROLLBACK updates before backward()."""
+    bundle = compile_traces_to_bundle(
+        [demo_production_traces()[0]], tmp_path / "guard_tasks"
+    )
+    tasks = load_client_matter_tasks(bundle.client_matters_path)
+    cfg = FrontierRLConfig(
+        model="beam-1.0",
+        objective="dr_cispo",
+        lora_rank=4,
+        lora_alpha=8,
+        learning_rate=1e-2,
+        rollout_group_size=2,
+    )
+    model = _TinyAttentionLM()
+    before_params = {k: v.detach().clone() for k, v in model.named_parameters()}
+
+    def _poisoned_rollout(
+        _model: Any,
+        _tok: Any,
+        _sb: ClientMatterSandbox,
+        round_idx: int,
+        rollout_idx: int,
+    ) -> FrontierRolloutSample:
+        # Extreme stale old_logprobs (-15.0) produce massive importance ratios -> ROLLBACK
+        return FrontierRolloutSample(
+            input_ids=[1, 2, 3, 4, 5, 6],
+            response_mask=[0, 0, 1, 1, 1, 1],
+            old_logprobs=[-15.0, -15.0, -15.0, -15.0, -15.0],
+            deliverable_text="poisoned",
+            reward=1.0 if rollout_idx == 0 else 0.0,
+            policy_version=round_idx,
+        )
+
+    runner = FrontierRLRunner(
+        cfg,
+        model=model,
+        apply_lora=False,
+        rollout_fn=_poisoned_rollout,
+        update_epochs=1,
+    )
+    res = runner.train_client_matters(
+        tasks,
+        rounds=1,
+        output_dir=tmp_path / "guard_out",
+        rollout_health_guard=True,
+        health_max_kl=0.15,
+        health_min_ess_ratio=0.25,
+    )
+    rnd = res.rounds[0]
+    assert rnd.health_action == "ROLLBACK"
+    assert rnd.skipped_unhealthy_steps == 1
+    assert rnd.optimizer_steps == 0
+    assert rnd.trained_tokens == 0
+    assert rnd.health_reasons
+    # Confirm zero parameter drift: poisoned batch never touched model weights!
+    for name, param in model.named_parameters():
+        torch.testing.assert_close(param.detach(), before_params[name])

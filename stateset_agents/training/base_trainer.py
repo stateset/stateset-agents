@@ -713,7 +713,7 @@ class BaseTrainer(ABC, Generic[ConfigT]):
 
     def log_metrics(self, metrics: dict[str, float], step: int | None = None) -> None:
         """Log metrics to W&B and internal history."""
-        step = step or self.global_step
+        step = self.global_step if step is None else step
 
         # Enrich with training state if not already present
         if "learning_rate" not in metrics:
@@ -735,7 +735,7 @@ class BaseTrainer(ABC, Generic[ConfigT]):
             pass
 
         # Console logging
-        if step % self.config.logging_steps == 0:
+        if self.config.logging_steps > 0 and step % self.config.logging_steps == 0:
             metrics_str = " | ".join(f"{k}: {v:.4f}" for k, v in metrics.items())
             logger.info(f"Step {step} | {metrics_str}")
 

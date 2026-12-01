@@ -178,6 +178,8 @@ jobs:
                   page.wait_for_function("() => (document.querySelector('#rl-policy-sync-badge')?.textContent || '').includes('v1')", timeout=10000)
                   page.click("#btn-rl-rust-bench")
                   page.wait_for_function("() => (document.querySelector('#rl-rust-bench-summary')?.textContent || '').includes('GAE')", timeout=15000)
+                  page.click("#btn-rl-health-guard")
+                  page.wait_for_function("() => (document.querySelector('#rl-health-guard-badge')?.textContent || '').includes('CONTINUE')", timeout=10000)
                   page.click("#btn-rl-sandbox-pool")
                   page.wait_for_function("() => (document.querySelector('#rl-cockpit-pill')?.textContent || '').includes('POOL')", timeout=15000)
                   page.click("#btn-rl-compile-sandbox")

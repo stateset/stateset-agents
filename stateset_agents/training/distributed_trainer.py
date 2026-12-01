@@ -261,7 +261,11 @@ class DistributedGRPOTrainer:
             dist.barrier()
 
             # Save checkpoint (only master process)
-            if self.is_master and epoch % self.training_config.save_steps == 0:
+            if (
+                self.is_master
+                and self.training_config.save_steps > 0
+                and epoch % self.training_config.save_steps == 0
+            ):
                 await self._save_checkpoint(epoch)
 
         # Final cleanup
@@ -298,8 +302,8 @@ class DistributedGRPOTrainer:
             step_start = asyncio.get_event_loop().time()
 
             # Forward pass with mixed precision
-            with torch.cuda.amp.autocast(
-                enabled=self.distributed_config.mixed_precision
+            with torch.amp.autocast(
+                "cuda", enabled=self.distributed_config.mixed_precision
             ):
                 loss, step_metrics = await self._training_step(batch)
 
@@ -655,10 +659,13 @@ def get_optimal_distributed_config(
 ) -> DistributedConfig:
     """Get optimal distributed configuration for available hardware"""
     if num_gpus is None:
-        num_gpus = torch.cuda.device_count()
+        num_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
 
     if memory_per_gpu is None:
-        memory_per_gpu = torch.cuda.get_device_properties(0).total_memory / 1024**3
+        if torch.cuda.is_available() and torch.cuda.device_count() > 0:
+            memory_per_gpu = torch.cuda.get_device_properties(0).total_memory / 1024**3
+        else:
+            memory_per_gpu = 0.0
 
     # Determine optimal settings based on hardware
     config = DistributedConfig()

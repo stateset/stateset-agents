@@ -633,8 +633,10 @@ def test_compile_sandbox_rest_http_mcp_and_stdio_mcp_parity(tmp_path: Path) -> N
     for dom_id in (
         "btn-rl-compile-sandbox",
         "btn-rl-rust-bench",
+        "btn-rl-health-guard",
         "rl-accelerator-badge",
         "rl-policy-sync-badge",
+        "rl-health-guard-badge",
         "rl-rust-bench-summary",
         "rl-sandbox-inspector",
     ):

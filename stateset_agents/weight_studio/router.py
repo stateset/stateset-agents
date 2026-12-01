@@ -1597,6 +1597,19 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
             )
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        rt = _rt()
+        rt.events.publish(
+            "rl_rollout_health",
+            source="studio_api",
+            tool="studio_assess_rollout_health",
+            summary=(
+                f"Rust Health Guard: {verdict['action']} "
+                f"(ESS={verdict['ess_ratio']:.2f}, KL={verdict['kl_mean']:.4f})"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=verdict,
+        )
         return verdict
 
     @api.get("/rl/control")

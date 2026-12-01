@@ -412,6 +412,13 @@ export function initAutopilotAndMcpPanel({
       const adapter = rec.lora_adapter_id ? ` · ${String(rec.lora_adapter_id).slice(0, 18)}` : '';
       policyBadge.textContent = `v${pVer} · lag ${pLag}${adapter}`;
     }
+    if (rec.ess_ratio !== undefined || rec.kl_k3 !== undefined || rec.health_action) {
+      renderRolloutHealth({
+        ess_ratio: rec.ess_ratio ?? 1.0,
+        kl_mean: rec.kl_k3 ?? rec.kl_mean ?? 0.0,
+        action: rec.health_action || guard,
+      });
+    }
     if (summary) {
       const rTxt = rec.reward !== undefined ? `R=${Number(rec.reward).toFixed(3)}` : '';
       const lTxt = rec.loss !== undefined ? `L=${Number(rec.loss).toFixed(4)}` : '';
@@ -493,6 +500,15 @@ export function initAutopilotAndMcpPanel({
     if (t.last_rust_benchmark) {
       renderRustBenchReport(t.last_rust_benchmark);
     }
+  };
+
+  const renderRolloutHealth = (verdict) => {
+    const badge = $('rl-health-guard-badge');
+    if (!badge || !verdict) return;
+    const ess = Number(verdict.ess_ratio ?? 1.0).toFixed(2);
+    const kl = Number(verdict.kl_mean ?? 0.0).toFixed(3);
+    const action = String(verdict.action || 'CONTINUE');
+    badge.textContent = `ESS ${ess} · KL ${kl} · ${action}`;
   };
 
   const renderRustBenchReport = (bench) => {
@@ -705,6 +721,9 @@ export function initAutopilotAndMcpPanel({
         policy_version: _simRlStep,
         policy_lag: 0,
         lora_adapter_id: `lora-v${_simRlStep}`,
+        ess_ratio: Number(Math.max(0.75, 0.99 - _simRlStep * 0.02).toFixed(3)),
+        kl_k3: Number((0.008 + _simRlStep * 0.004).toFixed(4)),
+        health_action: 'CONTINUE',
         reward: Number((0.68 + Math.min(0.28, _simRlStep * 0.04)).toFixed(3)),
         loss: Number((-0.12 - _simRlStep * 0.03).toFixed(4)),
         entropy: Number((1.45 - Math.min(0.3, _simRlStep * 0.02)).toFixed(3)),
@@ -770,6 +789,42 @@ export function initAutopilotAndMcpPanel({
       showToast(`☁️ RL Cloud Blueprint ready (${vram.peak_logit_vram_saved_pct ?? 99.6}% VRAM saved)`, 2800);
     } catch (err) {
       showToast(`RL plan error: ${err.message}`, 3200);
+    }
+  });
+
+  $('btn-rl-health-guard')?.addEventListener('click', async () => {
+    const badge = $('rl-health-guard-badge');
+    if (badge) badge.textContent = 'PROBING…';
+    try {
+      const verdict = await apiPost('/rl/rollout-health', {
+        logp_cur: [
+          [-1.05, -0.82, -1.21, -0.94],
+          [-0.98, -1.12, -0.88, -1.03],
+        ],
+        logp_old: [
+          [-1.0, -0.8, -1.15, -0.9],
+          [-1.0, -1.1, -0.85, -1.0],
+        ],
+        logp_ref: [
+          [-1.0, -0.8, -1.15, -0.9],
+          [-1.0, -1.1, -0.85, -1.0],
+        ],
+        mask: [
+          [1, 1, 1, 1],
+          [1, 1, 1, 1],
+        ],
+        policy_lag: 0,
+        kl_estimator: 'k3',
+      });
+      renderRolloutHealth(verdict);
+      renderer.triggerPulse('forward');
+      showToast(
+        `🩺 Rust Health Guard: ${verdict.action} (ESS=${Number(verdict.ess_ratio).toFixed(2)}, KL=${Number(verdict.kl_mean).toFixed(4)})`,
+        2600
+      );
+    } catch (err) {
+      if (badge) badge.textContent = 'ERR';
+      showToast(`Health guard error: ${err.message}`, 3200);
     }
   });
 
@@ -967,6 +1022,9 @@ export function initAutopilotAndMcpPanel({
         }
         if (ev.type === 'rl_rust_bench' && ev.payload) {
           renderRustBenchReport(ev.payload);
+        }
+        if (ev.type === 'rl_rollout_health' && ev.payload) {
+          renderRolloutHealth(ev.payload);
         }
         if (ev.pulse) renderer.triggerPulse(ev.pulse);
         if (ev.summary) showToast(`🤖 MCP Agent: ${ev.summary}`, 2600);
