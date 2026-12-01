@@ -232,17 +232,39 @@ class GRPOLogger:
     def _create_log_entry(
         self, level: LogLevel, category: LogCategory, message: str, **kwargs
     ) -> LogEntry:
-        """Create a structured log entry"""
+        """Create a structured log entry, routing extra structured kwargs into metadata."""
 
         # Get trace information if available
-        trace_id = None
-        span_id = None
+        trace_id = kwargs.pop("trace_id", None)
+        span_id = kwargs.pop("span_id", None)
 
-        if HAS_OPENTELEMETRY and self.enable_tracing:
+        if (
+            HAS_OPENTELEMETRY
+            and self.enable_tracing
+            and (trace_id is None or span_id is None)
+        ):
             current_span = trace.get_current_span()
             if current_span:
-                trace_id = format(current_span.get_span_context().trace_id, "032x")
-                span_id = format(current_span.get_span_context().span_id, "016x")
+                span_ctx = current_span.get_span_context()
+                if trace_id is None:
+                    trace_id = format(span_ctx.trace_id, "032x")
+                if span_id is None:
+                    span_id = format(span_ctx.span_id, "016x")
+
+        known_fields = {
+            "user_id",
+            "session_id",
+            "request_id",
+            "component",
+            "duration_ms",
+        }
+        entry_kwargs: dict[str, Any] = {}
+        extra_meta = dict(kwargs.pop("metadata", None) or {})
+        for key, value in kwargs.items():
+            if key in known_fields:
+                entry_kwargs[key] = value
+            else:
+                extra_meta[key] = value
 
         return LogEntry(
             timestamp=datetime.now(),
@@ -251,7 +273,8 @@ class GRPOLogger:
             message=message,
             trace_id=trace_id,
             span_id=span_id,
-            **kwargs,
+            metadata=extra_meta,
+            **entry_kwargs,
         )
 
     def _log_entry(self, entry: LogEntry):
@@ -282,7 +305,22 @@ class GRPOLogger:
 
         # Log using appropriate method
         if self.enable_json and HAS_STRUCTLOG:
-            self.struct_logger.info(
+            struct_method = getattr(
+                self.struct_logger, entry.level.value.lower(), self.struct_logger.info
+            )
+            reserved = {
+                "level",
+                "category",
+                "trace_id",
+                "span_id",
+                "user_id",
+                "session_id",
+                "request_id",
+                "component",
+                "duration_ms",
+            }
+            safe_meta = {k: v for k, v in entry.metadata.items() if k not in reserved}
+            struct_method(
                 entry.message,
                 level=entry.level.value,
                 category=entry.category.value,
@@ -293,7 +331,7 @@ class GRPOLogger:
                 request_id=entry.request_id,
                 component=entry.component,
                 duration_ms=entry.duration_ms,
-                **entry.metadata,
+                **safe_meta,
             )
         else:
             # Use standard logger

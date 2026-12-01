@@ -1909,6 +1909,7 @@ Run the Open-Weight RL Leadership Suite — chunked LM-head RL shootout, reprodu
 
 ```bash
 stateset-agents rl --run-shootout --json
+stateset-agents rl --rust-bench --json
 stateset-agents rl --cloud river --algorithm cispo --model Qwen/Qwen3.6-35B-A3B-FP8 --json
 ```
 

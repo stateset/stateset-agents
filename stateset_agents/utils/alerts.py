@@ -352,7 +352,7 @@ class WebhookNotificationHandler(NotificationHandler):
                 "source": "stateset_agents",
             }
 
-            headers = self.config.config.get("headers", {})
+            headers = dict(self.config.config.get("headers") or {})
             headers.setdefault("Content-Type", "application/json")
 
             if HAS_AIOHTTP:

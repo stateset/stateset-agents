@@ -384,7 +384,9 @@ omit = [
 # River workflow and training-integrity additions, raising the floor to 65.
 # The v0.99.1 Open-Weight RL + 3D Weight Studio + River 0.11 suite measured
 # 72.95% across 9,150 tests, raising the floor to 72 to satisfy the CI ratchet.
-fail_under = 73
+# Controlled Frontier RL v1.1 raised coverage to 73.30% (floor 73), and v1.2
+# utils/observability/alerts/logging/W&B hardening raised coverage to 75.02%+.
+fail_under = 75
 precision = 2
 show_missing = true
 skip_covered = false
