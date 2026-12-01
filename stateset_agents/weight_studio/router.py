@@ -1477,6 +1477,7 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
         limit: int = Query(50, ge=1, le=200),
         run_name: str | None = Query(None),
     ) -> dict[str, Any]:
+        from ..core import rust_accelerator
         from ..training.chunked_rl_loss import triton_chunked_logprobs_available
 
         rt = _rt()
@@ -1490,6 +1491,12 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
         else:
             rows = rt.rl_telemetry[-limit:]
         latest = rows[-1] if rows else None
+        rust_avail = bool(rust_accelerator.is_rust_available())
+        rust_ver = (
+            getattr(rust_accelerator._rust_core, "__version__", None)
+            if rust_avail
+            else None
+        )
         return {
             "count": len(rows),
             "latest": latest,
@@ -1497,6 +1504,8 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
             "runs": rt.store.list_rl_runs(),
             "control": dict(rt.rl_control_state),
             "triton_available": bool(triton_chunked_logprobs_available()),
+            "rust_accelerator_available": rust_avail,
+            "rust_core_version": rust_ver,
         }
 
     @api.get("/rl/control")

@@ -604,6 +604,17 @@ def test_compile_sandbox_rest_http_mcp_and_stdio_mcp_parity(tmp_path: Path) -> N
     )
     assert "error" in stdio_bad
 
+    # 6. Verify /rl/telemetry surfaces Rust accelerator status & Studio HTML includes compile-sandbox panel
+    r_tel = client.get("/api/weight-studio/rl/telemetry")
+    assert r_tel.status_code == 200
+    tel = r_tel.json()
+    assert "rust_accelerator_available" in tel
+    assert "rust_core_version" in tel
+    r_html = client.get("/")
+    assert r_html.status_code == 200
+    assert "btn-rl-compile-sandbox" in r_html.text
+    assert "rl-accelerator-badge" in r_html.text
+
 
 def test_cli_frontier_subcommands_coverage(tmp_path: Path) -> None:
     from stateset_agents.cli import app

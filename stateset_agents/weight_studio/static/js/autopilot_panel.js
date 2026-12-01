@@ -475,10 +475,36 @@ export function initAutopilotAndMcpPanel({
     loadRlCompareRun(e.target.value || '');
   });
 
+  const renderRlAccelerators = (t) => {
+    const badge = $('rl-accelerator-badge');
+    if (!badge || !t) return;
+    const rustPart = t.rust_accelerator_available
+      ? `🦀 Rust v${t.rust_core_version || '0.2'}`
+      : 'NumPy Fallback';
+    const tritonPart = t.triton_available ? '⚡ Triton SRAM' : 'Chunked PyTorch';
+    badge.textContent = `${rustPart} · ${tritonPart}`;
+  };
+
+  const renderCompileSandboxReport = (rep) => {
+    const summary = $('rl-compile-sandbox-summary');
+    const pill = $('rl-cockpit-pill');
+    if (!rep) return;
+    const count = Number(rep.compiled_count ?? 0);
+    const ok = Boolean(rep.all_canaries_passed);
+    const margin = Number(rep.mean_separation_margin ?? 0);
+    if (pill) pill.textContent = ok ? `COMPILED · ${count} OK` : `COMPILED · WARN`;
+    if (summary) {
+      summary.textContent =
+        `Compiled ${count} trace sandbox(es) · canaries=${ok ? 'PASS' : 'FAIL'} · ` +
+        `margin=${margin.toFixed(3)} · length_penalty=0.0`;
+    }
+  };
+
   const loadRlTelemetry = async (runName = '') => {
     try {
       const qs = runName ? `&run_name=${encodeURIComponent(runName)}` : '';
       const t = await apiGet(`/rl/telemetry?limit=40${qs}`);
+      if (t) renderRlAccelerators(t);
       if (t && Array.isArray(t.runs)) syncRlRunsDropdown(t.runs, runName);
       if (t && Array.isArray(t.steps) && t.steps.length) {
         _rlHistory.length = 0;
@@ -500,7 +526,7 @@ export function initAutopilotAndMcpPanel({
     if (cnt) cnt.textContent = String(items.length);
     if (!list) return;
     if (!items.length) {
-      list.textContent = 'Run 3-Domain Pool or stream RL trajectories to inspect per-turn PRM credit.';
+      list.textContent = 'Run 7-Domain Pool or stream RL trajectories to inspect per-turn PRM credit.';
       return;
     }
     list.innerHTML = '';
@@ -642,6 +668,30 @@ export function initAutopilotAndMcpPanel({
       showToast(`☁️ RL Cloud Blueprint ready (${vram.peak_logit_vram_saved_pct ?? 99.6}% VRAM saved)`, 2800);
     } catch (err) {
       showToast(`RL plan error: ${err.message}`, 3200);
+    }
+  });
+
+  $('btn-rl-compile-sandbox')?.addEventListener('click', async () => {
+    const pill = $('rl-cockpit-pill');
+    const summary = $('rl-compile-sandbox-summary');
+    if (pill) pill.textContent = 'COMPILING…';
+    try {
+      const rep = await apiPost('/rl/compile-sandbox', {
+        demo: true,
+        output_subdir: 'studio_compiled_sandboxes',
+        min_separation: 0.25,
+        require_canary_pass: true,
+      });
+      renderCompileSandboxReport(rep);
+      renderer.triggerPulse('forward');
+      showToast(
+        `🛠 Compiled ${rep.compiled_count} trace sandbox(es) (canaries=${rep.all_canaries_passed ? 'PASS' : 'FAIL'})`,
+        2800
+      );
+    } catch (err) {
+      if (pill) pill.textContent = 'ERR';
+      if (summary) summary.textContent = err.message;
+      showToast(`Compile-sandbox error: ${err.message}`, 3200);
     }
   });
 
@@ -795,6 +845,9 @@ export function initAutopilotAndMcpPanel({
         }
         if (ev.type === 'rl_trajectory') {
           loadRlTrajectories();
+        }
+        if (ev.type === 'rl_compile_sandbox' && ev.payload) {
+          renderCompileSandboxReport(ev.payload);
         }
         if (ev.pulse) renderer.triggerPulse(ev.pulse);
         if (ev.summary) showToast(`🤖 MCP Agent: ${ev.summary}`, 2600);
