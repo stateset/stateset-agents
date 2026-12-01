@@ -1634,6 +1634,61 @@ def studio_compile_sandbox(
         return _studio_err(exc, rt)
 
 
+def studio_rust_bench(
+    repeats: int = 2,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Benchmark native Rust stateset_rl_core v0.3.0 kernels against bit-exact NumPy fallbacks."""
+    rt = None
+    try:
+        from stateset_agents.core import rust_accelerator
+
+        rt = _get_mcp_studio_runtime(workspace)
+        reps = max(1, min(10, int(repeats)))
+        bench = rust_accelerator.benchmark_rust_kernels(repeats=reps)
+        rt.last_rust_benchmark = bench
+        return bench
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
+def studio_assess_rollout_health(
+    logp_cur: list[Any],
+    logp_old: list[Any],
+    mask: list[Any] | None = None,
+    logp_ref: list[Any] | None = None,
+    policy_lag: int = 0,
+    kl_estimator: str = "k3",
+    max_kl: float = 0.15,
+    min_ess_ratio: float = 0.25,
+    max_policy_lag: int = 2,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Run sub-millisecond Rust off-policy rollout staleness and KL guard."""
+    rt = None
+    try:
+        import numpy as np
+
+        from stateset_agents.core import rust_accelerator
+
+        rt = _get_mcp_studio_runtime(workspace)
+        return rust_accelerator.assess_rollout_health(
+            np.asarray(logp_cur, dtype=np.float64),
+            np.asarray(logp_old, dtype=np.float64),
+            np.asarray(mask, dtype=np.float64) if mask is not None else None,
+            logp_ref=(
+                np.asarray(logp_ref, dtype=np.float64) if logp_ref is not None else None
+            ),
+            policy_lag=int(policy_lag),
+            kl_estimator=str(kl_estimator),
+            max_kl=float(max_kl),
+            min_ess_ratio=float(min_ess_ratio),
+            max_policy_lag=int(max_policy_lag),
+        )
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
 # ---------------------------------------------------------------------------
 # Live MCP Resources (stateset://studio/*)
 # ---------------------------------------------------------------------------
@@ -1975,6 +2030,8 @@ def create_server(*, workspace: str | Path | None = None) -> Any:
     mcp.tool(annotations=ro)(studio_run_sandbox_pool)
     mcp.tool(annotations=ro)(studio_query_rl_trajectories)
     mcp.tool(annotations=mut)(studio_compile_sandbox)
+    mcp.tool(annotations=ro)(studio_rust_bench)
+    mcp.tool(annotations=ro)(studio_assess_rollout_health)
 
     # Live MCP Resources (8)
     mcp.resource(

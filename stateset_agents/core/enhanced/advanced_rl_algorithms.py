@@ -343,6 +343,13 @@ class PPOTrainer:
 
     async def train_step(self):
         """Execute one PPO training step"""
+        if not self.states:
+            return {
+                "policy_loss": 0.0,
+                "value_loss": 0.0,
+                "entropy": 0.0,
+                "total_loss": 0.0,
+            }
 
         # Convert lists to tensors
         states = torch.tensor(np.array(self.states), dtype=torch.float32).to(
@@ -363,8 +370,11 @@ class PPOTrainer:
         advantages = torch.tensor(advantages, dtype=torch.float32).to(self.device)
         returns = advantages + values
 
-        # Normalize advantages
-        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+        # Normalize advantages safely (avoid NaN std on 1-step trajectories)
+        if advantages.numel() > 1:
+            advantages = (advantages - advantages.mean()) / (
+                advantages.std(unbiased=False) + 1e-8
+            )
 
         # PPO training loop
         for _ in range(self.config.ppo_epochs):
@@ -388,8 +398,8 @@ class PPOTrainer:
             # Policy loss
             policy_loss = -torch.min(surr1, surr2).mean()
 
-            # Value loss
-            value_loss = F.mse_loss(current_values.squeeze(), returns)
+            # Value loss (squeeze(-1) preserves [N] shape for N==1 batches)
+            value_loss = F.mse_loss(current_values.squeeze(-1), returns)
 
             # Entropy bonus
             entropy = dist.entropy().mean()
@@ -691,8 +701,11 @@ class A2CTrainer:
         returns = torch.tensor(returns, dtype=torch.float32).to(self.device)
         advantages = returns - values
 
-        # Normalize advantages
-        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+        # Normalize advantages safely (avoid NaN std on 1-step trajectories)
+        if advantages.numel() > 1:
+            advantages = (advantages - advantages.mean()) / (
+                advantages.std(unbiased=False) + 1e-8
+            )
 
         # Get current policy outputs
         logits, current_values = self.actor_critic(states)
@@ -701,7 +714,7 @@ class A2CTrainer:
 
         # Compute losses
         policy_loss = -(current_log_probs * advantages).mean()
-        value_loss = F.mse_loss(current_values.squeeze(), returns)
+        value_loss = F.mse_loss(current_values.squeeze(-1), returns)
         entropy = dist.entropy().mean()
 
         total_loss = (
@@ -831,6 +844,8 @@ class AdvancedRLOrchestrator:
     ):
         """Train with DPO"""
         preference_pairs = training_data.get("preference_pairs", [])
+        if not preference_pairs:
+            return
 
         for step in range(num_steps):
             # Sample batch of preference pairs

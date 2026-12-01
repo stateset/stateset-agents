@@ -1550,6 +1550,55 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
             "report": rt.last_compiled_sandbox,
         }
 
+    @api.post("/rl/rollout-health")
+    async def post_rl_rollout_health(request: Request) -> dict[str, Any]:
+        import numpy as np
+
+        from ..core import rust_accelerator
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        logp_cur = body.get("logp_cur")
+        logp_old = body.get("logp_old")
+        if logp_cur is None or logp_old is None:
+            raise HTTPException(
+                status_code=400,
+                detail="logp_cur and logp_old arrays are required.",
+            )
+        try:
+            cur_arr = np.asarray(logp_cur, dtype=np.float64)
+            old_arr = np.asarray(logp_old, dtype=np.float64)
+            mask_arr = (
+                np.asarray(body["mask"], dtype=np.float64)
+                if body.get("mask") is not None
+                else None
+            )
+            ref_arr = (
+                np.asarray(body["logp_ref"], dtype=np.float64)
+                if body.get("logp_ref") is not None
+                else None
+            )
+            verdict = rust_accelerator.assess_rollout_health(
+                cur_arr,
+                old_arr,
+                mask_arr,
+                logp_ref=ref_arr,
+                policy_lag=int(body.get("policy_lag", 0)),
+                kl_estimator=str(body.get("kl_estimator", "k3")),
+                max_kl=float(body.get("max_kl", 0.15)),
+                min_ess_ratio=float(body.get("min_ess_ratio", 0.25)),
+                max_policy_lag=int(body.get("max_policy_lag", 2)),
+            )
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return verdict
+
     @api.get("/rl/control")
     async def get_rl_control() -> dict[str, Any]:
         return {"control": dict(_rt().rl_control_state)}

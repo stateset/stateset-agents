@@ -624,6 +624,113 @@ def compute_sequence_ratio_stats(
     }
 
 
+def assess_rollout_health(
+    logp_cur: np.ndarray,
+    logp_old: np.ndarray,
+    mask: np.ndarray | None = None,
+    *,
+    logp_ref: np.ndarray | None = None,
+    policy_lag: int = 0,
+    kl_estimator: str = "k3",
+    clip_low: float = 0.2,
+    clip_high: float = 0.28,
+    is_cap: float = 5.0,
+    max_kl: float = 0.15,
+    min_ess_ratio: float = 0.25,
+    max_cispo_cap_fraction: float = 0.15,
+    max_clip_fraction: float = 0.35,
+    max_policy_lag: int = 2,
+) -> dict[str, Any]:
+    """Sub-millisecond Rust-accelerated off-policy rollout staleness & KL guard.
+
+    Combines Kish effective sample size (ESS), PPO/DAPO clip fraction, CISPO
+    importance-weight cap saturation, GSPO sequence ratio, and optional
+    Schulman ``k1``/``k2``/``k3`` KL divergence into a single actionable verdict
+    (``CONTINUE``, ``THROTTLE_ROLLOUTS``, ``SYNC_WEIGHTS_NOW``, or ``ROLLBACK``).
+    """
+    ratio_stats = compute_sequence_ratio_stats(
+        logp_cur,
+        logp_old,
+        mask,
+        clip_low=clip_low,
+        clip_high=clip_high,
+        is_cap=is_cap,
+    )
+    active_tokens = int(ratio_stats["active_tokens"])
+    ess = float(ratio_stats["effective_sample_size"])
+    ess_ratio = ess / max(active_tokens, 1) if active_tokens > 0 else 1.0
+
+    kl_mean = 0.0
+    kl_max = 0.0
+    if logp_ref is not None:
+        kl_mean, kl_max, _ = compute_token_kl_divergence(
+            logp_cur, logp_ref, mask, estimator=kl_estimator
+        )
+
+    reasons: list[str] = []
+    action = "CONTINUE"
+    status = "healthy"
+
+    if active_tokens == 0:
+        reasons.append("no_active_tokens")
+    else:
+        if logp_ref is not None and kl_mean > 2.0 * max_kl:
+            action = "ROLLBACK"
+            status = "critical"
+            reasons.append(
+                f"kl_{kl_estimator}_critical:{kl_mean:.4f}>{2.0 * max_kl:.4f}"
+            )
+        elif ess_ratio < 0.5 * min_ess_ratio:
+            action = "ROLLBACK"
+            status = "critical"
+            reasons.append(f"ess_collapse:{ess_ratio:.3f}<{0.5 * min_ess_ratio:.3f}")
+        elif float(ratio_stats["ratio_max"]) > 50.0:
+            action = "ROLLBACK"
+            status = "critical"
+            reasons.append(f"ratio_spike:{float(ratio_stats['ratio_max']):.2f}>50.0")
+        else:
+            if policy_lag > max_policy_lag:
+                action = "SYNC_WEIGHTS_NOW"
+                status = "degraded"
+                reasons.append(f"policy_lag:{policy_lag}>{max_policy_lag}")
+            if ess_ratio < min_ess_ratio:
+                action = "SYNC_WEIGHTS_NOW"
+                status = "degraded"
+                reasons.append(f"low_ess_ratio:{ess_ratio:.3f}<{min_ess_ratio:.3f}")
+            if float(ratio_stats["cispo_cap_fraction"]) > max_cispo_cap_fraction:
+                action = "SYNC_WEIGHTS_NOW"
+                status = "degraded"
+                reasons.append(
+                    f"cispo_cap_saturated:{float(ratio_stats['cispo_cap_fraction']):.3f}>{max_cispo_cap_fraction:.3f}"
+                )
+            if action == "CONTINUE":
+                if logp_ref is not None and kl_mean > max_kl:
+                    action = "THROTTLE_ROLLOUTS"
+                    status = "warning"
+                    reasons.append(
+                        f"kl_{kl_estimator}_elevated:{kl_mean:.4f}>{max_kl:.4f}"
+                    )
+                if float(ratio_stats["clip_fraction"]) > max_clip_fraction:
+                    action = "THROTTLE_ROLLOUTS"
+                    status = "warning"
+                    reasons.append(
+                        f"high_clip_fraction:{float(ratio_stats['clip_fraction']):.3f}>{max_clip_fraction:.3f}"
+                    )
+
+    return {
+        "status": status,
+        "action": action,
+        "reasons": reasons,
+        "rust_accelerated": bool(_RUST_AVAILABLE),
+        "ess_ratio": round(float(ess_ratio), 6),
+        "kl_estimator": kl_estimator,
+        "kl_mean": round(float(kl_mean), 6),
+        "kl_max": round(float(kl_max), 6),
+        "policy_lag": int(policy_lag),
+        "ratio_stats": ratio_stats,
+    }
+
+
 def score_hierarchical_rubric(
     passed: list[bool],
     issue_groups: list[str],
@@ -949,6 +1056,7 @@ __all__ = [
     "compute_dr_cispo_batch_loss",
     "compute_token_kl_divergence",
     "compute_sequence_ratio_stats",
+    "assess_rollout_health",
     "score_hierarchical_rubric",
     "batch_score_hierarchical_rubrics",
     "benchmark_rust_kernels",

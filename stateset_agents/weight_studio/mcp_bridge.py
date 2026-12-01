@@ -581,6 +581,32 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
         [],
         read_only=False,
     ),
+    _tool_spec(
+        "studio_rust_bench",
+        "Benchmark native Rust stateset_rl_core v0.3.0 kernels (Dr. GRPO, CISPO, Schulman KL k3, fused ESS/ratio stats, hierarchical rubrics, batch GAE) against bit-exact NumPy fallbacks.",
+        {
+            "repeats": {"type": "integer", "default": 2},
+        },
+        [],
+        read_only=True,
+    ),
+    _tool_spec(
+        "studio_assess_rollout_health",
+        "Run sub-millisecond Rust off-policy rollout staleness and KL guard (Kish ESS, Schulman k1/k2/k3 KL, PPO/CISPO clip fractions, GSPO sequence ratio) returning CONTINUE/THROTTLE_ROLLOUTS/SYNC_WEIGHTS_NOW/ROLLBACK.",
+        {
+            "logp_cur": {"type": "array"},
+            "logp_old": {"type": "array"},
+            "mask": {"type": "array"},
+            "logp_ref": {"type": "array"},
+            "policy_lag": {"type": "integer", "default": 0},
+            "kl_estimator": {"type": "string", "default": "k3"},
+            "max_kl": {"type": "number", "default": 0.15},
+            "min_ess_ratio": {"type": "number", "default": 0.25},
+            "max_policy_lag": {"type": "integer", "default": 2},
+        },
+        ["logp_cur", "logp_old"],
+        read_only=True,
+    ),
 ]
 
 TOOL_READ_ONLY_MAP: dict[str, bool] = {
@@ -1621,6 +1647,54 @@ def _dispatch_studio_tool(
             True,
             "forward",
             f"Compiled {report.compiled_count} trace(s) into verifiable RL sandboxes",
+        )
+
+    if name == "studio_rust_bench":
+        from ..core import rust_accelerator
+
+        repeats = max(1, min(10, int(args.get("repeats", 2))))
+        bench = rust_accelerator.benchmark_rust_kernels(repeats=repeats)
+        rt.last_rust_benchmark = bench
+        return (
+            bench,
+            False,
+            "forward",
+            f"Benchmarked {len(bench.get('kernels') or {})} native Rust RL kernels",
+        )
+
+    if name == "studio_assess_rollout_health":
+        import numpy as np
+
+        from ..core import rust_accelerator
+
+        logp_cur = args.get("logp_cur")
+        logp_old = args.get("logp_old")
+        if logp_cur is None or logp_old is None:
+            raise ValueError("logp_cur and logp_old arrays are required.")
+        verdict = rust_accelerator.assess_rollout_health(
+            np.asarray(logp_cur, dtype=np.float64),
+            np.asarray(logp_old, dtype=np.float64),
+            (
+                np.asarray(args["mask"], dtype=np.float64)
+                if args.get("mask") is not None
+                else None
+            ),
+            logp_ref=(
+                np.asarray(args["logp_ref"], dtype=np.float64)
+                if args.get("logp_ref") is not None
+                else None
+            ),
+            policy_lag=int(args.get("policy_lag", 0)),
+            kl_estimator=str(args.get("kl_estimator", "k3")),
+            max_kl=float(args.get("max_kl", 0.15)),
+            min_ess_ratio=float(args.get("min_ess_ratio", 0.25)),
+            max_policy_lag=int(args.get("max_policy_lag", 2)),
+        )
+        return (
+            verdict,
+            False,
+            "forward",
+            f"Rollout health verdict: {verdict['action']} (ESS ratio={verdict['ess_ratio']:.3f})",
         )
 
     raise KeyError(f"Unknown MCP tool: {name}")
