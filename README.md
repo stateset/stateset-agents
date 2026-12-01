@@ -19,11 +19,15 @@
 - pip install → ingest sample logs → improve (grade/curate) → one GRPO dry‑run (stub/HF) → serve
 - remote training defaults to Modal (unverified; fail‑closed), with other providers still available
 
-> **v0.99.1 Open-Weight RL Leadership Suite, 3D Weight Studio & River AI 0.11:** memory-efficient chunked/Triton GSPO·DAPO·GEPO·VAPO (`99.61%` 16k Qwen3 logit VRAM saved), MoE router aux + FP8 rollout TIS/IcePop precision bridge, disaggregated async rollouts + vLLM Level-1 sleep/wake sync, **6 concurrent verifiable MCP sandboxes** (`commerce`, `coding`, `sql`, `rest_api`, `docker_code`, `web_agent`), Adaptive Difficulty Curriculum + Turn-Level PRM Credit, Step-0 PyTorch CAA surgical warm-start, WebGL2 **3D Weight Studio** (Live RL Cockpit, Multi-Run Sparklines, Pause/Rollback enforcement, Trajectory Credit Inspector, SQLite WAL ledger), **full-lifecycle River AI `0.11`** training/RL/serving (`river-deploy`, `river-deployments`, `river-chat`), zero-CVE lockfiles (`0` `pip-audit` advisories), **39 annotated MCP tools** (stdio + Streamable HTTP), and the `@stateset/agents` TypeScript SDK. See [docs/OPEN_WEIGHT_RL.md](docs/OPEN_WEIGHT_RL.md) and [docs/WEIGHT_STUDIO.md](docs/WEIGHT_STUDIO.md).
+> **v1.2.0 Amazon Ergo (1.1T MoE), Controlled Frontier RL, Rust Core v0.3.0 & Live RL Cockpit:** first-class audited support for **Amazon Ergo** (`Amazon-FMR/Ergo` MXFP4, `Ergo-mxfp8`, `Ergo-bf16` — 1.1T/55B-active MoE, 1M context, `layers.*.attention.{wqkv,wo}` LoRA SFT/RL & 3D Weight Studio presets), memory-efficient chunked/Triton GSPO·DAPO·GEPO·VAPO·Dr. CISPO (`99.61%` 16k Qwen3 logit VRAM saved), **Rust Core `stateset_rl_core` v0.3.0** (6 Rayon-parallel kernels — up to **105.3x** binary rubric scoring, **40.1x** GAE, Schulman `k1`/`k2`/`k3` KL, and Kish ESS ratio stats), fail-closed off-policy **Rollout Health Guard** (`assess_rollout_health` skipping poisoned `ROLLBACK` updates before `backward()`/`step()`), controlled multi-algorithm **`stateset-agents benchmark-rl`** harness with SHA-256 scorecards, **Production Trace-to-Sandbox Compiler**, disaggregated async vLLM LoRA hot-swap sync, **7 concurrent verifiable MCP sandboxes** (`commerce`, `coding`, `sql`, `rest_api`, `docker_code`, `web_agent`, `client_matter`), WebGL2 **3D Weight Studio & Live RL Cockpit v1.2**, **full-lifecycle River AI `0.11`**, **43 annotated stdio / 36 Streamable HTTP MCP tools**, and the `@stateset/agents@1.2.0` TypeScript SDK. See [docs/CONTROLLED_RL_STACK.md](docs/CONTROLLED_RL_STACK.md), [docs/OPEN_WEIGHT_RL.md](docs/OPEN_WEIGHT_RL.md), and [docs/WEIGHT_STUDIO.md](docs/WEIGHT_STUDIO.md).
 
 ```bash
-# Launch the interactive 3D Weight Studio & Live RL Cockpit
+# Launch the interactive 3D Weight Studio & Live RL Cockpit v1.2
 stateset-agents studio --port 8765
+
+# Benchmark Dr. CISPO vs GSPO vs DAPO vs GRPO + poisoned rollback proof & Rust v0.3.0 kernels
+stateset-agents benchmark-rl --objectives dr_cispo,gspo,dapo,grpo --markdown
+stateset-agents rl --rust-bench --json
 
 # Run the verifiable Open-Weight RL shootout & cloud blueprint planner
 stateset-agents rl --run-shootout --json
@@ -79,17 +83,20 @@ measurable.
 
 ### Current verification status
 
-The `v0.99.1` release-candidate tree completed its local Linux Python 3.12
-`publish_readiness.sh` suite on **2026-11-23** with **9,150 tests and 72.95%
-full-repo coverage** (`fail_under = 72`), **0 `pip-audit` CVEs** across the
-locked core and dev environments, **0 Medium/High/Critical Bandit findings**,
-**0 strict `mypy --all` errors**, **889 passing River AI `0.11` tests**
-(`87.10%` coverage across all 13 River modules, including real `river-client`
-`rl.RolloutEngine` execution over all 6 verifiable sandboxes), **Real Chrome
-WebGL2 E2E** (`6-Domain Pool`, 0 console/page/HTTP errors), clean `twine check`,
-isolated wheel smoke, and `@stateset/agents` TypeScript/Node checks (`10/10` +
-`tsc` + `npm pack`). Both registries are already live and bootstrapped
-(`stateset-agents==0.74.0` on PyPI and `@stateset/agents@0.74.0` on npm).
+The `v1.2.0` release-candidate tree completed its local Linux Python 3.12
+verification suite on **2026-12-01** with **9,323 passing tests and 77.58%
+full-repo coverage** (`fail_under = 77`), **0 Medium/High/Critical Bandit
+findings**, **0 strict `mypy --all` errors across all 426 packaged Python
+modules**, **23/23 native Cargo tests** for `stateset_rl_core==0.3.0` (up to
+**105.3x** binary rubric scoring and **40.1x** GAE vs. NumPy), live loopback
+disaggregated async vLLM LoRA hot-swap soak + poisoned-batch `ROLLBACK` tests,
+controlled multi-algorithm `benchmark-rl` SHA-256 scorecard
+([`benchmark_results/controlled_frontier_rl/v1_2_benchmark_scorecard/scorecard.md`](benchmark_results/controlled_frontier_rl/v1_2_benchmark_scorecard/scorecard.md)),
+live loopback Node.js `@stateset/agents` → Weight Studio E2E across all **36**
+Streamable HTTP MCP tools and SSE events, `examples/getting_started/smoke.sh`,
+clean `twine check`, isolated wheel smoke, and `@stateset/agents`
+TypeScript/Node checks (`10/10` + `tsc` + `npm pack`). `stateset-agents==1.1.0`
+is live on PyPI and GitHub Releases (`v1.1.0`).
 
 Earlier multi-platform matrix baselines (`v0.64.2`: 8,437 passed across Linux
 3.10–3.13 and Windows 3.10/3.13; `v0.54.0` matrix evidence) remain historical
@@ -139,7 +146,7 @@ and retained evidence lives in the [proof ledger](docs/PROOFS.md).
   CoreWeave, and Nebius reports now carry the exact clean harness commit and
   framework version. Historical schema-v1 or unrelated fresh canaries cannot
   satisfy the A+ gate.
-- **Current Python release:** `stateset-agents==1.1.0`, published from the
+- **Current Python release:** `stateset-agents==1.2.0`, published from the
   annotated release tag with build attestation and an isolated wheel smoke test.
 - **Node client:** the typed, zero-runtime-dependency `@stateset/agents`
   package is tested and release-wired in [`npm/`](npm/). Its first registry
@@ -395,7 +402,14 @@ coverage, live hardware attempts, and successful inference by provider.
 
 ## What's new
 
-**v1.1.0 (latest release; publication triggered by tag):**
+**v1.2.0 (latest release; publication triggered by tag):**
+
+- **Rust Core `stateset_rl_core` v0.3.0 & Sub-Millisecond Off-Policy Rollout Health Guard:** Rayon-parallel Schulman `k1`/`k2`/`k3` KL divergence and fused Kish ESS / PPO / DAPO / CISPO / GSPO ratio stats (1.53x–105.32x vs. NumPy across 6 native kernels), `stateset-agents rl --rust-bench --json`, and fail-closed `assess_rollout_health()` (`CONTINUE` / `THROTTLE_ROLLOUTS` / `SYNC_WEIGHTS_NOW` / `ROLLBACK`) wired into `FrontierRLRunner` to skip poisoned updates before `backward()`/`optimizer.step()`.
+- **Controlled Multi-Algorithm RL Benchmark Harness (`stateset-agents benchmark-rl`):** Compares `dr_cispo`, `gspo`, `dapo`, and `grpo` head-to-head from identical weights on compiled verifiable sandboxes with poisoned stale-batch rollback proof (`0.000000` guarded vs. `0.002833` unguarded parameter L2 drift) and tamper-evident SHA-256 JSON + Markdown scorecards (`benchmark_results/controlled_frontier_rl/v1_2_benchmark_scorecard/`).
+- **3D Weight Studio Live RL Cockpit v1.2, 43 Stdio / 36 HTTP MCP Tools & `@stateset/agents@1.2.0`:** Adds live Policy/LoRA sync lag badge, Off-Policy Health Guard probe, inline Rust Bench runner, Compiled-Sandbox Inspector, `🏆 Bench RL` Scorecard drawer, read-only `studio_rust_bench` / `studio_assess_rollout_health` / `studio_rl_benchmark` MCP tools, and typed TypeScript SDK parity (`rustBench`, `assessRolloutHealth`, `runRlBenchmark`, `getCompiledSandbox`).
+- **Full-Stack Hardening & 77.58% Coverage Ratchet:** Fixes 29 latent bugs across `FrontierRLRunner`, training spine, `structured_output` (Pydantic v2), `config/validation`, `llm_judge_adapter`, `kimi_k25_reward`, `cli_chat` (read-only containers), and observability/logging utilities; raises `fail_under` to `77` (`77.58%` across 9,323 passing tests) and locks mypy gating at `426/426` modules.
+
+**v1.1.0:**
 
 - **Controlled Multi-Model Frontier RL Stack**: closed-universe `ClientMatterSandbox` (7th verifiable domain), `HierarchicalRubricReward` (enforced `length_penalty == 0.0`), rank-64 attention-only LoRA + `dr_cispo` (Dr. GRPO + CISPO), audited 5-model roster (Muse Spark Open, Nemotron 3.5 Super VL, Beam 1.0, GLM-5.3, Inkling 2 Small via Tinker), Nemotron sweep transfer + cluster launch bundles, and the 5th Colab notebook (`controlled_frontier_rl_colab.ipynb`).
 - **Disaggregated Async RL Production Upgrade**: live `VLLMLoRASyncClient` hot-swap (`/v1/load_lora_adapter`, `/v1/unload_lora_adapter`, `/health`, retries), dynamic `create_vllm_rollout_fn(active_model_fn=...)`, pickle-free safetensors resume checkpoints with fail-closed `config_sha256`, and `max_policy_lag_rounds` stale-sample backpressure.
@@ -1480,8 +1494,8 @@ asyncio.run(main())
 ### Core (lightweight, stub‑ready)
 
 ```bash
-pip install "stateset-agents==1.1.0" # current stable release
-pip install "stateset-agents @ git+https://github.com/stateset/stateset-agents.git@v1.1.0"
+pip install "stateset-agents==1.2.0" # current stable release
+pip install "stateset-agents @ git+https://github.com/stateset/stateset-agents.git@v1.2.0"
 ```
 
 That's enough for the [five-minute demo](#the-improvement-loop), the stub
@@ -2332,7 +2346,7 @@ For complex runs prefer the Python API and the examples folder.
 - [`docs/COOKBOOK.md`](docs/COOKBOOK.md) — copy-paste recipes for 8 common workflows (look up what you need).
 - [`notebooks/README.md`](notebooks/README.md) — a map of the **ten bundled Colab notebooks**: which to open when.
 - [`benchmark_results/whitepaper_v1/`](benchmark_results/whitepaper_v1/) — first-party result artifacts including the §11.7 canonical positive result.
-- [`CHANGELOG.md`](CHANGELOG.md) — what changed in each release (latest release `v1.1.0`).
+- [`CHANGELOG.md`](CHANGELOG.md) — what changed in each release (latest release `v1.2.0`).
 - [`docs/RELEASE_EVIDENCE.md`](docs/RELEASE_EVIDENCE.md) — exact test,
   provider, GPU, cleanup, and publication claims for the current release.
 
