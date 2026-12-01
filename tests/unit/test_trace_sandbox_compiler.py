@@ -689,3 +689,109 @@ def test_cli_frontier_subcommands_coverage(tmp_path: Path) -> None:
     )
     assert r_comp.exit_code == 0, r_comp.output
     assert json.loads(r_comp.stdout)["compiled_count"] == 1
+
+    # frontier-models, frontier-sft, frontier-rl --write-config, controlled-study --export-bundles
+    r_fm = runner.invoke(app, ["frontier-models"])
+    assert r_fm.exit_code == 0, r_fm.output
+    r_fm_one = runner.invoke(app, ["frontier-models", "--model", "beam-1.0"])
+    assert r_fm_one.exit_code == 0, r_fm_one.output
+    r_fm_bad = runner.invoke(app, ["frontier-models", "--model", "nonexistent-model"])
+    assert r_fm_bad.exit_code != 0
+
+    sft_cfg = tmp_path / "beam_sft_cfg.json"
+    r_sft_w = runner.invoke(
+        app, ["frontier-sft", "--model", "beam-1.0", "--write-config", str(sft_cfg)]
+    )
+    assert r_sft_w.exit_code == 0, r_sft_w.output
+    assert sft_cfg.is_file()
+    r_sft_dry = runner.invoke(app, ["frontier-sft", "--config", str(sft_cfg)])
+    assert r_sft_dry.exit_code == 0, r_sft_dry.output
+
+    rl_cfg_out = tmp_path / "beam_rl_preview.json"
+    r_rl_w = runner.invoke(
+        app, ["frontier-rl", "--model", "beam-1.0", "--write-config", str(rl_cfg_out)]
+    )
+    assert r_rl_w.exit_code == 0, r_rl_w.output
+    assert rl_cfg_out.is_file()
+
+    kit_dir = tmp_path / "study_kit_cli"
+    r_kit = runner.invoke(
+        app,
+        [
+            "controlled-study",
+            "--output-dir",
+            str(kit_dir),
+            "--export-bundles",
+            "--vllm-rollout-url",
+            "http://127.0.0.1:8000/v1",
+        ],
+    )
+    assert r_kit.exit_code == 0, r_kit.output
+    assert any(kit_dir.rglob("run_all_5_models.sh"))
+
+    # compile-sandbox without --demo or --traces fails cleanly
+    r_comp_err = runner.invoke(app, ["compile-sandbox", "--output-dir", str(out_dir)])
+    assert r_comp_err.exit_code != 0
+
+
+def test_rust_rubric_fast_path_rl_rust_bench_and_sandbox_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    from stateset_agents.cli import app
+    from stateset_agents.core.rust_accelerator import benchmark_rust_kernels
+    from stateset_agents.rewards.rubric_reward import (
+        CriterionVerdict,
+        RubricRewardConfig,
+        score_rubric_verdicts,
+    )
+
+    # 1. Verify score_rubric_verdicts parity between Rust fast path and pure-Python fallback
+    verdicts = [
+        CriterionVerdict("c1", "clause", True),
+        CriterionVerdict("c2", "clause", True),
+        CriterionVerdict("c3", "notice", False),
+    ]
+    cfg = RubricRewardConfig()
+    primary = score_rubric_verdicts(verdicts, cfg)
+    monkeypatch.setitem(sys.modules, "stateset_rl_core", None)
+    fallback = score_rubric_verdicts(verdicts, cfg)
+    assert primary == fallback
+    assert primary["length_penalty"] == 0.0
+    monkeypatch.undo()
+
+    # 2. Verify benchmark_rust_kernels & stateset-agents rl --rust-bench --json
+    bench = benchmark_rust_kernels(repeats=1)
+    assert set(bench["kernels"]) == {
+        "compute_dr_grpo_advantages",
+        "compute_dr_cispo_batch_loss",
+        "batch_score_hierarchical_rubrics",
+        "batch_compute_gae",
+    }
+    for stats in bench["kernels"].values():
+        assert stats["max_abs_err"] <= 1e-9
+
+    runner = CliRunner()
+    r_rl = runner.invoke(app, ["rl", "--rust-bench", "--json"])
+    assert r_rl.exit_code == 0, r_rl.output
+    rl_payload = json.loads(r_rl.stdout)
+    assert "rust_benchmark" in rl_payload
+    assert len(rl_payload["rust_benchmark"]["kernels"]) == 4
+
+    # 3. Exercise CompiledTraceSandbox tool listing, empty draft, step exhaustion, & JSON array loader
+    rec = demo_production_traces()[0]
+    json_array_path = tmp_path / "array_traces.json"
+    json_array_path.write_text(json.dumps([rec.to_dict()]), encoding="utf-8")
+    loaded = load_production_traces(json_array_path)
+    assert len(loaded) == 1
+
+    task = compile_trace_to_task(rec, max_steps=2)
+    sb = CompiledTraceSandbox(task)
+    tool_names = {t["name"] for t in sb.list_tools()}
+    assert "draft_work_product" in tool_names and "signal_complete" in tool_names
+    empty_draft = sb.call_tool("draft_work_product", {"content": "   "})
+    assert empty_draft["ok"] is False and empty_draft["isError"] is True
+    sb.call_tool("signal_complete", {})
+    exhausted = sb.call_tool("signal_complete", {})
+    assert exhausted["ok"] is False and exhausted["done"] is True

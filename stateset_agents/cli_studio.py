@@ -850,6 +850,11 @@ def rl_blueprint_command(
         "--run-shootout",
         help="Run the live chunked-loss numerical parity, VRAM & disaggregated RL shootout.",
     ),
+    rust_bench: bool = typer.Option(
+        False,
+        "--rust-bench",
+        help="Benchmark native stateset_rl_core Rust kernels vs. NumPy/Python fallback parity.",
+    ),
     workspace: Path = typer.Option(
         Path("."),
         "--workspace",
@@ -897,6 +902,11 @@ def rl_blueprint_command(
             plan["warm_start_result"] = run_surgical_warm_start(
                 cfg, workspace_root=workspace
             )
+
+        if rust_bench:
+            from stateset_agents.core.rust_accelerator import benchmark_rust_kernels
+
+            plan["rust_benchmark"] = benchmark_rust_kernels(repeats=3)
 
         if run_shootout:
             import asyncio

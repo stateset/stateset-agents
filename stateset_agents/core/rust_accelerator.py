@@ -671,6 +671,83 @@ class RunningRewardNormalizer:
         self.count = 0
 
 
+def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
+    """Benchmark native ``stateset_rl_core`` kernels against bit-exact Python/NumPy fallbacks."""
+    import time
+
+    global _RUST_AVAILABLE
+    reps = max(1, int(repeats))
+    rng = np.random.default_rng(42)
+    enabled = bool(_RUST_AVAILABLE)
+    rust_ver = getattr(_rust_core, "__version__", None) if enabled else None
+
+    def _time_fn(fn: Any) -> tuple[Any, float]:
+        out = fn()
+        t0 = time.perf_counter()
+        for _ in range(reps):
+            out = fn()
+        return out, round((time.perf_counter() - t0) * 1000.0 / reps, 3)
+
+    rewards_2d = rng.random((2048, 8), dtype=np.float64)
+    lp_cur = -rng.random((128, 256), dtype=np.float64) * 3.0 - 0.1
+    lp_old = lp_cur + rng.normal(0.0, 0.8, size=(128, 256))
+    adv = rng.normal(0.0, 1.0, size=(128,))
+    mask = (rng.random((128, 256)) > 0.15).astype(np.float64)
+    batch_mat = rng.random((4096, 8)) > 0.3
+    group_ids = np.array([0, 0, 1, 1, 2, 2, 3, 3], dtype=np.int64)
+    all_r = [rng.normal(0.0, 1.0, size=(128,)) for _ in range(256)]
+    all_v = [rng.normal(0.0, 1.0, size=(129,)) for _ in range(256)]
+
+    workloads: list[tuple[str, Any, Any]] = [
+        (
+            "compute_dr_grpo_advantages",
+            lambda: compute_dr_grpo_advantages(rewards_2d),
+            lambda a, b: float(np.max(np.abs(a - b))),
+        ),
+        (
+            "compute_dr_cispo_batch_loss",
+            lambda: compute_dr_cispo_batch_loss(
+                lp_cur, lp_old, adv, mask, is_cap=5.0, max_completion_length=256
+            ),
+            lambda a, b: float(max(abs(x - y) for x, y in zip(a, b, strict=True))),
+        ),
+        (
+            "batch_score_hierarchical_rubrics",
+            lambda: batch_score_hierarchical_rubrics(batch_mat, group_ids),
+            lambda a, b: float(np.max(np.abs(a - b))),
+        ),
+        (
+            "batch_compute_gae",
+            lambda: batch_compute_gae(all_r, all_v, 0.99, 0.95),
+            lambda a, b: float(
+                max(float(np.max(np.abs(x - y))) for x, y in zip(a, b, strict=True))
+            ),
+        ),
+    ]
+
+    kernels: dict[str, dict[str, float]] = {}
+    for name, fn, err_fn in workloads:
+        primary_out, primary_ms = _time_fn(fn)
+        _RUST_AVAILABLE = False
+        try:
+            fallback_out, fallback_ms = _time_fn(fn)
+        finally:
+            _RUST_AVAILABLE = enabled
+        kernels[name] = {
+            "rust_ms": primary_ms,
+            "python_ms": fallback_ms,
+            "speedup_x": round(fallback_ms / max(primary_ms, 1e-6), 2),
+            "max_abs_err": err_fn(primary_out, fallback_out),
+        }
+
+    return {
+        "rust_available": enabled,
+        "rust_core_version": rust_ver,
+        "repeats": reps,
+        "kernels": kernels,
+    }
+
+
 __all__ = [
     "is_rust_available",
     "compute_group_advantages",
@@ -686,6 +763,7 @@ __all__ = [
     "compute_dr_cispo_batch_loss",
     "score_hierarchical_rubric",
     "batch_score_hierarchical_rubrics",
+    "benchmark_rust_kernels",
     "compute_reward_statistics",
     "RunningRewardNormalizer",
 ]

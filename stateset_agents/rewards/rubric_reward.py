@@ -535,9 +535,6 @@ def score_rubric_verdicts(
         }
 
     total_criteria = len(verdicts)
-    passed_criteria = sum(1 for v in verdicts if v.passed)
-    criteria_fraction = passed_criteria / total_criteria
-
     grouped: dict[str, list[CriterionVerdict]] = {}
     for verdict in verdicts:
         grouped.setdefault(verdict.issue_group, []).append(verdict)
@@ -555,6 +552,42 @@ def score_rubric_verdicts(
             "passed_in_full": full_pass,
         }
 
+    # Optional zero-dependency native Rust fast path (stateset_rl_core v0.2.0+)
+    rust_scored: dict[str, Any] | None = None
+    try:
+        import stateset_rl_core as _rust_core
+
+        if hasattr(_rust_core, "score_hierarchical_rubric"):
+            rust_scored = dict(
+                _rust_core.score_hierarchical_rubric(
+                    [bool(v.passed) for v in verdicts],
+                    [str(v.issue_group) for v in verdicts],
+                    float(cfg.criteria_weight),
+                    float(cfg.issue_group_weight),
+                    float(cfg.all_pass_bonus),
+                )
+            )
+    except ImportError:
+        rust_scored = None
+
+    if rust_scored is not None:
+        return {
+            "reward": float(rust_scored["reward"]),
+            "criteria_passed": int(rust_scored["criteria_passed"]),
+            "criteria_total": int(rust_scored["criteria_total"]),
+            "criteria_fraction": float(rust_scored["criteria_fraction"]),
+            "issue_groups_passed": int(rust_scored["issue_groups_passed"]),
+            "issue_groups_total": int(rust_scored["issue_groups_total"]),
+            "issue_group_fraction": float(rust_scored["issue_group_fraction"]),
+            "all_criteria_passed": bool(rust_scored["all_criteria_passed"]),
+            "all_pass_bonus_awarded": float(rust_scored["all_pass_bonus_awarded"]),
+            "length_penalty": 0.0,
+            "issue_groups": issue_groups_summary,
+            "verdicts": [v.to_dict() for v in verdicts],
+        }
+
+    passed_criteria = sum(1 for v in verdicts if v.passed)
+    criteria_fraction = passed_criteria / total_criteria
     total_groups = len(grouped)
     issue_group_fraction = groups_passed_in_full / total_groups
     all_passed = passed_criteria == total_criteria
