@@ -200,6 +200,17 @@ def frontier_rl(
         "--opd-adv-clip",
         help="Symmetric clip bound for dense per-token OPD reverse-KL advantages.",
     ),
+    sdpo_coef: float = typer.Option(
+        0.0,
+        "--sdpo-coef",
+        min=0.0,
+        help="Zero-teacher Self-Distilled Policy Optimization (SDPO) coefficient (0.0 disables SDPO).",
+    ),
+    sdpo_adv_clip: float = typer.Option(
+        5.0,
+        "--sdpo-adv-clip",
+        help="Symmetric clip bound for dense per-token SDPO hindsight reverse-KL advantages.",
+    ),
 ) -> None:
     """Preview, export cluster launch bundles, or execute rank-64 Dr. GRPO + CISPO RL."""
     from stateset_agents.core.client_matter_sandbox import load_client_matter_tasks
@@ -292,6 +303,8 @@ def frontier_rl(
                 use_adaptive_curriculum=adaptive_curriculum,
                 opd_coef=opd_coef,
                 opd_adv_clip=opd_adv_clip,
+                sdpo_coef=sdpo_coef,
+                sdpo_adv_clip=sdpo_adv_clip,
             )
             typer.echo(json.dumps(result.to_dict(), indent=2))
             return
@@ -619,6 +632,11 @@ def benchmark_rl(
         "--markdown",
         help="Print the GitHub-flavored Markdown scorecard instead of JSON.",
     ),
+    sdpo_branching_proof: bool = typer.Option(
+        True,
+        "--sdpo-branching-proof/--no-sdpo-branching-proof",
+        help="Include zero-teacher SDPO plateau-escape and entropy-guided branching TreeRPO proof.",
+    ),
 ) -> None:
     """Run a controlled multi-algorithm RL benchmark scorecard (dr_cispo vs gspo vs dapo vs grpo)."""
     from stateset_agents.evaluation.rl_benchmark import (
@@ -639,6 +657,7 @@ def benchmark_rl(
             include_poisoned_stress_test=stress_test,
             include_rust_kernel_bench=rust_bench,
             traces_path=str(traces) if traces is not None else None,
+            include_sdpo_branching_proof=sdpo_branching_proof,
         )
         scorecard = run_rl_benchmark(cfg, output_dir=output_dir)
         if as_markdown:

@@ -65,6 +65,7 @@ class RLBenchmarkConfig:
     traces_path: str | None = None
     include_turn_credit_ablation: bool = True
     include_opd_proof: bool = True
+    include_sdpo_branching_proof: bool = True
 
     def __post_init__(self) -> None:
         if not self.objectives:
@@ -173,6 +174,34 @@ class OPDDistillationProofResult:
 
 
 @dataclass
+class SDPOBranchingProofResult:
+    """Head-to-head proof of zero-teacher SDPO plateau escape + entropy-guided branching TreeRPO."""
+
+    sdpo_initial_reverse_kl_k3: float
+    sdpo_final_reverse_kl_k3: float
+    sdpo_kl_reduction_pct: float
+    sdpo_optimizer_steps: int
+    sdpo_outcome_only_steps: int
+    sdpo_parameter_l2_delta: float
+    selected_fork_turns: list[int]
+    peak_uncertainty_turn: int
+    tree_node_count: int
+    tree_leaf_count: int
+    tree_branch_points: int
+    prefix_sharing_savings: float
+    max_sibling_advantage_sum_abs: float
+    tree_parameter_l2_delta: float
+    tree_pass_at_1: float
+    tree_pass_at_3: float
+    tree_tau_pass_pow_3: float
+    rust_accelerated: bool
+    proof_passed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class RLBenchmarkScorecard:
     """Tamper-evident multi-algorithm RL benchmark scorecard."""
 
@@ -191,6 +220,7 @@ class RLBenchmarkScorecard:
     markdown_path: str | None = None
     turn_credit_ablation: TurnCreditAblationResult | None = None
     opd_distillation_proof: OPDDistillationProofResult | None = None
+    sdpo_branching_proof: SDPOBranchingProofResult | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -215,6 +245,11 @@ class RLBenchmarkScorecard:
             "opd_distillation_proof": (
                 self.opd_distillation_proof.to_dict()
                 if self.opd_distillation_proof is not None
+                else None
+            ),
+            "sdpo_branching_proof": (
+                self.sdpo_branching_proof.to_dict()
+                if self.sdpo_branching_proof is not None
                 else None
             ),
             "rust_kernel_benchmark": self.rust_kernel_benchmark,
@@ -337,6 +372,40 @@ class RLBenchmarkScorecard:
                 ]
             )
 
+        if self.sdpo_branching_proof is not None:
+            sb_p = self.sdpo_branching_proof
+            sec_sb = (
+                3
+                + (1 if self.turn_credit_ablation is not None else 0)
+                + (1 if self.opd_distillation_proof is not None else 0)
+            )
+            lines.extend(
+                [
+                    "",
+                    f"## {sec_sb}. Zero-Teacher SDPO & Entropy-Guided Branching TreeRPO Proof",
+                    "",
+                    "| Mechanism | Key Measurement | Baseline / Control | Delta / Sharing | Param Δ L2 | Proof |",
+                    "|---|---|---|---|---:|---|",
+                    (
+                        f"| Zero-Teacher SDPO (`sdpo_coef=1.0`, 0 external teacher) | "
+                        f"Rev-KL `{sb_p.sdpo_initial_reverse_kl_k3:.4f}` → `{sb_p.sdpo_final_reverse_kl_k3:.4f}` ({sb_p.sdpo_optimizer_steps} steps) | "
+                        f"Outcome-Only RL: `{sb_p.sdpo_outcome_only_steps}` steps (STALLED) | "
+                        f"**{sb_p.sdpo_kl_reduction_pct:+.1f}%** KL reduction | "
+                        f"`{sb_p.sdpo_parameter_l2_delta:.6f}` | "
+                        f"{'PASS' if sb_p.proof_passed else 'FAIL'} |"
+                    ),
+                    (
+                        f"| Branching TreeRPO (`from_snapshot` + Rust v0.5.0) | "
+                        f"Fork turn `{sb_p.selected_fork_turns}` (peak=`{sb_p.peak_uncertainty_turn}`), "
+                        f"`{sb_p.tree_leaf_count}` leaves, `pass@3={sb_p.tree_pass_at_3:.2f}`, `pass^3={sb_p.tree_tau_pass_pow_3:.2f}` | "
+                        f"Sibling adv sum `{sb_p.max_sibling_advantage_sum_abs:.1e}` | "
+                        f"**{sb_p.prefix_sharing_savings * 100:.1f}%** KV-prefix reuse | "
+                        f"`{sb_p.tree_parameter_l2_delta:.6f}` | "
+                        f"{'PASS' if sb_p.proof_passed else 'FAIL'} |"
+                    ),
+                ]
+            )
+
         if self.rust_kernel_benchmark is not None:
             rb = self.rust_kernel_benchmark
             mode = (
@@ -348,6 +417,7 @@ class RLBenchmarkScorecard:
                 3
                 + (1 if self.turn_credit_ablation is not None else 0)
                 + (1 if self.opd_distillation_proof is not None else 0)
+                + (1 if self.sdpo_branching_proof is not None else 0)
             )
             lines.extend(
                 [
@@ -973,7 +1043,399 @@ def run_rl_benchmark(
                 ),
             )
 
-        # 5. Optional native Rust vs NumPy kernel benchmark
+        # 5. Optional Zero-Teacher SDPO + Entropy-Guided Branching TreeRPO proof
+        sdpo_branch_res: SDPOBranchingProofResult | None = None
+        if cfg.include_sdpo_branching_proof:
+            from stateset_agents.training.on_policy_distill import (
+                collect_branching_tree_rollouts,
+                compute_sdpo_hindsight_logprobs,
+                compute_teacher_logprobs_local,
+            )
+
+            class _CausalSDPOLM(nn.Module):
+                def __init__(self, vocab_size: int = 48, dim: int = 16) -> None:
+                    super().__init__()
+                    self.embed = nn.Embedding(vocab_size, dim)
+                    self.q_proj = nn.Linear(dim, dim, bias=False)
+                    self.k_proj = nn.Linear(dim, dim, bias=False)
+                    self.v_proj = nn.Linear(dim, dim, bias=False)
+                    self.o_proj = nn.Linear(dim, dim, bias=False)
+                    self.lm_head = nn.Linear(dim, vocab_size, bias=False)
+
+                def forward(self, input_ids: torch.Tensor) -> Any:
+                    h = self.embed(input_ids)
+                    q = self.q_proj(h).unsqueeze(1)
+                    k = self.k_proj(h).unsqueeze(1)
+                    v = self.v_proj(h).unsqueeze(1)
+                    attn = F.scaled_dot_product_attention(
+                        q, k, v, is_causal=True
+                    ).squeeze(1)
+                    return type(
+                        "Out", (), {"logits": self.lm_head(self.o_proj(h + attn))}
+                    )()
+
+            torch.manual_seed(cfg.seed + 1400)
+            sdpo_base = _CausalSDPOLM()
+            with torch.no_grad():
+                for p in sdpo_base.parameters():
+                    p.mul_(1.6)
+            sdpo_base_state = {
+                k: v.detach().clone() for k, v in sdpo_base.state_dict().items()
+            }
+
+            sdpo_stu_ids = torch.tensor(
+                [[1, 2, 10, 11, 12, 13, 14, 15], [1, 3, 20, 21, 22, 23, 24, 25]],
+                dtype=torch.long,
+            )
+            sdpo_stu_mask = torch.tensor(
+                [[0, 0, 1, 1, 1, 1, 1, 1], [0, 0, 1, 1, 1, 1, 1, 1]],
+                dtype=torch.float32,
+            )
+            # Privileged hindsight feedback prefix tokens prepended before identical prompt+response
+            sdpo_hind_ids = torch.tensor(
+                [
+                    [30, 31, 32, 33, 1, 2, 10, 11, 12, 13, 14, 15],
+                    [34, 35, 36, 37, 1, 3, 20, 21, 22, 23, 24, 25],
+                ],
+                dtype=torch.long,
+            )
+            sdpo_hind_mask = torch.tensor(
+                [
+                    [0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1],
+                    [0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1],
+                ],
+                dtype=torch.float32,
+            )
+            sdpo_mask_np = sdpo_stu_mask[:, 1:].cpu().to(torch.float64).numpy()
+
+            # Measure reverse-KL against the student's own hindsight-conditioned self-teacher
+            def _measure_sdpo_gap(student_m: Any) -> float:
+                s_lp = (
+                    compute_teacher_logprobs_local(
+                        student_m, sdpo_stu_ids, sdpo_stu_mask
+                    )
+                    .cpu()
+                    .to(torch.float64)
+                    .numpy()
+                )
+                h_lp = (
+                    compute_sdpo_hindsight_logprobs(
+                        student_m, sdpo_stu_mask, sdpo_hind_ids, sdpo_hind_mask
+                    )
+                    .cpu()
+                    .to(torch.float64)
+                    .numpy()
+                )
+                kl_mean, _, _ = rust_accelerator.compute_token_kl_divergence(
+                    s_lp, h_lp, sdpo_mask_np, estimator="k3"
+                )
+                return float(kl_mean)
+
+            def _zero_reward_sdpo_rollout(
+                student_m: Any,
+                _t: Any,
+                _sb: ClientMatterSandbox,
+                r_idx: int,
+                ro_idx: int,
+            ) -> FrontierRolloutSample:
+                idx = ro_idx % 2
+                seq = sdpo_stu_ids[idx].tolist()
+                msk = [int(x) for x in sdpo_stu_mask[idx].tolist()]
+                h_seq = sdpo_hind_ids[idx].tolist()
+                h_msk = [int(x) for x in sdpo_hind_mask[idx].tolist()]
+                t_seq = torch.tensor([seq], dtype=torch.long)
+                with torch.no_grad():
+                    logits = student_m(t_seq).logits
+                    lp = F.log_softmax(logits[:, :-1, :].to(torch.float32), dim=-1)
+                    old_lp = [
+                        float(x)
+                        for x in lp.gather(-1, t_seq[:, 1:].unsqueeze(-1))
+                        .squeeze(-1)[0]
+                        .cpu()
+                        .tolist()
+                    ]
+                return FrontierRolloutSample(
+                    input_ids=seq,
+                    response_mask=msk,
+                    old_logprobs=old_lp,
+                    deliverable_text="zero_reward_sdpo_episode",
+                    reward=0.0,
+                    policy_version=r_idx,
+                    hindsight_input_ids=h_seq,
+                    hindsight_response_mask=h_msk,
+                )
+
+            def _run_sdpo_arm(sdpo_c: float) -> tuple[Any, float, int]:
+                m_sd = _CausalSDPOLM()
+                m_sd.load_state_dict(sdpo_base_state)
+                s_cfg = FrontierRLConfig(
+                    model="beam-1.0",
+                    objective="dr_cispo",
+                    lora_rank=4,
+                    lora_alpha=8,
+                    learning_rate=2e-2,
+                    rollout_group_size=2,
+                    seed=cfg.seed,
+                )
+                s_runner = FrontierRLRunner(
+                    s_cfg,
+                    model=m_sd,
+                    apply_lora=False,
+                    rollout_fn=_zero_reward_sdpo_rollout,
+                    update_epochs=1,
+                )
+                s_res = s_runner.train_client_matters(
+                    tasks[:1],
+                    rounds=4,
+                    output_dir=work_root
+                    / "sdpo_proof"
+                    / ("sdpo" if sdpo_c > 0 else "raw"),
+                    rollout_health_guard=False,
+                    sdpo_coef=sdpo_c,
+                    sdpo_rl_coef=0.0,
+                    sdpo_adv_clip=5.0,
+                )
+                with torch.no_grad():
+                    dsq = sum(
+                        float(
+                            torch.sum(
+                                (p.detach() - sdpo_base_state[name]).to(torch.float64)
+                                ** 2
+                            ).item()
+                        )
+                        for name, p in m_sd.named_parameters()
+                    )
+                steps = sum(r.optimizer_steps for r in s_res.rounds)
+                return m_sd, round(math.sqrt(dsq), 6), steps
+
+            sdpo_init_m = _CausalSDPOLM()
+            sdpo_init_m.load_state_dict(sdpo_base_state)
+            sdpo_init_kl = _measure_sdpo_gap(sdpo_init_m)
+            sdpo_trained_m, sdpo_delta, sdpo_steps = _run_sdpo_arm(1.0)
+            _sdpo_raw_m, sdpo_raw_delta, sdpo_raw_steps = _run_sdpo_arm(0.0)
+            sdpo_final_kl = _measure_sdpo_gap(sdpo_trained_m)
+            sdpo_red_pct = (
+                ((sdpo_init_kl - sdpo_final_kl) / sdpo_init_kl) * 100.0
+                if sdpo_init_kl > 1e-12
+                else 0.0
+            )
+
+            # Entropy-guided branching TreeRPO over a real ClientMatterSandbox with snapshotting
+            tree_task = tasks[0]
+            base_sb = ClientMatterSandbox(tree_task)
+            key_doc = (
+                tree_task.key_filenames[0]
+                if tree_task.key_filenames
+                else tree_task.documents[0].filename
+            )
+            strong_deliverable = (
+                " ".join(
+                    kw for c in tree_task.criteria for kw in c.required_keywords[:2]
+                )
+                or tree_task.instruction
+            )
+            weak_deliverable = (
+                tree_task.criteria[0].required_keywords[0]
+                if tree_task.criteria and tree_task.criteria[0].required_keywords
+                else "partial draft"
+            )
+
+            def _pilot_tree_rollout(sb_clone: ClientMatterSandbox) -> dict[str, Any]:
+                snaps: list[dict[str, Any]] = []
+                # Turn 0 (low entropy): list workspace files
+                snaps.append(sb_clone.snapshot())
+                sb_clone.call_tool("list_matter_files", {})
+                # Turn 1 (HIGH uncertainty fork point): ambiguous document selection
+                snaps.append(sb_clone.snapshot())
+                sb_clone.call_tool("read_document", {"filename": key_doc})
+                # Turn 2 (low entropy): partial weak draft
+                snaps.append(sb_clone.snapshot())
+                sb_clone.call_tool(
+                    "draft_work_product",
+                    {"title": "Pilot Draft", "content": weak_deliverable},
+                )
+                sb_clone.call_tool("signal_complete", {"summary": "pilot done"})
+                term_r, _ = sb_clone.verify(None)
+                return {
+                    "turn_entropies": [
+                        [0.14, 0.16],
+                        [1.92, 2.08, 1.85],
+                        [0.21, 0.19],
+                    ],
+                    "turn_snapshots": snaps,
+                    "turn_rewards": [0.08, 0.10, 0.0],
+                    "terminal_reward": float(term_r),
+                    "turn_labels": ["list_files", "pilot_read", "pilot_draft"],
+                    "payload": [1, 2, 10, 11, 12, 13],
+                }
+
+            def _branch_tree_rollout(
+                branch_sb: ClientMatterSandbox, _fork_t: int, b_idx: int
+            ) -> dict[str, Any]:
+                branch_sb.call_tool("read_document", {"filename": key_doc})
+                text = strong_deliverable if b_idx == 0 else "incomplete memo"
+                branch_sb.call_tool(
+                    "draft_work_product",
+                    {"title": f"Branch {b_idx}", "content": text},
+                )
+                branch_sb.call_tool("signal_complete", {"summary": f"branch {b_idx}"})
+                term_r, _ = branch_sb.verify(None)
+                return {
+                    "turn_rewards": [0.10, 0.0],
+                    "terminal_reward": float(term_r),
+                    "turn_labels": [f"b{b_idx}_read", f"b{b_idx}_draft"],
+                    "payload": [1, 2, 14 + b_idx * 4, 15 + b_idx * 4, 16, 17],
+                }
+
+            tree_res = collect_branching_tree_rollouts(
+                base_sb,
+                pilot_rollout_fn=_pilot_tree_rollout,
+                branch_rollout_fn=_branch_tree_rollout,
+                branch_factor=3,
+                max_forks=1,
+                min_uncertainty=0.8,
+            )
+            # Verify sandbox isolation & exact zero-sum sibling advantages at every branch fork
+            children_by_parent: dict[int, list[int]] = {}
+            for node in tree_res.nodes:
+                if node.parent_id >= 0:
+                    children_by_parent.setdefault(node.parent_id, []).append(
+                        node.node_id
+                    )
+            max_sib_sum_abs = 0.0
+            for _pid, ch_ids in children_by_parent.items():
+                if len(ch_ids) >= 2:
+                    s_sum = abs(
+                        sum(tree_res.credits.node_advantages[cid] for cid in ch_ids)
+                    )
+                    max_sib_sum_abs = max(max_sib_sum_abs, s_sum)
+
+            # Real PyTorch TreeRPO update using leaf branch advantages
+            tree_model = _BenchmarkLM()
+            tree_model.load_state_dict(base_state)
+            tree_opt = torch.optim.AdamW(tree_model.parameters(), lr=cfg.learning_rate)
+            tree_runner = FrontierRLRunner(
+                FrontierRLConfig(
+                    model="beam-1.0",
+                    objective="dr_cispo",
+                    lora_rank=4,
+                    lora_alpha=8,
+                    learning_rate=cfg.learning_rate,
+                    rollout_group_size=len(tree_res.leaf_node_ids),
+                    seed=cfg.seed,
+                ),
+                model=tree_model,
+                apply_lora=False,
+                update_epochs=1,
+            )
+            tree_samples: list[FrontierRolloutSample] = []
+            tree_leaf_advs: list[float] = []
+            for leaf_nid, payload_ids in zip(
+                tree_res.leaf_node_ids, tree_res.branch_payloads, strict=True
+            ):
+                seq_ids = list(payload_ids or [1, 2, 10, 11, 12, 13])
+                t_seq = torch.tensor([seq_ids], dtype=torch.long)
+                with torch.no_grad():
+                    lg = tree_model(t_seq).logits
+                    lp = F.log_softmax(lg[:, :-1, :].to(torch.float32), dim=-1)
+                    olp = [
+                        float(x)
+                        for x in lp.gather(-1, t_seq[:, 1:].unsqueeze(-1))
+                        .squeeze(-1)[0]
+                        .cpu()
+                        .tolist()
+                    ]
+                tree_samples.append(
+                    FrontierRolloutSample(
+                        input_ids=seq_ids,
+                        response_mask=[0, 0] + [1] * (len(seq_ids) - 2),
+                        old_logprobs=olp,
+                        deliverable_text="tree_branch",
+                        reward=float(tree_res.credits.node_values[leaf_nid]),
+                    )
+                )
+                # Propagate branch-fork sibling advantage down to each leaf
+                cur_n = leaf_nid
+                branch_adv = float(tree_res.credits.node_advantages[cur_n])
+                while cur_n > 0 and abs(branch_adv) < 1e-12:
+                    cur_n = tree_res.nodes[cur_n].parent_id
+                    if cur_n >= 0:
+                        branch_adv = float(tree_res.credits.node_advantages[cur_n])
+                tree_leaf_advs.append(branch_adv)
+
+            tree_runner._rl_step(
+                tree_model,
+                tree_opt,
+                tree_samples,
+                tree_leaf_advs,
+                rollout_health_guard=False,
+            )
+            with torch.no_grad():
+                tree_dsq = sum(
+                    float(
+                        torch.sum(
+                            (p.detach() - base_state[name]).to(torch.float64) ** 2
+                        ).item()
+                    )
+                    for name, p in tree_model.named_parameters()
+                )
+            tree_param_delta = round(math.sqrt(tree_dsq), 6)
+
+            # Evaluate Rust v0.5.0 pass@k and τ-bench pass^k on the branching rollouts
+            n_leaf = len(tree_res.leaf_rewards)
+            c_pass = sum(1 for r in tree_res.leaf_rewards if r >= 0.75)
+            k_hi = min(3, n_leaf)
+            passk = rust_accelerator.compute_pass_at_k_batch(
+                [n_leaf], [c_pass], [1, k_hi]
+            )
+            p_at_1 = float(passk["pass_at_k"][0])
+            p_at_3 = float(passk["pass_at_k"][1])
+            tau_p3 = float(passk["pass_pow_k_iid"][1])
+            peak_u_turn = int(
+                max(
+                    range(len(tree_res.turn_uncertainties)),
+                    key=lambda idx: tree_res.turn_uncertainties[idx],
+                )
+            )
+            sb_isolated = base_sb.steps_taken == 0 and not base_sb.completed
+
+            sdpo_branch_res = SDPOBranchingProofResult(
+                sdpo_initial_reverse_kl_k3=round(sdpo_init_kl, 6),
+                sdpo_final_reverse_kl_k3=round(sdpo_final_kl, 6),
+                sdpo_kl_reduction_pct=round(sdpo_red_pct, 2),
+                sdpo_optimizer_steps=sdpo_steps,
+                sdpo_outcome_only_steps=sdpo_raw_steps,
+                sdpo_parameter_l2_delta=sdpo_delta,
+                selected_fork_turns=list(tree_res.fork_turn_indices),
+                peak_uncertainty_turn=peak_u_turn,
+                tree_node_count=len(tree_res.nodes),
+                tree_leaf_count=tree_res.credits.leaf_count,
+                tree_branch_points=tree_res.credits.branch_point_count,
+                prefix_sharing_savings=round(
+                    tree_res.credits.prefix_sharing_savings, 6
+                ),
+                max_sibling_advantage_sum_abs=float(max_sib_sum_abs),
+                tree_parameter_l2_delta=tree_param_delta,
+                tree_pass_at_1=round(p_at_1, 4),
+                tree_pass_at_3=round(p_at_3, 4),
+                tree_tau_pass_pow_3=round(tau_p3, 4),
+                rust_accelerated=bool(
+                    tree_res.rust_accelerated and passk["rust_accelerated"]
+                ),
+                proof_passed=(
+                    sdpo_steps >= 4
+                    and sdpo_raw_steps == 0
+                    and sdpo_raw_delta == 0.0
+                    and sdpo_final_kl < sdpo_init_kl
+                    and sb_isolated
+                    and list(tree_res.fork_turn_indices) == [peak_u_turn]
+                    and tree_res.credits.prefix_sharing_savings > 0.0
+                    and max_sib_sum_abs < 1e-12
+                    and tree_param_delta > 0.0
+                ),
+            )
+
+        # 6. Optional native Rust vs NumPy kernel benchmark
         rust_bench = (
             rust_accelerator.benchmark_rust_kernels(repeats=cfg.rust_bench_repeats)
             if cfg.include_rust_kernel_bench
@@ -1004,6 +1466,7 @@ def run_rl_benchmark(
             output_dir=str(out_path) if out_path is not None else None,
             turn_credit_ablation=turn_credit_res,
             opd_distillation_proof=opd_proof_res,
+            sdpo_branching_proof=sdpo_branch_res,
         )
 
         if out_path is not None:
@@ -1027,6 +1490,7 @@ __all__ = [
     "PoisonedGuardStressResult",
     "TurnCreditAblationResult",
     "OPDDistillationProofResult",
+    "SDPOBranchingProofResult",
     "RLBenchmarkScorecard",
     "run_rl_benchmark",
 ]

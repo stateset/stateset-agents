@@ -822,6 +822,257 @@ pub fn compute_tree_branch_advantages_internal(
     })
 }
 
+/// Output of entropy-guided TreeRPO fork-point selection over multi-turn episodes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EntropyForkResult {
+    pub fork_turn_indices: Vec<Vec<usize>>,
+    pub turn_mean_uncertainty: Vec<Vec<f64>>,
+    pub turn_max_uncertainty: Vec<Vec<f64>>,
+    pub total_forks_selected: usize,
+    pub mean_prefix_reuse_fraction: f64,
+}
+
+/// Select highest-uncertainty decision turns per trajectory for entropy-guided
+/// TreeRPO branching while quantifying KV-prefix reuse potential.
+///
+/// ``token_uncertainties`` is a flattened ``[batch_size, seq_len]`` array of
+/// per-token entropies or negative log-probabilities (``-log p``).
+pub fn select_entropy_fork_points_internal(
+    token_uncertainties: &[f64],
+    mask: &[f64],
+    turn_spans: &[Vec<(usize, usize)>],
+    batch_size: usize,
+    seq_len: usize,
+    max_forks_per_episode: usize,
+    min_uncertainty: f64,
+) -> EntropyForkResult {
+    if batch_size == 0 || seq_len == 0 {
+        return EntropyForkResult {
+            fork_turn_indices: vec![],
+            turn_mean_uncertainty: vec![],
+            turn_max_uncertainty: vec![],
+            total_forks_selected: 0,
+            mean_prefix_reuse_fraction: 0.0,
+        };
+    }
+
+    let threshold = sanitize_f64(min_uncertainty).max(0.0);
+    let mut fork_turn_indices: Vec<Vec<usize>> = Vec::with_capacity(batch_size);
+    let mut turn_mean_uncertainty: Vec<Vec<f64>> = Vec::with_capacity(batch_size);
+    let mut turn_max_uncertainty: Vec<Vec<f64>> = Vec::with_capacity(batch_size);
+    let mut total_forks_selected = 0usize;
+    let mut reuse_sum = 0.0_f64;
+    let mut reuse_count = 0usize;
+
+    for b in 0..batch_size {
+        let row_base = b * seq_len;
+        let spans = match turn_spans.get(b) {
+            Some(s) => s.as_slice(),
+            None => &[],
+        };
+        let mut means: Vec<f64> = Vec::with_capacity(spans.len());
+        let mut maxes: Vec<f64> = Vec::with_capacity(spans.len());
+        let mut candidates: Vec<(usize, f64, f64)> = Vec::new();
+        let mut total_active_tokens = 0usize;
+
+        for (t_idx, &(s, e)) in spans.iter().enumerate() {
+            let lo = s.min(seq_len);
+            let hi = e.min(seq_len);
+            let mut sum_u = 0.0_f64;
+            let mut w_sum = 0.0_f64;
+            let mut max_u = 0.0_f64;
+            let mut active_cnt = 0usize;
+            if lo < hi {
+                for pos in lo..hi {
+                    let w = sanitize_f64(mask[row_base + pos]);
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let u = sanitize_f64(token_uncertainties[row_base + pos]).max(0.0);
+                    sum_u += u * w;
+                    w_sum += w;
+                    if u > max_u {
+                        max_u = u;
+                    }
+                    active_cnt += 1;
+                }
+            }
+            let mean_u = if w_sum > 0.0 { sum_u / w_sum } else { 0.0 };
+            means.push(mean_u);
+            maxes.push(max_u);
+            total_active_tokens += active_cnt;
+            if active_cnt > 0 && mean_u >= threshold {
+                candidates.push((t_idx, mean_u, max_u));
+            }
+        }
+
+        candidates.sort_by(|a, b_item| {
+            b_item
+                .1
+                .partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    b_item
+                        .2
+                        .partial_cmp(&a.2)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| a.0.cmp(&b_item.0))
+        });
+
+        let mut selected: Vec<usize> = candidates
+            .into_iter()
+            .take(max_forks_per_episode)
+            .map(|c| c.0)
+            .collect();
+        selected.sort_unstable();
+        total_forks_selected += selected.len();
+
+        if let Some(&first_fork) = selected.first() {
+            let fork_start = spans[first_fork].0.min(seq_len);
+            let mut prefix_active = 0usize;
+            for pos in 0..fork_start {
+                if sanitize_f64(mask[row_base + pos]) > 0.0 {
+                    prefix_active += 1;
+                }
+            }
+            if total_active_tokens > 0 {
+                reuse_sum += (prefix_active as f64) / (total_active_tokens as f64);
+                reuse_count += 1;
+            }
+        }
+
+        fork_turn_indices.push(selected);
+        turn_mean_uncertainty.push(means);
+        turn_max_uncertainty.push(maxes);
+    }
+
+    let mean_prefix_reuse_fraction = if reuse_count > 0 {
+        reuse_sum / (reuse_count as f64)
+    } else {
+        0.0
+    };
+
+    EntropyForkResult {
+        fork_turn_indices,
+        turn_mean_uncertainty,
+        turn_max_uncertainty,
+        total_forks_selected,
+        mean_prefix_reuse_fraction,
+    }
+}
+
+/// Batch enterprise reliability evaluation: unbiased Chen et al. ``pass@k``,
+/// unbiased without-replacement ``pass^k`` (all ``k`` sampled trials succeed),
+/// and τ-bench IID ``pass^k_iid = (c/n)^k``.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PassAtKBatchResult {
+    pub ks: Vec<usize>,
+    pub pass_at_k: Vec<f64>,
+    pub pass_pow_k: Vec<f64>,
+    pub pass_pow_k_iid: Vec<f64>,
+    pub eligible_tasks: Vec<usize>,
+    pub num_tasks: usize,
+}
+
+#[inline]
+pub fn single_pass_at_k(n: usize, c: usize, k: usize) -> f64 {
+    if k == 0 || n < k {
+        return 0.0;
+    }
+    let c_clamped = c.min(n);
+    if n - c_clamped < k {
+        return 1.0;
+    }
+    let mut fail_prob = 1.0_f64;
+    for j in 0..k {
+        fail_prob *= ((n - c_clamped - j) as f64) / ((n - j) as f64);
+    }
+    (1.0 - fail_prob).clamp(0.0, 1.0)
+}
+
+#[inline]
+pub fn single_pass_pow_k(n: usize, c: usize, k: usize) -> f64 {
+    if k == 0 || n < k {
+        return 0.0;
+    }
+    let c_clamped = c.min(n);
+    if c_clamped < k {
+        return 0.0;
+    }
+    let mut all_pass = 1.0_f64;
+    for j in 0..k {
+        all_pass *= ((c_clamped - j) as f64) / ((n - j) as f64);
+    }
+    all_pass.clamp(0.0, 1.0)
+}
+
+/// Compute overflow-free unbiased ``pass@k``, without-replacement ``pass^k``,
+/// and τ-bench IID ``pass^k`` across a batch of tasks.
+pub fn compute_pass_at_k_batch_internal(
+    total_samples: &[usize],
+    correct_samples: &[usize],
+    ks: &[usize],
+) -> PassAtKBatchResult {
+    let num_tasks = total_samples.len().min(correct_samples.len());
+    let num_ks = ks.len();
+    if num_tasks == 0 || num_ks == 0 {
+        return PassAtKBatchResult {
+            ks: ks.to_vec(),
+            pass_at_k: vec![0.0; num_ks],
+            pass_pow_k: vec![0.0; num_ks],
+            pass_pow_k_iid: vec![0.0; num_ks],
+            eligible_tasks: vec![0; num_ks],
+            num_tasks,
+        };
+    }
+
+    let mut pass_at_k = vec![0.0_f64; num_ks];
+    let mut pass_pow_k = vec![0.0_f64; num_ks];
+    let mut pass_pow_k_iid = vec![0.0_f64; num_ks];
+    let mut eligible_tasks = vec![0usize; num_ks];
+
+    for (ki, &k) in ks.iter().enumerate() {
+        if k == 0 {
+            continue;
+        }
+        let mut sum_at = 0.0_f64;
+        let mut sum_pow = 0.0_f64;
+        let mut sum_iid = 0.0_f64;
+        let mut elig = 0usize;
+
+        for i in 0..num_tasks {
+            let n = total_samples[i];
+            if n < k {
+                continue;
+            }
+            let c = correct_samples[i].min(n);
+            sum_at += single_pass_at_k(n, c, k);
+            sum_pow += single_pass_pow_k(n, c, k);
+            let p = (c as f64) / (n as f64);
+            sum_iid += p.powi(k.min(i32::MAX as usize) as i32);
+            elig += 1;
+        }
+
+        eligible_tasks[ki] = elig;
+        if elig > 0 {
+            let d = elig as f64;
+            pass_at_k[ki] = sum_at / d;
+            pass_pow_k[ki] = sum_pow / d;
+            pass_pow_k_iid[ki] = sum_iid / d;
+        }
+    }
+
+    PassAtKBatchResult {
+        ks: ks.to_vec(),
+        pass_at_k,
+        pass_pow_k,
+        pass_pow_k_iid,
+        eligible_tasks,
+        num_tasks,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1141,5 +1392,33 @@ mod tests {
             false,
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_select_entropy_fork_points_picks_peak_uncertainty_turns() {
+        // Turn 0: low uncertainty (0.2), Turn 1: peak uncertainty (2.5), Turn 2: medium (0.9)
+        let u = vec![0.0, 0.2, 0.2, 0.0, 2.4, 2.6, 0.0, 0.9, 0.9, 0.0];
+        let m = vec![0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0];
+        let spans = vec![vec![(1, 3), (4, 6), (7, 9)]];
+        let res = select_entropy_fork_points_internal(&u, &m, &spans, 1, 10, 1, 0.5);
+        assert_eq!(res.fork_turn_indices, vec![vec![1]]);
+        assert_eq!(res.total_forks_selected, 1);
+        assert!((res.turn_mean_uncertainty[0][1] - 2.5).abs() < 1e-12);
+        // Prefix active tokens before pos 4 = 2 out of 6 total active tokens = 1/3
+        assert!((res.mean_prefix_reuse_fraction - (1.0 / 3.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_pass_at_k_and_tau_bench_pass_pow_k_exact() {
+        // Task 0: n=4, c=2 -> pass@1=0.5, pass@2=1-(2*1)/(4*3)=5/6, pass^2=(2*1)/(4*3)=1/6, iid=0.25
+        // Task 1: n=4, c=4 -> pass@1=1.0, pass@2=1.0, pass^2=1.0, iid=1.0
+        let res = compute_pass_at_k_batch_internal(&[4, 4], &[2, 4], &[1, 2, 4]);
+        assert_eq!(res.eligible_tasks, vec![2, 2, 2]);
+        assert!((res.pass_at_k[0] - 0.75).abs() < 1e-12);
+        assert!((res.pass_at_k[1] - ((5.0 / 6.0 + 1.0) / 2.0)).abs() < 1e-12);
+        assert!((res.pass_at_k[2] - 1.0).abs() < 1e-12);
+        assert!((res.pass_pow_k[1] - ((1.0 / 6.0 + 1.0) / 2.0)).abs() < 1e-12);
+        assert!((res.pass_pow_k_iid[1] - ((0.25 + 1.0) / 2.0)).abs() < 1e-12);
+        assert!((res.pass_pow_k[2] - 0.5).abs() < 1e-12);
     }
 }

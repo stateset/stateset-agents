@@ -1107,6 +1107,124 @@ fn compute_tree_branch_advantages<'py>(
     Ok(out)
 }
 
+/// Select highest-uncertainty decision turns per trajectory for entropy-guided
+/// TreeRPO branching while quantifying KV-prefix reuse potential.
+#[pyfunction]
+#[pyo3(signature = (token_uncertainties, mask, turn_spans, max_forks_per_episode=2, min_uncertainty=0.5))]
+fn select_entropy_fork_points<'py>(
+    py: Python<'py>,
+    token_uncertainties: PyReadonlyArray2<'py, f64>,
+    mask: PyReadonlyArray2<'py, f64>,
+    turn_spans: Vec<Vec<(usize, usize)>>,
+    max_forks_per_episode: usize,
+    min_uncertainty: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let u = token_uncertainties.as_array();
+    let m = mask.as_array();
+    let (bsz, seq_len) = u.dim();
+    if m.dim() != (bsz, seq_len) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "Shape mismatch between token_uncertainties and mask",
+        ));
+    }
+    let u_vec: Vec<f64> = if let Some(sl) = u.as_slice() {
+        sl.to_vec()
+    } else {
+        u.iter().copied().collect()
+    };
+    let m_vec: Vec<f64> = if let Some(sl) = m.as_slice() {
+        sl.to_vec()
+    } else {
+        m.iter().copied().collect()
+    };
+
+    let res = py.detach(|| {
+        advantage::select_entropy_fork_points_internal(
+            &u_vec,
+            &m_vec,
+            &turn_spans,
+            bsz,
+            seq_len,
+            max_forks_per_episode,
+            min_uncertainty,
+        )
+    });
+
+    let out = PyDict::new(py);
+    out.set_item("fork_turn_indices", res.fork_turn_indices)?;
+    out.set_item("turn_mean_uncertainty", res.turn_mean_uncertainty)?;
+    out.set_item("turn_max_uncertainty", res.turn_max_uncertainty)?;
+    out.set_item("total_forks_selected", res.total_forks_selected)?;
+    out.set_item("mean_prefix_reuse_fraction", res.mean_prefix_reuse_fraction)?;
+    Ok(out)
+}
+
+/// Compute overflow-free unbiased ``pass@k``, without-replacement ``pass^k``,
+/// and τ-bench IID ``pass^k`` across a batch of evaluation tasks.
+#[pyfunction]
+#[pyo3(signature = (total_samples, correct_samples, ks))]
+fn compute_pass_at_k_batch<'py>(
+    py: Python<'py>,
+    total_samples: Vec<usize>,
+    correct_samples: Vec<usize>,
+    ks: Vec<usize>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let res = py.detach(|| {
+        let num_tasks = total_samples.len().min(correct_samples.len());
+        if num_tasks >= 256 && ks.len() >= 2 {
+            let per_k: Vec<(f64, f64, f64, usize)> = ks
+                .par_iter()
+                .map(|&k| {
+                    if k == 0 {
+                        return (0.0, 0.0, 0.0, 0);
+                    }
+                    let mut sum_at = 0.0_f64;
+                    let mut sum_pow = 0.0_f64;
+                    let mut sum_iid = 0.0_f64;
+                    let mut elig = 0usize;
+                    for i in 0..num_tasks {
+                        let n = total_samples[i];
+                        if n < k {
+                            continue;
+                        }
+                        let c = correct_samples[i].min(n);
+                        sum_at += advantage::single_pass_at_k(n, c, k);
+                        sum_pow += advantage::single_pass_pow_k(n, c, k);
+                        let p = (c as f64) / (n as f64);
+                        sum_iid += p.powi(k.min(i32::MAX as usize) as i32);
+                        elig += 1;
+                    }
+                    if elig > 0 {
+                        let d = elig as f64;
+                        (sum_at / d, sum_pow / d, sum_iid / d, elig)
+                    } else {
+                        (0.0, 0.0, 0.0, 0)
+                    }
+                })
+                .collect();
+            advantage::PassAtKBatchResult {
+                ks: ks.clone(),
+                pass_at_k: per_k.iter().map(|t| t.0).collect(),
+                pass_pow_k: per_k.iter().map(|t| t.1).collect(),
+                pass_pow_k_iid: per_k.iter().map(|t| t.2).collect(),
+                eligible_tasks: per_k.iter().map(|t| t.3).collect(),
+                num_tasks,
+            }
+        } else {
+            advantage::compute_pass_at_k_batch_internal(&total_samples, &correct_samples, &ks)
+        }
+    });
+
+    let out = PyDict::new(py);
+    out.set_item("ks", res.ks)?;
+    out.set_item("pass_at_k", res.pass_at_k)?;
+    out.set_item("pass_pow_k", res.pass_pow_k)?;
+    out.set_item("pass_pow_k_iid", res.pass_pow_k_iid)?;
+    out.set_item("eligible_tasks", res.eligible_tasks)?;
+    out.set_item("num_tasks", res.num_tasks)?;
+    Ok(out)
+}
+
 /// Python module definition
 #[pymodule]
 fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -1116,6 +1234,8 @@ fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(batch_expand_turn_advantages, m)?)?;
     m.add_function(wrap_pyfunction!(compute_opd_reverse_kl_advantages, m)?)?;
     m.add_function(wrap_pyfunction!(compute_tree_branch_advantages, m)?)?;
+    m.add_function(wrap_pyfunction!(select_entropy_fork_points, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_pass_at_k_batch, m)?)?;
     m.add_function(wrap_pyfunction!(compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(batch_compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(normalize_rewards, m)?)?;

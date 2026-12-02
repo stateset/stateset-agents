@@ -306,11 +306,348 @@ def compute_tree_rpo_credits(
     )
 
 
+@dataclass(frozen=True)
+class SDPOConfig:
+    """Configuration for Zero-Teacher Self-Distilled Policy Optimization (SDPO).
+
+    SDPO eliminates the separate external teacher checkpoint required by OPD by
+    scoring the student's own on-policy tokens under a frozen self-teacher view
+    conditioned on privileged hindsight feedback (rubric failures, tool errors,
+    or verifier diagnostics).
+    """
+
+    sdpo_coef: float = 1.0
+    rl_coef: float = 1.0
+    adv_clip: float = 5.0
+    center_per_token: bool = False
+    chunk_size: int = 256
+
+    def __post_init__(self) -> None:
+        if float(self.sdpo_coef) < 0.0:
+            raise ValueError("sdpo_coef must be >= 0.0")
+        if float(self.rl_coef) < 0.0:
+            raise ValueError("rl_coef must be >= 0.0")
+        if float(self.adv_clip) <= 0.0:
+            raise ValueError("adv_clip must be > 0.0")
+        if int(self.chunk_size) < 1:
+            raise ValueError("chunk_size must be >= 1")
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def build_hindsight_feedback(
+    failed_criteria: Sequence[str],
+    *,
+    passed_criteria: Sequence[str] = (),
+    hint_text: str = "",
+) -> str:
+    """Format concise privileged verifier hindsight feedback for self-teacher SDPO."""
+    lines = [
+        "[PRIVILEGED HINDSIGHT FEEDBACK FOR SELF-TEACHER CONDITIONING]",
+    ]
+    failed_clean = [str(c).strip() for c in failed_criteria if str(c).strip()]
+    passed_clean = [str(c).strip() for c in passed_criteria if str(c).strip()]
+    if failed_clean:
+        lines.append("Missed rubric requirements to satisfy:")
+        for item in failed_clean:
+            lines.append(f"- {item}")
+    else:
+        lines.append(
+            "All rubric criteria satisfied; preserve exact verified reasoning."
+        )
+    if passed_clean:
+        lines.append(
+            f"Already satisfied ({len(passed_clean)}): {', '.join(passed_clean[:6])}"
+        )
+    if hint_text.strip():
+        lines.append(f"Verifier hint: {hint_text.strip()}")
+    return "\n".join(lines)
+
+
+def compute_sdpo_hindsight_logprobs(
+    student_model: Any,
+    student_response_mask: Any,
+    hindsight_input_ids: Any,
+    hindsight_response_mask: Any,
+    *,
+    chunk_size: int = 256,
+) -> Any:
+    """Score student response tokens under the student's own hindsight-conditioned snapshot.
+
+    Uses ``student_model`` itself in ``eval()`` + ``torch.no_grad()`` (zero external
+    teacher model!), computes chunked log-probabilities over ``hindsight_input_ids``
+    (which carries a longer privileged hindsight prompt prefix before the exact same
+    response tokens), and aligns the active response log-probabilities back onto
+    ``student_response_mask[:, 1:]`` with shape ``[B, T_student - 1]``.
+    """
+    import torch
+
+    bsz, stu_len = int(student_response_mask.shape[0]), int(
+        student_response_mask.shape[1]
+    )
+    if (
+        int(hindsight_input_ids.shape[0]) != bsz
+        or int(hindsight_response_mask.shape[0]) != bsz
+    ):
+        raise ValueError(
+            "Batch size mismatch between student_response_mask and hindsight tensors"
+        )
+    if stu_len < 2 or int(hindsight_input_ids.shape[1]) < 2:
+        raise ValueError("Sequences must contain at least 2 tokens for SDPO scoring")
+
+    raw_hind_lp = compute_teacher_logprobs_local(
+        student_model,
+        hindsight_input_ids,
+        hindsight_response_mask,
+        chunk_size=int(chunk_size),
+    )
+    aligned = torch.zeros(
+        (bsz, stu_len - 1),
+        dtype=torch.float32,
+        device=student_response_mask.device,
+    )
+    stu_shift = student_response_mask[:, 1:] > 0.5
+    hind_shift = hindsight_response_mask[:, 1:] > 0.5
+    for idx in range(bsz):
+        stu_pos = torch.nonzero(stu_shift[idx], as_tuple=False).squeeze(-1)
+        hind_pos = torch.nonzero(hind_shift[idx], as_tuple=False).squeeze(-1)
+        if int(stu_pos.numel()) != int(hind_pos.numel()):
+            raise ValueError(
+                f"SDPO response token count mismatch on sample {idx}: "
+                f"student has {int(stu_pos.numel())} active tokens vs "
+                f"hindsight {int(hind_pos.numel())}."
+            )
+        if int(stu_pos.numel()) > 0:
+            aligned[idx, stu_pos] = raw_hind_lp[idx, hind_pos].to(
+                device=aligned.device, dtype=torch.float32
+            )
+    return aligned
+
+
+@dataclass(frozen=True)
+class BranchingTreeRolloutResult:
+    """Complete entropy-guided branching TreeRPO rollout tree and bottom-up credits."""
+
+    nodes: tuple[TreeRolloutNode, ...]
+    credits: TreeRPOCreditResult
+    fork_turn_indices: tuple[int, ...]
+    turn_uncertainties: tuple[float, ...]
+    leaf_rewards: tuple[float, ...]
+    leaf_node_ids: tuple[int, ...]
+    branch_payloads: tuple[Any, ...]
+    fork_prefix_savings_est: float
+    rust_accelerated: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "node_count": len(self.nodes),
+            "fork_turn_indices": list(self.fork_turn_indices),
+            "turn_uncertainties": [round(u, 6) for u in self.turn_uncertainties],
+            "leaf_rewards": [round(r, 6) for r in self.leaf_rewards],
+            "leaf_node_ids": list(self.leaf_node_ids),
+            "fork_prefix_savings_est": round(self.fork_prefix_savings_est, 6),
+            "credits": self.credits.to_dict(),
+            "rust_accelerated": self.rust_accelerated,
+        }
+
+
+def collect_branching_tree_rollouts(
+    sandbox: Any,
+    *,
+    pilot_rollout_fn: Callable[[Any], dict[str, Any]],
+    branch_rollout_fn: Callable[[Any, int, int], dict[str, Any]],
+    branch_factor: int = 2,
+    max_forks: int = 1,
+    min_uncertainty: float = 0.5,
+    gamma: float = 1.0,
+    normalize_std: bool = False,
+    leave_one_out: bool = False,
+) -> BranchingTreeRolloutResult:
+    """Collect entropy-guided prefix-sharing TreeRPO rollouts via sandbox snapshotting.
+
+    1. Runs a pilot episode on ``sandbox.clone()`` capturing per-turn token entropies
+       and pre-turn sandbox snapshots.
+    2. Invokes Rust ``v0.5.0`` :func:`select_entropy_fork_points` to pinpoint the
+       highest-uncertainty decision turns.
+    3. Restores isolated sibling sandboxes via ``type(sandbox).from_snapshot(...)``
+       at each selected fork point, executes ``branch_factor - 1`` sibling
+       continuations alongside the pilot branch, and computes exact bottom-up
+       TreeRPO values & zero-sum sibling advantages via Rust
+       :func:`compute_tree_branch_advantages`.
+    """
+    from stateset_agents.core import rust_accelerator
+
+    if int(branch_factor) < 2:
+        raise ValueError("branch_factor must be >= 2")
+    if int(max_forks) < 1:
+        raise ValueError("max_forks must be >= 1")
+
+    pilot_sb = sandbox.clone()
+    pilot = pilot_rollout_fn(pilot_sb)
+    turn_entropies: list[list[float]] = [
+        [float(v) for v in row] for row in (pilot.get("turn_entropies") or [])
+    ]
+    turn_snapshots: list[dict[str, Any]] = list(pilot.get("turn_snapshots") or [])
+    num_turns = len(turn_entropies)
+    if num_turns == 0:
+        raise ValueError(
+            "pilot_rollout_fn must return at least one turn in 'turn_entropies'"
+        )
+    if len(turn_snapshots) != num_turns:
+        raise ValueError(
+            f"pilot_rollout_fn turn_snapshots length ({len(turn_snapshots)}) "
+            f"must match turn_entropies length ({num_turns})"
+        )
+
+    raw_pilot_rewards = list(pilot.get("turn_rewards") or [])
+    pilot_terminal = float(pilot.get("terminal_reward", 0.0))
+    pilot_labels = list(pilot.get("turn_labels") or [])
+    pilot_payload = pilot.get("payload")
+
+    # Flatten per-turn token entropies into contiguous [1, total_tokens] + turn_spans
+    flat_entropies: list[float] = []
+    turn_spans: list[tuple[int, int]] = []
+    for row in turn_entropies:
+        start = len(flat_entropies)
+        if row:
+            flat_entropies.extend(row)
+        else:
+            flat_entropies.append(0.0)
+        turn_spans.append((start, len(flat_entropies)))
+
+    u_arr = np.asarray([flat_entropies], dtype=np.float64)
+    mask_arr = np.ones_like(u_arr, dtype=np.float64)
+    fork_res = rust_accelerator.select_entropy_fork_points(
+        u_arr,
+        mask_arr,
+        [turn_spans],
+        max_forks_per_episode=int(max_forks),
+        min_uncertainty=float(min_uncertainty),
+    )
+    fork_indices = tuple(int(i) for i in (fork_res["fork_turn_indices"][0] or []))
+    turn_uncertainties = tuple(
+        float(u) for u in (fork_res["turn_mean_uncertainty"][0] or [])
+    )
+    fork_savings_est = float(fork_res["mean_prefix_reuse_fraction"])
+
+    # Node 0 is the shared root state before turn 0; pilot turn t is node t + 1
+    nodes: list[TreeRolloutNode] = [
+        TreeRolloutNode(
+            node_id=0, parent_id=-1, reward=0.0, is_leaf=False, label="root"
+        )
+    ]
+    for t_idx in range(num_turns):
+        is_last = t_idx == num_turns - 1
+        step_r = (
+            pilot_terminal
+            if is_last
+            else (
+                float(raw_pilot_rewards[t_idx])
+                if t_idx < len(raw_pilot_rewards)
+                else 0.0
+            )
+        )
+        lbl = (
+            str(pilot_labels[t_idx])
+            if t_idx < len(pilot_labels)
+            else f"pilot_turn_{t_idx}"
+        )
+        nodes.append(
+            TreeRolloutNode(
+                node_id=t_idx + 1,
+                parent_id=t_idx,
+                reward=step_r,
+                is_leaf=is_last,
+                label=lbl,
+            )
+        )
+
+    leaf_rewards: list[float] = [pilot_terminal]
+    leaf_node_ids: list[int] = [num_turns]
+    branch_payloads: list[Any] = [pilot_payload]
+
+    sb_cls = type(sandbox)
+    extra_siblings = int(branch_factor) - 1
+    for fork_t in fork_indices:
+        # State immediately before fork_t is node index `fork_t`
+        parent_node_id = int(fork_t)
+        snap = turn_snapshots[fork_t]
+        for b_idx in range(extra_siblings):
+            branch_sb = sb_cls.from_snapshot(
+                sandbox.task,
+                snap,
+                reward_config=getattr(sandbox, "reward_config", None),
+                judge=getattr(sandbox, "judge", None),
+            )
+            br = branch_rollout_fn(branch_sb, fork_t, b_idx)
+            br_terminal = float(br.get("terminal_reward", 0.0))
+            br_step_rewards = [float(r) for r in (br.get("turn_rewards") or [])]
+            br_labels = [str(s) for s in (br.get("turn_labels") or [])]
+            n_steps = max(1, len(br_step_rewards), len(br_labels))
+            cur_parent = parent_node_id
+            for step_i in range(n_steps):
+                is_last = step_i == n_steps - 1
+                nid = len(nodes)
+                step_r = (
+                    br_terminal
+                    if is_last
+                    else (
+                        br_step_rewards[step_i]
+                        if step_i < len(br_step_rewards)
+                        else 0.0
+                    )
+                )
+                lbl = (
+                    br_labels[step_i]
+                    if step_i < len(br_labels)
+                    else f"fork{fork_t}_b{b_idx}_s{step_i}"
+                )
+                nodes.append(
+                    TreeRolloutNode(
+                        node_id=nid,
+                        parent_id=cur_parent,
+                        reward=step_r,
+                        is_leaf=is_last,
+                        label=lbl,
+                    )
+                )
+                cur_parent = nid
+            leaf_rewards.append(br_terminal)
+            leaf_node_ids.append(cur_parent)
+            branch_payloads.append(br.get("payload"))
+
+    credits = compute_tree_rpo_credits(
+        nodes,
+        gamma=float(gamma),
+        normalize_std=bool(normalize_std),
+        leave_one_out=bool(leave_one_out),
+    )
+    return BranchingTreeRolloutResult(
+        nodes=tuple(nodes),
+        credits=credits,
+        fork_turn_indices=fork_indices,
+        turn_uncertainties=turn_uncertainties,
+        leaf_rewards=tuple(leaf_rewards),
+        leaf_node_ids=tuple(leaf_node_ids),
+        branch_payloads=tuple(branch_payloads),
+        fork_prefix_savings_est=fork_savings_est,
+        rust_accelerated=bool(
+            credits.rust_accelerated and fork_res["rust_accelerated"]
+        ),
+    )
+
+
 __all__ = [
+    "BranchingTreeRolloutResult",
     "OPDConfig",
+    "SDPOConfig",
     "TreeRPOCreditResult",
     "TreeRolloutNode",
+    "build_hindsight_feedback",
+    "collect_branching_tree_rollouts",
     "compute_hybrid_opd_advantages",
+    "compute_sdpo_hindsight_logprobs",
     "compute_teacher_logprobs_local",
     "compute_tree_rpo_credits",
     "create_openai_teacher_logprob_fn",

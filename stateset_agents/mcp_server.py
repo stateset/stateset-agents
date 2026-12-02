@@ -1700,6 +1700,8 @@ def studio_rl_benchmark(
     workspace: str = "",
     *,
     include_turn_credit_ablation: bool = True,
+    include_opd_proof: bool = True,
+    include_sdpo_branching_proof: bool = True,
 ) -> dict[str, Any]:
     """Run a controlled multi-algorithm RL benchmark scorecard (dr_cispo vs gspo vs dapo vs grpo)."""
     rt = None
@@ -1729,6 +1731,8 @@ def studio_rl_benchmark(
             include_rust_kernel_bench=bool(include_rust_kernel_bench),
             rust_bench_repeats=2,
             include_turn_credit_ablation=bool(include_turn_credit_ablation),
+            include_opd_proof=bool(include_opd_proof),
+            include_sdpo_branching_proof=bool(include_sdpo_branching_proof),
         )
         scorecard = run_rl_benchmark(cfg)
         payload = scorecard.to_dict()
@@ -1861,6 +1865,72 @@ def studio_tree_credit_audit(
             leave_one_out=bool(leave_one_out),
         )
         return res.to_dict()
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
+def studio_pass_at_k(
+    total_samples: list[int],
+    correct_samples: list[int],
+    ks: list[int] | None = None,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Compute unbiased pass@k, without-replacement pass^k, and τ-bench IID pass^k via Rust v0.5.0."""
+    rt = None
+    try:
+        from stateset_agents.core import rust_accelerator
+
+        rt = _get_mcp_studio_runtime(workspace)
+        if (
+            not isinstance(total_samples, list)
+            or not isinstance(correct_samples, list)
+            or not total_samples
+        ):
+            raise ValueError(
+                "total_samples and correct_samples must be non-empty integer lists"
+            )
+        k_list = [int(k) for k in ks] if isinstance(ks, list) and ks else [1, 2, 4, 8]
+        return rust_accelerator.compute_pass_at_k_batch(
+            [int(x) for x in total_samples],
+            [int(x) for x in correct_samples],
+            k_list,
+        )
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
+def studio_select_fork_points(
+    token_uncertainties: list[list[float]] | list[float],
+    turn_spans: list[list[list[int]]],
+    mask: list[list[float]] | list[float] | None = None,
+    max_forks_per_episode: int = 2,
+    min_uncertainty: float = 0.5,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Select peak-uncertainty TreeRPO decision fork points and KV-prefix reuse via Rust v0.5.0."""
+    rt = None
+    try:
+        import numpy as np
+
+        from stateset_agents.core import rust_accelerator
+
+        rt = _get_mcp_studio_runtime(workspace)
+        if not isinstance(turn_spans, list):
+            raise ValueError("turn_spans must be a list of per-episode turn span lists")
+        u_arr = np.asarray(token_uncertainties, dtype=np.float64)
+        mask_arr = np.asarray(mask, dtype=np.float64) if mask is not None else None
+        spans = [
+            [(int(pair[0]), int(pair[1])) for pair in row]
+            for row in turn_spans
+            if isinstance(row, list)
+        ]
+        return rust_accelerator.select_entropy_fork_points(
+            u_arr,
+            mask_arr,
+            spans,
+            max_forks_per_episode=int(max_forks_per_episode),
+            min_uncertainty=float(min_uncertainty),
+        )
     except Exception as exc:
         return _studio_err(exc, rt)
 
@@ -2212,6 +2282,8 @@ def create_server(*, workspace: str | Path | None = None) -> Any:
     mcp.tool(annotations=ro)(studio_turn_credit_audit)
     mcp.tool(annotations=ro)(studio_opd_preview)
     mcp.tool(annotations=ro)(studio_tree_credit_audit)
+    mcp.tool(annotations=ro)(studio_pass_at_k)
+    mcp.tool(annotations=ro)(studio_select_fork_points)
 
     # Live MCP Resources (8)
     mcp.resource(

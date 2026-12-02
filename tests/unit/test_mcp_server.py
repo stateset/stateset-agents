@@ -673,6 +673,8 @@ class TestLiveProtocolSession:
                     "studio_turn_credit_audit",
                     "studio_opd_preview",
                     "studio_tree_credit_audit",
+                    "studio_pass_at_k",
+                    "studio_select_fork_points",
                 }
                 assert set(tool_by_name) == expected_tools
                 assert len(tools_result.tools) == len(expected_tools)

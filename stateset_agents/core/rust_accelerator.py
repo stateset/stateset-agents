@@ -1366,6 +1366,212 @@ def compute_tree_branch_advantages(
     }
 
 
+def select_entropy_fork_points(
+    token_uncertainties: np.ndarray,
+    mask: np.ndarray | None,
+    turn_spans: list[list[tuple[int, int]]],
+    *,
+    max_forks_per_episode: int = 2,
+    min_uncertainty: float = 0.5,
+) -> dict[str, Any]:
+    """Select highest-uncertainty decision turns per trajectory for TreeRPO branching.
+
+    Uses Rust ``stateset_rl_core.select_entropy_fork_points`` when available and
+    falls back to a bit-exact pure-Python implementation otherwise.
+    """
+    u = np.ascontiguousarray(token_uncertainties, dtype=np.float64)
+    if u.ndim == 1:
+        u = u.reshape(1, -1)
+    if mask is None:
+        m = np.ones_like(u, dtype=np.float64)
+    else:
+        m = np.ascontiguousarray(mask, dtype=np.float64)
+        if m.ndim == 1:
+            m = m.reshape(1, -1)
+        if m.shape != u.shape:
+            raise ValueError("Shape mismatch between token_uncertainties and mask")
+
+    bsz, seq_len = u.shape
+    if _RUST_AVAILABLE and hasattr(_rust_core, "select_entropy_fork_points"):
+        spans_in = (
+            turn_spans
+            if len(turn_spans) >= bsz
+            else [*turn_spans, *([] for _ in range(bsz - len(turn_spans)))]
+        )
+        raw = cast(
+            dict[str, Any],
+            _rust_core.select_entropy_fork_points(
+                u,
+                m,
+                spans_in,
+                max(0, int(max_forks_per_episode)),
+                float(min_uncertainty),
+            ),
+        )
+        raw["rust_accelerated"] = True
+        return raw
+
+    if bsz == 0 or seq_len == 0:
+        return {
+            "fork_turn_indices": [],
+            "turn_mean_uncertainty": [],
+            "turn_max_uncertainty": [],
+            "total_forks_selected": 0,
+            "mean_prefix_reuse_fraction": 0.0,
+            "rust_accelerated": False,
+        }
+
+    thresh = max(
+        0.0,
+        float(min_uncertainty) if np.isfinite(float(min_uncertainty)) else 0.0,
+    )
+    max_f = max(0, int(max_forks_per_episode))
+    fork_indices: list[list[int]] = []
+    turn_means: list[list[float]] = []
+    turn_maxes: list[list[float]] = []
+    total_forks = 0
+    reuse_sum = 0.0
+    reuse_cnt = 0
+
+    for b in range(bsz):
+        spans = turn_spans[b] if b < len(turn_spans) else []
+        means: list[float] = []
+        maxes: list[float] = []
+        candidates: list[tuple[int, float, float]] = []
+        total_active = 0
+        for t_idx, (s, e) in enumerate(spans):
+            lo = max(0, min(int(s), seq_len))
+            hi = max(0, min(int(e), seq_len))
+            sum_u = 0.0
+            w_sum = 0.0
+            max_u = 0.0
+            act = 0
+            if lo < hi:
+                for pos in range(lo, hi):
+                    w_raw = float(m[b, pos])
+                    w = w_raw if np.isfinite(w_raw) else 0.0
+                    if w <= 0.0:
+                        continue
+                    u_raw = float(u[b, pos])
+                    uv = max(0.0, u_raw if np.isfinite(u_raw) else 0.0)
+                    sum_u += uv * w
+                    w_sum += w
+                    if uv > max_u:
+                        max_u = uv
+                    act += 1
+            mean_u = (sum_u / w_sum) if w_sum > 0.0 else 0.0
+            means.append(mean_u)
+            maxes.append(max_u)
+            total_active += act
+            if act > 0 and mean_u >= thresh:
+                candidates.append((t_idx, mean_u, max_u))
+
+        candidates.sort(key=lambda item: (-item[1], -item[2], item[0]))
+        selected = sorted(item[0] for item in candidates[:max_f])
+        total_forks += len(selected)
+        if selected and total_active > 0:
+            fork_start = max(0, min(int(spans[selected[0]][0]), seq_len))
+            prefix_active = sum(
+                1
+                for pos in range(fork_start)
+                if np.isfinite(float(m[b, pos])) and float(m[b, pos]) > 0.0
+            )
+            reuse_sum += prefix_active / total_active
+            reuse_cnt += 1
+        fork_indices.append(selected)
+        turn_means.append(means)
+        turn_maxes.append(maxes)
+
+    return {
+        "fork_turn_indices": fork_indices,
+        "turn_mean_uncertainty": turn_means,
+        "turn_max_uncertainty": turn_maxes,
+        "total_forks_selected": total_forks,
+        "mean_prefix_reuse_fraction": (reuse_sum / reuse_cnt) if reuse_cnt > 0 else 0.0,
+        "rust_accelerated": False,
+    }
+
+
+def compute_pass_at_k_batch(
+    total_samples: list[int] | np.ndarray,
+    correct_samples: list[int] | np.ndarray,
+    ks: list[int] = [1, 2, 4, 8],  # noqa: B006
+) -> dict[str, Any]:
+    """Compute overflow-free unbiased ``pass@k``, without-replacement ``pass^k``, and τ-bench IID ``pass^k``."""
+    tot_list = (
+        [int(x) for x in total_samples.tolist()]
+        if isinstance(total_samples, np.ndarray)
+        else [int(x) for x in total_samples]
+    )
+    cor_list = (
+        [int(x) for x in correct_samples.tolist()]
+        if isinstance(correct_samples, np.ndarray)
+        else [int(x) for x in correct_samples]
+    )
+    k_list = [max(0, int(k)) for k in ks]
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_pass_at_k_batch"):
+        raw = cast(
+            dict[str, Any],
+            _rust_core.compute_pass_at_k_batch(tot_list, cor_list, k_list),
+        )
+        raw["rust_accelerated"] = True
+        return raw
+
+    num_tasks = min(len(tot_list), len(cor_list))
+    num_ks = len(k_list)
+    pass_at_k = [0.0] * num_ks
+    pass_pow_k = [0.0] * num_ks
+    pass_pow_k_iid = [0.0] * num_ks
+    eligible = [0] * num_ks
+
+    for ki, k in enumerate(k_list):
+        if k == 0 or num_tasks == 0:
+            continue
+        sum_at = 0.0
+        sum_pow = 0.0
+        sum_iid = 0.0
+        elig = 0
+        for i in range(num_tasks):
+            n = tot_list[i]
+            if n < k:
+                continue
+            c = max(0, min(cor_list[i], n))
+            if n - c < k:
+                pat = 1.0
+            else:
+                fp = 1.0
+                for j in range(k):
+                    fp *= (n - c - j) / (n - j)
+                pat = max(0.0, min(1.0, 1.0 - fp))
+            if c < k:
+                ppow = 0.0
+            else:
+                ap = 1.0
+                for j in range(k):
+                    ap *= (c - j) / (n - j)
+                ppow = max(0.0, min(1.0, ap))
+            sum_at += pat
+            sum_pow += ppow
+            sum_iid += (c / n) ** k
+            elig += 1
+        eligible[ki] = elig
+        if elig > 0:
+            pass_at_k[ki] = sum_at / elig
+            pass_pow_k[ki] = sum_pow / elig
+            pass_pow_k_iid[ki] = sum_iid / elig
+
+    return {
+        "ks": k_list,
+        "pass_at_k": pass_at_k,
+        "pass_pow_k": pass_pow_k,
+        "pass_pow_k_iid": pass_pow_k_iid,
+        "eligible_tasks": eligible,
+        "num_tasks": num_tasks,
+        "rust_accelerated": False,
+    }
+
+
 def compute_reward_statistics(rewards: list[float]) -> dict[str, float]:
     """Compute comprehensive reward statistics."""
     if _RUST_AVAILABLE:
@@ -1458,6 +1664,11 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
         tree_is_leaf.append(idx >= 341)
     tree_rewards = [float(rng.random()) if leaf else 0.0 for leaf in tree_is_leaf]
     rl_adv_2d = rng.normal(0.0, 1.0, size=(128, 256))
+    fork_uncertainties = rng.random((128, 256), dtype=np.float64) * 3.0
+    fork_spans = [[(t * 30 + 2, t * 30 + 26) for t in range(8)] for _ in range(128)]
+    passk_totals = [32] * 4096
+    passk_correct = rng.integers(0, 33, size=4096).tolist()
+    passk_ks = [1, 2, 4, 8, 16]
 
     workloads: list[tuple[str, Any, Any]] = [
         (
@@ -1546,6 +1757,43 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
                 )
             ),
         ),
+        (
+            "select_entropy_fork_points",
+            lambda: select_entropy_fork_points(
+                fork_uncertainties,
+                mask,
+                fork_spans,
+                max_forks_per_episode=2,
+                min_uncertainty=0.5,
+            ),
+            lambda a, b: float(
+                max(
+                    abs(
+                        float(a["mean_prefix_reuse_fraction"])
+                        - float(b["mean_prefix_reuse_fraction"])
+                    ),
+                    abs(
+                        int(a["total_forks_selected"]) - int(b["total_forks_selected"])
+                    ),
+                )
+            ),
+        ),
+        (
+            "compute_pass_at_k_batch",
+            lambda: compute_pass_at_k_batch(passk_totals, passk_correct, passk_ks),
+            lambda a, b: float(
+                max(
+                    max(
+                        abs(x - y)
+                        for x, y in zip(a["pass_at_k"], b["pass_at_k"], strict=True)
+                    ),
+                    max(
+                        abs(x - y)
+                        for x, y in zip(a["pass_pow_k"], b["pass_pow_k"], strict=True)
+                    ),
+                )
+            ),
+        ),
     ]
 
     kernels: dict[str, dict[str, float]] = {}
@@ -1579,6 +1827,8 @@ __all__ = [
     "batch_expand_turn_advantages",
     "compute_opd_reverse_kl_advantages",
     "compute_tree_branch_advantages",
+    "select_entropy_fork_points",
+    "compute_pass_at_k_batch",
     "compute_gae",
     "batch_compute_gae",
     "normalize_rewards",

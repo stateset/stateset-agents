@@ -80,6 +80,17 @@ void client.studio.auditTreeCredit({
   gamma: 1.0,
   leave_one_out: true,
 });
+void client.studio.computePassAtK({
+  total_samples: [8, 8],
+  correct_samples: [4, 2],
+  ks: [1, 2, 4],
+});
+void client.studio.selectForkPoints({
+  token_uncertainties: [[0.1, 0.2, 1.9, 2.1, 0.2]],
+  turn_spans: [[[0, 2], [2, 4], [4, 5]]],
+  max_forks_per_episode: 1,
+  min_uncertainty: 0.8,
+});
 void client.mcp.listTools();
 void client.mcp.callTool("studio_list_models", {});
 void client.mcp.readResource("stateset://studio/traces");

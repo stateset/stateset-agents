@@ -254,8 +254,19 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
     ],
     gamma: 1.0,
   });
+  await client.studio.computePassAtK({
+    total_samples: [8, 8],
+    correct_samples: [4, 2],
+    ks: [1, 2, 4],
+  });
+  await client.studio.selectForkPoints({
+    token_uncertainties: [[0.1, 0.2, 1.9, 2.1, 0.2]],
+    turn_spans: [[[0, 2], [2, 4], [4, 5]]],
+    max_forks_per_episode: 1,
+    min_uncertainty: 0.8,
+  });
 
-  assert.equal(calls.length, 16);
+  assert.equal(calls.length, 18);
   assert.equal(
     calls[0].url,
     "http://127.0.0.1:8765/api/weight-studio/rl/telemetry?limit=25&run_name=gspo-1",
@@ -293,4 +304,10 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
   assert.equal(calls[15].url, "http://127.0.0.1:8765/api/weight-studio/rl/tree-credit");
   assert.equal(calls[15].method, "POST");
   assert.equal(calls[15].body.nodes.length, 3);
+  assert.equal(calls[16].url, "http://127.0.0.1:8765/api/weight-studio/rl/pass-at-k");
+  assert.equal(calls[16].method, "POST");
+  assert.deepEqual(calls[16].body.ks, [1, 2, 4]);
+  assert.equal(calls[17].url, "http://127.0.0.1:8765/api/weight-studio/rl/fork-points");
+  assert.equal(calls[17].method, "POST");
+  assert.equal(calls[17].body.max_forks_per_episode, 1);
 });

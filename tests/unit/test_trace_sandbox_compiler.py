@@ -617,7 +617,7 @@ def test_compile_sandbox_rest_http_mcp_and_stdio_mcp_parity(tmp_path: Path) -> N
     r_rb = client.get("/api/weight-studio/rl/rust-bench?repeats=1")
     assert r_rb.status_code == 200, r_rb.text
     rb_payload = r_rb.json()
-    assert len(rb_payload["kernels"]) == 10
+    assert len(rb_payload["kernels"]) == 12
     for k_stats in rb_payload["kernels"].values():
         assert k_stats["max_abs_err"] <= 1e-9
 
@@ -801,6 +801,8 @@ def test_rust_rubric_fast_path_rl_rust_bench_and_sandbox_edge_cases(
         "batch_expand_turn_advantages",
         "compute_opd_reverse_kl_advantages",
         "compute_tree_branch_advantages",
+        "select_entropy_fork_points",
+        "compute_pass_at_k_batch",
     }
     for stats in bench["kernels"].values():
         assert stats["max_abs_err"] <= 1e-9
@@ -810,7 +812,7 @@ def test_rust_rubric_fast_path_rl_rust_bench_and_sandbox_edge_cases(
     assert r_rl.exit_code == 0, r_rl.output
     rl_payload = json.loads(r_rl.stdout)
     assert "rust_benchmark" in rl_payload
-    assert len(rl_payload["rust_benchmark"]["kernels"]) == 10
+    assert len(rl_payload["rust_benchmark"]["kernels"]) == 12
 
     # 3. Exercise CompiledTraceSandbox tool listing, empty draft, step exhaustion, & JSON array loader
     rec = demo_production_traces()[0]

@@ -461,6 +461,22 @@ export class WeightStudioClient {
       ...options,
     });
   }
+
+  computePassAtK(body, options) {
+    return this._client.request("/api/weight-studio/rl/pass-at-k", {
+      method: "POST",
+      body,
+      ...options,
+    });
+  }
+
+  selectForkPoints(body, options) {
+    return this._client.request("/api/weight-studio/rl/fork-points", {
+      method: "POST",
+      body,
+      ...options,
+    });
+  }
 }
 
 /** Typed JSON-RPC 2.0 client for the Streamable HTTP MCP endpoint. */

@@ -690,6 +690,21 @@ export function initAutopilotAndMcpPanel({
         `steps=${Number(opd.opd_optimizer_steps ?? 0)} vs raw=${Number(opd.outcome_only_optimizer_steps ?? 0)}`;
       bodyEl.appendChild(opdCard);
     }
+
+    if (sc.sdpo_branching_proof) {
+      const sp = sc.sdpo_branching_proof;
+      const spCard = document.createElement('div');
+      spCard.style.cssText =
+        'padding:5px 6px;border-radius:5px;background:rgba(168,85,247,0.16);margin-top:4px;font-size:10px;';
+      spCard.className = 'mono';
+      const spBadge = sp.proof_passed ? '🌳 SDPO+TreeRPO PASS' : '⚠️ SDPO+TreeRPO CHECK';
+      const forks = Array.isArray(sp.selected_fork_turns) ? sp.selected_fork_turns.join(',') : '-';
+      spCard.textContent =
+        `${spBadge} · SDPO -${Number(sp.sdpo_kl_reduction_pct ?? 0).toFixed(1)}% KL (0 teacher) · ` +
+        `fork=[${forks}] · KV-reuse=${Math.round(Number(sp.prefix_sharing_savings ?? 0) * 100)}% · ` +
+        `pass@3=${Number(sp.tree_pass_at_3 ?? 0).toFixed(2)}`;
+      bodyEl.appendChild(spCard);
+    }
   };
 
   const loadRlBenchmark = async () => {

@@ -62,8 +62,9 @@ const pool = await studio.studio.runSandboxPool({
 // Compile production traces into binary rubrics + canary separation proofs
 const compiled = await studio.studio.compileSandbox({ demo: true });
 
-// Benchmark Rust stateset_rl_core v0.4.0 kernels (10 kernels), assess Kish ESS/KL rollout health,
-// audit multi-turn GiGPO & TreeRPO credit, preview On-Policy Distillation & compare RL objectives
+// Benchmark Rust stateset_rl_core v0.5.0 kernels (12 kernels), assess Kish ESS/KL rollout health,
+// audit multi-turn GiGPO & TreeRPO credit, compute pass@k / τ-bench pass^k, select entropy fork points,
+// preview On-Policy Distillation & compare RL objectives
 const rustBench = await studio.studio.rustBench({ repeats: 2 });
 const health = await studio.studio.assessRolloutHealth({
   logp_cur: [[-1.05, -0.82, -1.21, -0.94]],
@@ -90,12 +91,24 @@ const tree = await studio.studio.auditTreeCredit({
     { parent_id: 0, reward: 0.2, is_leaf: true },
   ],
 });
+const passK = await studio.studio.computePassAtK({
+  total_samples: [8, 8],
+  correct_samples: [4, 2],
+  ks: [1, 2, 4, 8],
+});
+const forks = await studio.studio.selectForkPoints({
+  token_uncertainties: [[0.1, 0.2, 1.9, 2.1, 0.2]],
+  turn_spans: [[[0, 2], [2, 4], [4, 5]]],
+  max_forks_per_episode: 1,
+  min_uncertainty: 0.8,
+});
 const scorecard = await studio.studio.runRlBenchmark({
   objectives: ["dr_cispo", "gspo", "dapo", "grpo"],
   rounds: 2,
   group_size: 4,
   include_turn_credit_ablation: true,
   include_opd_proof: true,
+  include_sdpo_branching_proof: true,
 });
 
 // Inspect RL telemetry, query SQLite WAL ledger, and send live Pause/Rollback controls
@@ -110,7 +123,7 @@ const calibration = await studio.studio.auditRewardCalibration();
 
 ## Streamable HTTP MCP Client
 
-Invoke any of StateSet's 39 canonical annotated Weight Studio MCP tools and 8 live `stateset://studio/*` resources over HTTP JSON-RPC via `stateset.mcp`:
+Invoke any of StateSet's 41 canonical annotated Weight Studio MCP tools and 8 live `stateset://studio/*` resources over HTTP JSON-RPC via `stateset.mcp`:
 
 ```js
 await studio.mcp.initialize();

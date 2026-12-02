@@ -140,6 +140,21 @@ export interface RlBenchmarkRequest {
   rust_bench_repeats?: number;
   include_turn_credit_ablation?: boolean;
   include_opd_proof?: boolean;
+  include_sdpo_branching_proof?: boolean;
+}
+
+export interface PassAtKRequest {
+  total_samples: number[];
+  correct_samples: number[];
+  ks?: number[];
+}
+
+export interface SelectForkPointsRequest {
+  token_uncertainties: number[][] | number[];
+  turn_spans: Array<Array<[number, number]>>;
+  mask?: number[][] | number[];
+  max_forks_per_episode?: number;
+  min_uncertainty?: number;
 }
 
 export interface OpdPreviewRequest {
@@ -238,6 +253,14 @@ export class WeightStudioClient {
   ): Promise<T>;
   auditTreeCredit<T = Record<string, unknown>>(
     body: TreeCreditAuditRequest,
+    options?: RequestOptions,
+  ): Promise<T>;
+  computePassAtK<T = Record<string, unknown>>(
+    body: PassAtKRequest,
+    options?: RequestOptions,
+  ): Promise<T>;
+  selectForkPoints<T = Record<string, unknown>>(
+    body: SelectForkPointsRequest,
     options?: RequestOptions,
   ): Promise<T>;
 }

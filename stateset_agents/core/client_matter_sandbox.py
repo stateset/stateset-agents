@@ -656,6 +656,67 @@ class ClientMatterSandbox:
         self._seen_files_for_scoring: set[str] = set()
         self._seen_queries_for_scoring: set[str] = set()
 
+    def snapshot(self) -> dict[str, Any]:
+        """Return a JSON-safe deep snapshot of mutable workspace state for TreeRPO branching."""
+        return {
+            "matter_id": self.task.matter_id,
+            "draft_title": self._draft_title,
+            "draft_content": self._draft_content,
+            "draft_revisions": int(self._draft_revisions),
+            "completed": bool(self._completed),
+            "completion_summary": self._completion_summary,
+            "steps_taken": int(self._steps_taken),
+            "files_read": list(self._files_read),
+            "queries": list(self._queries),
+            "listed_files": bool(self._listed_files),
+            "seen_files_for_scoring": sorted(self._seen_files_for_scoring),
+            "seen_queries_for_scoring": sorted(self._seen_queries_for_scoring),
+        }
+
+    @classmethod
+    def from_snapshot(
+        cls,
+        task: ClientMatterTask,
+        snap: dict[str, Any],
+        *,
+        reward_config: RubricRewardConfig | None = None,
+        judge: RubricJudge | None = None,
+    ) -> ClientMatterSandbox:
+        """Restore an isolated sandbox from a :meth:`snapshot` dictionary."""
+        if not isinstance(snap, dict):
+            raise ValueError("Sandbox snapshot must be a dictionary")
+        snap_matter = snap.get("matter_id")
+        if snap_matter is not None and str(snap_matter) != task.matter_id:
+            raise ValueError(
+                f"Snapshot matter_id {snap_matter!r} does not match task {task.matter_id!r}"
+            )
+        sb = cls(task, reward_config=reward_config, judge=judge)
+        sb._draft_title = str(snap.get("draft_title", ""))
+        sb._draft_content = str(snap.get("draft_content", ""))
+        sb._draft_revisions = int(snap.get("draft_revisions", 0))
+        sb._completed = bool(snap.get("completed", False))
+        sb._completion_summary = str(snap.get("completion_summary", ""))
+        sb._steps_taken = int(snap.get("steps_taken", 0))
+        sb._files_read = [str(f) for f in snap.get("files_read", ())]
+        sb._queries = [str(q) for q in snap.get("queries", ())]
+        sb._listed_files = bool(snap.get("listed_files", False))
+        sb._seen_files_for_scoring = {
+            str(f) for f in snap.get("seen_files_for_scoring", ())
+        }
+        sb._seen_queries_for_scoring = {
+            str(q) for q in snap.get("seen_queries_for_scoring", ())
+        }
+        return sb
+
+    def clone(self) -> ClientMatterSandbox:
+        """Return a fully isolated deep clone of this sandbox for sibling tree rollouts."""
+        return self.from_snapshot(
+            self.task,
+            self.snapshot(),
+            reward_config=self.reward_config,
+            judge=self.judge,
+        )
+
     def state_fingerprint(self) -> int:
         """Return a deterministic 64-bit canonical anchor-state ID for GiGPO grouping.
 

@@ -692,6 +692,34 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
         ["nodes"],
         read_only=True,
     ),
+    _tool_spec(
+        "studio_pass_at_k",
+        "Compute overflow-free unbiased Chen et al. pass@k, without-replacement pass^k, and τ-bench IID pass^k reliability metrics across tasks using Rust v0.5.0.",
+        {
+            "total_samples": {"type": "array", "items": {"type": "integer"}},
+            "correct_samples": {"type": "array", "items": {"type": "integer"}},
+            "ks": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "default": [1, 2, 4, 8],
+            },
+        },
+        ["total_samples", "correct_samples"],
+        read_only=True,
+    ),
+    _tool_spec(
+        "studio_select_fork_points",
+        "Select highest-uncertainty decision turns per agent trajectory for entropy-guided TreeRPO branching and KV-prefix reuse using Rust v0.5.0.",
+        {
+            "token_uncertainties": {"type": "array"},
+            "mask": {"type": "array"},
+            "turn_spans": {"type": "array"},
+            "max_forks_per_episode": {"type": "integer", "default": 2},
+            "min_uncertainty": {"type": "number", "default": 0.5},
+        },
+        ["token_uncertainties", "turn_spans"],
+        read_only=True,
+    ),
 ]
 
 TOOL_READ_ONLY_MAP: dict[str, bool] = {
@@ -1811,6 +1839,10 @@ def _dispatch_studio_tool(
             include_turn_credit_ablation=bool(
                 args.get("include_turn_credit_ablation", True)
             ),
+            include_opd_proof=bool(args.get("include_opd_proof", True)),
+            include_sdpo_branching_proof=bool(
+                args.get("include_sdpo_branching_proof", True)
+            ),
         )
         scorecard = run_rl_benchmark(bench_cfg)
         payload = scorecard.to_dict()
@@ -1926,6 +1958,68 @@ def _dispatch_studio_tool(
             False,
             "forward",
             f"TreeRPO audit: {tree_res.leaf_count} leaves, {tree_res.branch_point_count} forks",
+        )
+
+    if name == "studio_pass_at_k":
+        from ..core import rust_accelerator
+
+        tot = args.get("total_samples")
+        cor = args.get("correct_samples")
+        if not isinstance(tot, list) or not isinstance(cor, list) or not tot:
+            raise ValueError(
+                "total_samples and correct_samples must be non-empty integer lists"
+            )
+        ks_raw = args.get("ks")
+        ks = (
+            [int(k) for k in ks_raw]
+            if isinstance(ks_raw, list) and ks_raw
+            else [1, 2, 4, 8]
+        )
+        pk_payload = rust_accelerator.compute_pass_at_k_batch(
+            [int(x) for x in tot],
+            [int(x) for x in cor],
+            ks,
+        )
+        p0 = float(pk_payload["pass_at_k"][0]) if pk_payload.get("pass_at_k") else 0.0
+        return (
+            pk_payload,
+            False,
+            "forward",
+            f"Pass@k reliability: {pk_payload['num_tasks']} tasks (k={ks[0]} pass@k={p0:.3f})",
+        )
+
+    if name == "studio_select_fork_points":
+        import numpy as np
+
+        from ..core import rust_accelerator
+
+        raw_u = args.get("token_uncertainties")
+        raw_spans = args.get("turn_spans")
+        if raw_u is None or not isinstance(raw_spans, list):
+            raise ValueError("token_uncertainties and turn_spans are required")
+        u_arr = np.asarray(raw_u, dtype=np.float64)
+        mask_arr = (
+            np.asarray(args["mask"], dtype=np.float64)
+            if args.get("mask") is not None
+            else None
+        )
+        spans = [
+            [(int(pair[0]), int(pair[1])) for pair in row]
+            for row in raw_spans
+            if isinstance(row, list)
+        ]
+        fp_payload = rust_accelerator.select_entropy_fork_points(
+            u_arr,
+            mask_arr,
+            spans,
+            max_forks_per_episode=int(args.get("max_forks_per_episode", 2)),
+            min_uncertainty=float(args.get("min_uncertainty", 0.5)),
+        )
+        return (
+            fp_payload,
+            False,
+            "forward",
+            f"Entropy fork selector: {fp_payload['total_forks_selected']} fork(s) selected",
         )
 
     raise KeyError(f"Unknown MCP tool: {name}")

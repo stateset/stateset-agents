@@ -1664,6 +1664,9 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
                     body.get("include_turn_credit_ablation", True)
                 ),
                 include_opd_proof=bool(body.get("include_opd_proof", True)),
+                include_sdpo_branching_proof=bool(
+                    body.get("include_sdpo_branching_proof", True)
+                ),
             )
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1856,6 +1859,114 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
             summary=(
                 f"TreeRPO audit: {res.leaf_count} leaves · {res.branch_point_count} forks · "
                 f"prefix savings={res.prefix_sharing_savings * 100:.1f}%"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
+    @api.post("/rl/pass-at-k")
+    async def post_rl_pass_at_k(request: Request) -> dict[str, Any]:
+        from ..core import rust_accelerator
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        tot = body.get("total_samples")
+        cor = body.get("correct_samples")
+        if not isinstance(tot, list) or not isinstance(cor, list) or not tot:
+            raise HTTPException(
+                status_code=400,
+                detail="total_samples and correct_samples must be non-empty integer lists.",
+            )
+        ks_raw = body.get("ks")
+        ks = (
+            [int(k) for k in ks_raw]
+            if isinstance(ks_raw, list) and ks_raw
+            else [1, 2, 4, 8]
+        )
+        try:
+            payload = rust_accelerator.compute_pass_at_k_batch(
+                [int(x) for x in tot],
+                [int(x) for x in cor],
+                ks,
+            )
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt = _rt()
+        p1 = float(payload["pass_at_k"][0]) if payload.get("pass_at_k") else 0.0
+        rt.events.publish(
+            "rl_pass_at_k",
+            source="studio_api",
+            tool="studio_pass_at_k",
+            summary=(
+                f"Pass@k reliability: {payload['num_tasks']} tasks · "
+                f"k={ks[0]} pass@k={p1:.3f}"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
+    @api.post("/rl/fork-points")
+    async def post_rl_fork_points(request: Request) -> dict[str, Any]:
+        import numpy as np
+
+        from ..core import rust_accelerator
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        raw_u = body.get("token_uncertainties")
+        raw_spans = body.get("turn_spans")
+        if raw_u is None or not isinstance(raw_spans, list):
+            raise HTTPException(
+                status_code=400,
+                detail="token_uncertainties and turn_spans are required.",
+            )
+        try:
+            u_arr = np.asarray(raw_u, dtype=np.float64)
+            mask_arr = (
+                np.asarray(body["mask"], dtype=np.float64)
+                if body.get("mask") is not None
+                else None
+            )
+            spans = [
+                [(int(pair[0]), int(pair[1])) for pair in row]
+                for row in raw_spans
+                if isinstance(row, list)
+            ]
+            payload = rust_accelerator.select_entropy_fork_points(
+                u_arr,
+                mask_arr,
+                spans,
+                max_forks_per_episode=int(body.get("max_forks_per_episode", 2)),
+                min_uncertainty=float(body.get("min_uncertainty", 0.5)),
+            )
+        except (ValueError, TypeError, IndexError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt = _rt()
+        rt.events.publish(
+            "rl_fork_points",
+            source="studio_api",
+            tool="studio_select_fork_points",
+            summary=(
+                f"Entropy fork selector: {payload['total_forks_selected']} fork(s) · "
+                f"prefix reuse={float(payload['mean_prefix_reuse_fraction']) * 100:.1f}%"
             ),
             mutated=False,
             pulse="forward",
