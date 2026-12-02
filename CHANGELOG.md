@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-02 — Zero-Teacher SDPO, Entropy-Guided Branching TreeRPO, Pass@k/Pass^k & Rust Core v0.5.0 (12 Kernels)
+
+### Added
+
+- **Zero-Teacher Self-Distillation Policy Optimization (`SDPO`)** (`stateset_agents/training/on_policy_distill.py`, `stateset_agents/training/frontier_rl.py`, `stateset_agents/cli_frontier.py`):
+  - Added zero-eager-`torch` `SDPOConfig`, verifier hindsight formatter `build_hindsight_feedback(...)`, and chunked self-teacher hindsight scorer `compute_sdpo_hindsight_logprobs(...)` that evaluates the student's own weights under privileged verifier feedback in `eval()` + `torch.no_grad()` and aligns active response log-probabilities back onto the student sequence with zero external teacher model.
+  - Added fail-closed `hindsight_input_ids` / `hindsight_response_mask` active-token alignment validation on `FrontierRolloutSample`, per-round `sdpo_reverse_kl` / `sdpo_active_tokens` telemetry on `FrontierRLRoundSummary`, keyword-only `sdpo_coef` / `sdpo_rl_coef` / `sdpo_adv_clip` wiring in `FrontierRLRunner._rl_step` and `train_client_matters`, and `--sdpo-coef` on `stateset-agents frontier-rl`.
+- **Entropy-Guided Branching `TreeRPO` & Isolated Sandbox Snapshotting** (`stateset_agents/core/client_matter_sandbox.py`, `stateset_agents/training/on_policy_distill.py`):
+  - Added JSON-safe `ClientMatterSandbox.snapshot()`, fail-closed `ClientMatterSandbox.from_snapshot(...)` (enforcing `matter_id` parity), and deep-isolated `ClientMatterSandbox.clone()`.
+  - Added `BranchingTreeRolloutResult` and `collect_branching_tree_rollouts(...)` to execute pilot episodes, select peak-uncertainty fork turns via Rust v0.5.0 `select_entropy_fork_points`, branch isolated sibling rollouts from pre-turn snapshots, and compute exact bottom-up TreeRPO credits with zero-sum sibling advantages (`<= 1.1e-16`).
+- **Rust Core `stateset_rl_core` v0.5.0 — 12 Rayon-Parallel Native Kernels** (`rust_core/`, `stateset_agents/core/rust_accelerator.py`):
+  - Added `select_entropy_fork_points` (**180.64x** vs. NumPy fallback, `0.00e+00` max abs error) for entropy-guided TreeRPO fork-point selection & KV-prefix reuse quantification, and `compute_pass_at_k_batch` (**21.07x**, `0.00e+00` max abs error) for overflow-free unbiased Chen et al. `pass@k`, without-replacement `pass^k`, and τ-bench IID `pass^k` — **31/31** native Cargo tests passing and all **12** kernels benchmarked in `stateset-agents rl --rust-bench`.
+- **6-Section Tamper-Evident `benchmark-rl` Scorecard** (`stateset_agents/evaluation/rl_benchmark.py`, `stateset_agents/cli_frontier.py`, `benchmark_results/controlled_frontier_rl/v1_4_sdpo_treerpo_scorecard/`):
+  - Added deterministic Section 5 (`SDPOBranchingProofResult`, `--sdpo-branching-proof`): Zero-Teacher SDPO achieves **+78.5%** reverse-KL reduction (`0.3456 -> 0.0745` in 4 steps, param Δ L2 `2.307285`) on an all-zero sparse-reward plateau vs. `0` steps stalled for outcome-only RL, and Branching TreeRPO selects the peak uncertainty turn (`[1]`), reuses **22.2%** KV prefix across 3 leaves (`pass@3 = 1.00`, `pass^3 = 0.04`), and preserves exact zero-sum sibling advantages (`1.1e-16`).
+- **3D Weight Studio Live RL Cockpit v1.4, 48 Stdio / 41 HTTP MCP Tools & `@stateset/agents@1.4.0` Parity** (`stateset_agents/weight_studio/{router,mcp_bridge}.py`, `static/js/autopilot_panel.js`, `stateset_agents/mcp_server.py`, `npm/`):
+  - Added `POST /api/weight-studio/rl/pass-at-k`, `POST /api/weight-studio/rl/fork-points`, Live Cockpit SDPO+TreeRPO proof card, read-only `studio_pass_at_k` and `studio_select_fork_points` across HTTP MCP (**41** canonical tools) & Stdio MCP (**48** annotated tools), and typed `computePassAtK` and `selectForkPoints` methods plus `include_sdpo_branching_proof` support in `@stateset/agents@1.4.0`.
+
 ## [1.3.0] - 2026-12-01 — GiGPO Step-Level Credit, On-Policy Reverse-KL Distillation (OPD), TreeRPO, Rust Core v0.4.0 (10 Kernels) & Adaptive Curriculum
 
 ### Added

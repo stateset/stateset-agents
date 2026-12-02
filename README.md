@@ -146,7 +146,7 @@ and retained evidence lives in the [proof ledger](docs/PROOFS.md).
   CoreWeave, and Nebius reports now carry the exact clean harness commit and
   framework version. Historical schema-v1 or unrelated fresh canaries cannot
   satisfy the A+ gate.
-- **Current Python release:** `stateset-agents==1.3.0`, published from the
+- **Current Python release:** `stateset-agents==1.4.0`, published from the
   annotated release tag with build attestation and an isolated wheel smoke test.
 - **Node client:** the typed, zero-runtime-dependency `@stateset/agents`
   package is tested and release-wired in [`npm/`](npm/). Its first registry
@@ -402,9 +402,18 @@ coverage, live hardware attempts, and successful inference by provider.
 
 ## What's new
 
-**v1.3.0 (latest release; publication triggered by tag):**
+**v1.4.0 (latest release; publication triggered by tag):**
 
-- TODO: describe this release.
+- **Zero-Teacher Self-Distillation Policy Optimization (`SDPO`):** Adds zero-eager-`torch` `SDPOConfig`, `build_hindsight_feedback()`, and chunked `compute_sdpo_hindsight_logprobs()` wired into `FrontierRLRunner` (`sdpo_coef`, `sdpo_rl_coef`, `sdpo_adv_clip`, `frontier-rl --sdpo-coef`) with fail-closed `FrontierRolloutSample` hindsight active-token alignment — escaping constant-zero sparse-reward plateaus (**+78.5%** reverse-KL reduction `0.3456 -> 0.0745` in 4 steps) with zero external teacher model.
+- **Entropy-Guided Branching `TreeRPO` & Isolated Sandbox Snapshotting:** Adds JSON-safe `ClientMatterSandbox.snapshot()`, fail-closed `from_snapshot()`, and deep-isolated `clone()`, paired with `collect_branching_tree_rollouts()` to fork sibling continuations at peak-uncertainty turns (**22.2%** KV-prefix reuse, exact zero-sum sibling advantages `<= 1.1e-16`).
+- **Rust Core `stateset_rl_core` v0.5.0 (12 Rayon-Parallel Kernels):** Adds `select_entropy_fork_points` (**180.64x** vs. NumPy, `0.00e+00` err) and `compute_pass_at_k_batch` (**21.07x**, `0.00e+00` err, overflow-free unbiased `pass@k` + τ-bench `pass^k`) — **31/31** native Cargo tests passing and all 12 kernels benchmarked in `stateset-agents rl --rust-bench`.
+- **6-Section `benchmark-rl` Scorecard, Live Cockpit v1.4, 48 Stdio / 41 HTTP MCP Tools & `@stateset/agents@1.4.0`:** Adds Section 5 SDPO + Branching TreeRPO proof (`v1_4_sdpo_treerpo_scorecard`, `--sdpo-branching-proof`), `POST /api/weight-studio/rl/{pass-at-k,fork-points}`, Live Cockpit SDPO+TreeRPO card, read-only `studio_pass_at_k` & `studio_select_fork_points` across HTTP/Stdio MCP, and typed `computePassAtK` / `selectForkPoints` methods in `@stateset/agents@1.4.0`.
+
+**v1.3.0:**
+
+- **GiGPO Step-Level Multi-Turn Credit & Adaptive Frontier Curriculum:** Added order-invariant 64-bit `ClientMatterSandbox.state_fingerprint()`, bounded anti-farming `score_tool_step()`, keyword-only `turn_credit_mode` (`gigpo` / `hybrid` / `prm_discounted`) with exact `0.0` prompt-token masking, and `use_adaptive_curriculum=True` self-play task synthesis inside `FrontierRLRunner` (`--turn-credit-mode`, `--step-credit-weight`, `--adaptive-curriculum`).
+- **On-Policy Reverse-KL Policy Distillation (`OPD`) & `TreeRPO` Branching Credit:** Added zero-eager-`torch` `OPDConfig`, chunked local & SSRF-guarded remote OpenAI/vLLM echo-logprob teacher scoring, hybrid verifiable RL/OPD (`opd_coef`, `--opd-coef`) breaking constant-zero sparse-reward plateaus (**+96.9%** reverse-KL reduction `0.6807 -> 0.0209`), and `compute_tree_rpo_credits` with exact zero-sum sibling baselines.
+- **Rust Core `stateset_rl_core` v0.4.0 (10 Native Kernels), 5-Section Scorecard & Studio/MCP/SDK Parity:** Added `compute_gigpo_step_advantages`, `batch_expand_turn_advantages`, `compute_opd_reverse_kl_advantages`, and `compute_tree_branch_advantages` (29/29 Cargo tests), Sections 3–4 in `benchmark-rl` (`v1_3_gigpo_scorecard`), 39 HTTP / 46 Stdio MCP tools, and typed `@stateset/agents@1.3.0` parity (`427/427` mypy modules).
 
 **v1.2.0:**
 
@@ -1498,8 +1507,8 @@ asyncio.run(main())
 ### Core (lightweight, stub‑ready)
 
 ```bash
-pip install "stateset-agents==1.3.0" # current stable release
-pip install "stateset-agents @ git+https://github.com/stateset/stateset-agents.git@v1.3.0"
+pip install "stateset-agents==1.4.0" # current stable release
+pip install "stateset-agents @ git+https://github.com/stateset/stateset-agents.git@v1.4.0"
 ```
 
 That's enough for the [five-minute demo](#the-improvement-loop), the stub
@@ -2350,7 +2359,7 @@ For complex runs prefer the Python API and the examples folder.
 - [`docs/COOKBOOK.md`](docs/COOKBOOK.md) — copy-paste recipes for 8 common workflows (look up what you need).
 - [`notebooks/README.md`](notebooks/README.md) — a map of the **ten bundled Colab notebooks**: which to open when.
 - [`benchmark_results/whitepaper_v1/`](benchmark_results/whitepaper_v1/) — first-party result artifacts including the §11.7 canonical positive result.
-- [`CHANGELOG.md`](CHANGELOG.md) — what changed in each release (latest release `v1.3.0`).
+- [`CHANGELOG.md`](CHANGELOG.md) — what changed in each release (latest release `v1.4.0`).
 - [`docs/RELEASE_EVIDENCE.md`](docs/RELEASE_EVIDENCE.md) — exact test,
   provider, GPU, cleanup, and publication claims for the current release.
 
