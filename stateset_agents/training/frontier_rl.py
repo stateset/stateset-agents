@@ -515,6 +515,12 @@ class FrontierRLRoundSummary:
     opd_active_tokens: int = 0
     sdpo_reverse_kl: float = 0.0
     sdpo_active_tokens: int = 0
+    rescued_groups_dynamic: int = 0
+    rescued_groups_replay: int = 0
+    replay_buffer_size: int = 0
+    mean_overlong_penalty: float = 0.0
+    mean_policy_entropy: float = 0.0
+    entropy_health: str = "HEALTHY"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1132,6 +1138,8 @@ class FrontierRLRunner:
         sdpo_coef: float = 0.0,
         sdpo_rl_coef: float = 1.0,
         sdpo_adv_clip: float = 5.0,
+        entropy_floor: float = 0.08,
+        entropy_ceiling: float = 2.5,
     ) -> dict[str, Any]:
         """Run one ``dr_cispo`` / chunked policy-gradient backward & optimizer step."""
         import numpy as np
@@ -1363,6 +1371,7 @@ class FrontierRLRunner:
                 )
                 health_cur_lp = cur_lp_det
                 health_mask = m_det
+                health_entropy = (-cur_lp_det).clamp(min=0.0)
         else:
             out_fb = model(input_ids)
             logits = out_fb.logits if hasattr(out_fb, "logits") else out_fb
@@ -1409,11 +1418,21 @@ class FrontierRLRunner:
                 )
                 health_cur_lp = cur_lp_det
                 health_mask = eff_mask.detach()
+                shift_lp = torch.log_softmax(logits[:, :-1, :].detach().float(), dim=-1)
+                health_entropy = (-(shift_lp.exp() * shift_lp).sum(dim=-1)).clamp(
+                    min=0.0
+                )
 
         # Sub-millisecond Rust v0.3.0 Kish ESS / Schulman k3 KL / CISPO health guard
         cur_np = np.asarray(health_cur_lp.cpu().to(torch.float64).numpy())
         old_np = np.asarray(old_logprobs.detach().cpu().to(torch.float64).numpy())
         mask_np = np.asarray(health_mask.cpu().to(torch.float64).numpy())
+        ent_np = np.asarray(health_entropy.cpu().to(torch.float64).numpy())
+        adv_ent_np = (
+            np.asarray(adv_tensor.detach().cpu().to(torch.float64).numpy())
+            if adv_tensor.ndim == 2
+            else np.asarray(advantages, dtype=np.float64)
+        )
         health = rust_accelerator.assess_rollout_health(
             cur_np,
             old_np,
@@ -1427,6 +1446,17 @@ class FrontierRLRunner:
             max_kl=float(health_max_kl),
             min_ess_ratio=float(health_min_ess_ratio),
             max_policy_lag=int(health_max_policy_lag),
+        )
+        ent_stats = rust_accelerator.compute_entropy_health_stats(
+            ent_np,
+            cur_np,
+            old_np,
+            adv_ent_np,
+            mask_np,
+            clip_low=float(self.config.clip_low),
+            clip_high=float(self.config.clip_high),
+            entropy_floor=float(entropy_floor),
+            entropy_ceiling=float(entropy_ceiling),
         )
         health_action = str(health["action"])
         health_reasons = list(health.get("reasons") or [])
@@ -1461,6 +1491,8 @@ class FrontierRLRunner:
             "opd_active_tokens": opd_active_tokens,
             "sdpo_reverse_kl": sdpo_reverse_kl,
             "sdpo_active_tokens": sdpo_active_tokens,
+            "mean_policy_entropy": float(ent_stats["mean_entropy"]),
+            "entropy_health": str(ent_stats["verdict"]),
         }
 
     def _save_checkpoint(self, model: Any, checkpoint_dir: Path) -> Path:
@@ -1691,6 +1723,17 @@ class FrontierRLRunner:
         sdpo_coef: float = 0.0,
         sdpo_rl_coef: float = 1.0,
         sdpo_adv_clip: float = 5.0,
+        enable_dynamic_sampling: bool = False,
+        dynamic_sampling_max_resamples: int = 4,
+        enable_verified_replay: bool = False,
+        replay_min_reward: float = 0.75,
+        replay_max_staleness: int = 4,
+        replay_capacity_per_task: int = 16,
+        overlong_max_length: int = 0,
+        overlong_cache_length: int = 0,
+        overlong_penalty: float = 0.0,
+        entropy_floor: float = 0.08,
+        entropy_ceiling: float = 2.5,
     ) -> FrontierRLResult:
         """Execute multi-round rank-64 RL over StateSet Client Matter Sandboxes."""
         if rounds < 1:
@@ -1824,6 +1867,37 @@ class FrontierRLRunner:
 
         torch.manual_seed(int(self.config.seed) + start_round)
 
+        from stateset_agents.training.dynamic_sampling import (
+            DynamicSamplingConfig,
+            OverlongShapingConfig,
+            VerifiedReplayBuffer,
+            apply_dapo_overlong_shaping,
+            has_reward_variance,
+            rescue_zero_variance_group,
+        )
+
+        dyn_cfg = DynamicSamplingConfig(
+            enable_dynamic_sampling=bool(enable_dynamic_sampling),
+            max_extra_resamples=int(dynamic_sampling_max_resamples),
+            enable_verified_replay=bool(enable_verified_replay),
+            replay_min_reward=float(replay_min_reward),
+            replay_max_staleness=int(replay_max_staleness),
+            replay_capacity_per_task=int(replay_capacity_per_task),
+        )
+        overlong_cfg = OverlongShapingConfig(
+            max_length=int(overlong_max_length),
+            cache_length=int(overlong_cache_length),
+            max_penalty=float(overlong_penalty),
+        )
+        replay_buffer = (
+            VerifiedReplayBuffer(
+                min_reward=dyn_cfg.replay_min_reward,
+                max_staleness=dyn_cfg.replay_max_staleness,
+                capacity_per_task=dyn_cfg.replay_capacity_per_task,
+            )
+            if dyn_cfg.enable_verified_replay
+            else None
+        )
         curriculum = None
         task_registry: dict[str, ClientMatterTask] = {
             t.matter_id: t for t in active_tasks
@@ -1870,6 +1944,19 @@ class FrontierRLRunner:
             round_opd_tokens = 0
             round_sdpo_kls: list[float] = []
             round_sdpo_tokens = 0
+            round_rescued_dynamic = 0
+            round_rescued_replay = 0
+            round_overlong_penalties: list[float] = []
+            round_entropies: list[float] = []
+            entropy_severity = {
+                "HEALTHY": 0,
+                "CLIP_SATURATED": 1,
+                "ENTROPY_EXPLODING": 2,
+                "ENTROPY_COLLAPSING": 3,
+            }
+            worst_entropy_health = "HEALTHY"
+            if replay_buffer is not None:
+                replay_buffer.prune_stale(round_idx)
             round_health_reasons: list[str] = []
             health_severity = {
                 "CONTINUE": 0,
@@ -1944,6 +2031,115 @@ class FrontierRLRunner:
                     skipped_groups += 1
                     continue
 
+                if overlong_cfg.enabled:
+                    resp_lens = [
+                        sum(1 for m in s.response_mask[1:] if m > 0)
+                        for s in group_samples
+                    ]
+                    ov = apply_dapo_overlong_shaping(
+                        group_rewards,
+                        resp_lens,
+                        max_length=overlong_cfg.max_length,
+                        cache_length=overlong_cfg.cache_length,
+                        max_penalty=overlong_cfg.max_penalty,
+                    )
+                    group_rewards = [float(r) for r in ov["shaped_rewards"]]
+                    round_overlong_penalties.append(float(ov["mean_penalty"]))
+
+                if replay_buffer is not None:
+                    for s_item, r_item in zip(
+                        group_samples, group_rewards, strict=True
+                    ):
+                        pv = (
+                            int(s_item.policy_version)
+                            if s_item.policy_version is not None
+                            else round_idx
+                        )
+                        replay_buffer.add(
+                            task.matter_id,
+                            s_item,
+                            r_item,
+                            policy_version=pv,
+                        )
+
+                if not has_reward_variance(
+                    group_rewards, min_spread=dyn_cfg.min_reward_spread
+                ) and (
+                    dyn_cfg.enable_dynamic_sampling or dyn_cfg.enable_verified_replay
+                ):
+
+                    def _resample_one(
+                        attempt_idx: int,
+                        _task: ClientMatterTask = task,
+                        _round_idx: int = round_idx,
+                        _round_rewards: list[float] = round_rewards,
+                        _round_crit: list[float] = round_crit,
+                        _round_grp: list[float] = round_grp,
+                        _round_all_pass: list[float] = round_all_pass,
+                    ) -> tuple[FrontierRolloutSample, float]:
+                        sb_extra = ClientMatterSandbox(
+                            _task,
+                            judge=self.judge,
+                            reward_config=self.reward_config,
+                        )
+                        ro_id = self.config.rollout_group_size + attempt_idx
+                        if self.rollout_fn is not None:
+                            s_ex = self.rollout_fn(
+                                model, tokenizer, sb_extra, _round_idx, ro_id
+                            )
+                        else:
+                            s_ex = self._default_rollout_episode(
+                                model, tokenizer, sb_extra
+                            )
+                        r_ex, c_ex, g_ex, ok_ex = self._grade_sample(sb_extra, s_ex)
+                        if overlong_cfg.enabled:
+                            l_ex = sum(1 for m in s_ex.response_mask[1:] if m > 0)
+                            ov_ex = apply_dapo_overlong_shaping(
+                                [r_ex],
+                                [l_ex],
+                                max_length=overlong_cfg.max_length,
+                                cache_length=overlong_cfg.cache_length,
+                                max_penalty=overlong_cfg.max_penalty,
+                            )
+                            r_ex = float(ov_ex["shaped_rewards"][0])
+                        _round_rewards.append(r_ex)
+                        _round_crit.append(c_ex)
+                        _round_grp.append(g_ex)
+                        _round_all_pass.append(1.0 if ok_ex else 0.0)
+                        if replay_buffer is not None:
+                            pv_ex = (
+                                int(s_ex.policy_version)
+                                if s_ex.policy_version is not None
+                                else _round_idx
+                            )
+                            replay_buffer.add(
+                                _task.matter_id,
+                                s_ex,
+                                r_ex,
+                                policy_version=pv_ex,
+                                criteria_pass_rate=c_ex,
+                                issue_group_pass_rate=g_ex,
+                                all_passed=ok_ex,
+                            )
+                        return s_ex, r_ex
+
+                    rescue = rescue_zero_variance_group(
+                        task.matter_id,
+                        group_samples,
+                        group_rewards,
+                        config=dyn_cfg,
+                        current_round=round_idx,
+                        resample_fn=_resample_one,
+                        replay_buffer=replay_buffer,
+                    )
+                    if rescue.has_variance:
+                        group_samples = rescue.samples
+                        group_rewards = rescue.rewards
+                        if rescue.rescue_mode == "dynamic_resample":
+                            round_rescued_dynamic += 1
+                        elif rescue.rescue_mode == "verified_replay":
+                            round_rescued_replay += 1
+
                 (
                     advantages,
                     token_adv_2d,
@@ -2007,6 +2203,8 @@ class FrontierRLRunner:
                         sdpo_coef=float(sdpo_coef),
                         sdpo_rl_coef=float(sdpo_rl_coef),
                         sdpo_adv_clip=float(sdpo_adv_clip),
+                        entropy_floor=float(entropy_floor),
+                        entropy_ceiling=float(entropy_ceiling),
                     )
                     losses.append(float(step_stats["loss"]))
                     pg_losses.append(float(step_stats["pg_loss"]))
@@ -2016,6 +2214,14 @@ class FrontierRLRunner:
                     approx_kls.append(float(step_stats["approx_kl"]))
                     kl_k3s.append(float(step_stats["kl_k3"]))
                     ess_ratios.append(float(step_stats["ess_ratio"]))
+                    round_entropies.append(
+                        float(step_stats.get("mean_policy_entropy", 0.0))
+                    )
+                    eh = str(step_stats.get("entropy_health", "HEALTHY"))
+                    if entropy_severity.get(eh, 0) > entropy_severity.get(
+                        worst_entropy_health, 0
+                    ):
+                        worst_entropy_health = eh
                     if int(step_stats.get("opd_active_tokens", 0)) > 0:
                         round_opd_kls.append(
                             float(step_stats.get("opd_reverse_kl", 0.0))
@@ -2122,6 +2328,24 @@ class FrontierRLRunner:
                     else 0.0
                 ),
                 sdpo_active_tokens=round_sdpo_tokens,
+                rescued_groups_dynamic=round_rescued_dynamic,
+                rescued_groups_replay=round_rescued_replay,
+                replay_buffer_size=(
+                    replay_buffer.size() if replay_buffer is not None else 0
+                ),
+                mean_overlong_penalty=(
+                    round(
+                        sum(round_overlong_penalties) / len(round_overlong_penalties), 6
+                    )
+                    if round_overlong_penalties
+                    else 0.0
+                ),
+                mean_policy_entropy=(
+                    round(sum(round_entropies) / len(round_entropies), 6)
+                    if round_entropies
+                    else 0.0
+                ),
+                entropy_health=worst_entropy_health,
             )
             round_summaries.append(summary)
 

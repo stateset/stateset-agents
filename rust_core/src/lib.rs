@@ -1225,6 +1225,123 @@ fn compute_pass_at_k_batch<'py>(
     Ok(out)
 }
 
+/// Apply DAPO Soft Overlong Punishment & length-budget shaping across a batch.
+#[pyfunction]
+#[pyo3(signature = (base_rewards, response_lengths, max_length, cache_length, max_penalty=1.0))]
+fn compute_dapo_overlong_shaping<'py>(
+    py: Python<'py>,
+    base_rewards: PyReadonlyArray1<'py, f64>,
+    response_lengths: PyReadonlyArray1<'py, i64>,
+    max_length: usize,
+    cache_length: usize,
+    max_penalty: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let rew_arr = base_rewards.as_array();
+    let len_arr = response_lengths.as_array();
+    let rew_vec: Vec<f64> = if let Some(sl) = rew_arr.as_slice() {
+        sl.to_vec()
+    } else {
+        rew_arr.iter().copied().collect()
+    };
+    let len_vec: Vec<usize> = len_arr.iter().map(|&v| v.max(0) as usize).collect();
+
+    let res = py.detach(|| {
+        advantage::compute_dapo_overlong_shaping_internal(
+            &rew_vec,
+            &len_vec,
+            max_length,
+            cache_length,
+            max_penalty,
+        )
+    });
+
+    let out = PyDict::new(py);
+    out.set_item("shaped_rewards", Array1::from(res.shaped_rewards).to_pyarray(py))?;
+    out.set_item("penalties", Array1::from(res.penalties).to_pyarray(py))?;
+    out.set_item("soft_penalized_fraction", res.soft_penalized_fraction)?;
+    out.set_item("truncated_fraction", res.truncated_fraction)?;
+    out.set_item("mean_penalty", res.mean_penalty)?;
+    out.set_item("mean_length", res.mean_length)?;
+    out.set_item("p95_length", res.p95_length)?;
+    out.set_item("num_samples", res.num_samples)?;
+    Ok(out)
+}
+
+/// Compute masked policy entropy statistics, asymmetric clip saturation, and
+/// an exploration-collapse watchdog verdict.
+#[pyfunction]
+#[pyo3(signature = (token_entropies, logp_cur, logp_old, advantages, mask, clip_low=0.2, clip_high=0.28, entropy_floor=0.08, entropy_ceiling=2.5, max_clip_high_pos_frac=0.25))]
+#[allow(clippy::too_many_arguments)]
+fn compute_entropy_health_stats<'py>(
+    py: Python<'py>,
+    token_entropies: PyReadonlyArray2<'py, f64>,
+    logp_cur: PyReadonlyArray2<'py, f64>,
+    logp_old: PyReadonlyArray2<'py, f64>,
+    advantages: PyReadonlyArray2<'py, f64>,
+    mask: PyReadonlyArray2<'py, f64>,
+    clip_low: f64,
+    clip_high: f64,
+    entropy_floor: f64,
+    entropy_ceiling: f64,
+    max_clip_high_pos_frac: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let h = token_entropies.as_array();
+    let lc = logp_cur.as_array();
+    let lo = logp_old.as_array();
+    let adv = advantages.as_array();
+    let m = mask.as_array();
+    let shape = h.dim();
+    if lc.dim() != shape || lo.dim() != shape || adv.dim() != shape || m.dim() != shape {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "Shape mismatch across token_entropies, logp_cur, logp_old, advantages, and mask",
+        ));
+    }
+
+    let to_vec = |arr: ndarray::ArrayView2<'_, f64>| -> Vec<f64> {
+        if let Some(sl) = arr.as_slice() {
+            sl.to_vec()
+        } else {
+            arr.iter().copied().collect()
+        }
+    };
+    let h_vec = to_vec(h);
+    let lc_vec = to_vec(lc);
+    let lo_vec = to_vec(lo);
+    let adv_vec = to_vec(adv);
+    let m_vec = to_vec(m);
+
+    let res = py.detach(|| {
+        advantage::compute_entropy_health_stats_internal(
+            &h_vec,
+            &lc_vec,
+            &lo_vec,
+            &adv_vec,
+            &m_vec,
+            clip_low,
+            clip_high,
+            entropy_floor,
+            entropy_ceiling,
+            max_clip_high_pos_frac,
+        )
+    });
+
+    let out = PyDict::new(py);
+    out.set_item("mean_entropy", res.mean_entropy)?;
+    out.set_item("std_entropy", res.std_entropy)?;
+    out.set_item("min_entropy", res.min_entropy)?;
+    out.set_item("max_entropy", res.max_entropy)?;
+    out.set_item("low_entropy_fraction", res.low_entropy_fraction)?;
+    out.set_item("clip_high_pos_fraction", res.clip_high_pos_fraction)?;
+    out.set_item("clip_low_neg_fraction", res.clip_low_neg_fraction)?;
+    out.set_item("active_tokens", res.active_tokens)?;
+    out.set_item("verdict", res.verdict)?;
+    out.set_item(
+        "recommended_entropy_coef_scale",
+        res.recommended_entropy_coef_scale,
+    )?;
+    Ok(out)
+}
+
 /// Python module definition
 #[pymodule]
 fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -1236,6 +1353,8 @@ fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_tree_branch_advantages, m)?)?;
     m.add_function(wrap_pyfunction!(select_entropy_fork_points, m)?)?;
     m.add_function(wrap_pyfunction!(compute_pass_at_k_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_dapo_overlong_shaping, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_entropy_health_stats, m)?)?;
     m.add_function(wrap_pyfunction!(compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(batch_compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(normalize_rewards, m)?)?;

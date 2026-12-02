@@ -720,6 +720,37 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
         ["token_uncertainties", "turn_spans"],
         read_only=True,
     ),
+    _tool_spec(
+        "studio_overlong_shaping",
+        "Apply DAPO Soft Overlong Punishment and length-budget shaping across trajectory rewards using Rust v0.6.0.",
+        {
+            "base_rewards": {"type": "array", "items": {"type": "number"}},
+            "response_lengths": {"type": "array", "items": {"type": "integer"}},
+            "max_length": {"type": "integer", "default": 4096},
+            "cache_length": {"type": "integer", "default": 512},
+            "max_penalty": {"type": "number", "default": 1.0},
+        },
+        ["base_rewards", "response_lengths"],
+        read_only=True,
+    ),
+    _tool_spec(
+        "studio_entropy_health",
+        "Diagnose token-level policy entropy collapse, asymmetric clip-higher saturation, and adaptive entropy scaling via Rust v0.6.0.",
+        {
+            "token_entropies": {"type": "array"},
+            "logp_cur": {"type": "array"},
+            "logp_old": {"type": "array"},
+            "advantages": {"type": "array"},
+            "mask": {"type": "array"},
+            "clip_low": {"type": "number", "default": 0.2},
+            "clip_high": {"type": "number", "default": 0.28},
+            "entropy_floor": {"type": "number", "default": 0.08},
+            "entropy_ceiling": {"type": "number", "default": 2.5},
+            "max_clip_high_pos_frac": {"type": "number", "default": 0.25},
+        },
+        ["token_entropies", "logp_cur", "logp_old", "advantages"],
+        read_only=True,
+    ),
 ]
 
 TOOL_READ_ONLY_MAP: dict[str, bool] = {
@@ -1843,6 +1874,9 @@ def _dispatch_studio_tool(
             include_sdpo_branching_proof=bool(
                 args.get("include_sdpo_branching_proof", True)
             ),
+            include_dynamic_replay_proof=bool(
+                args.get("include_dynamic_replay_proof", True)
+            ),
         )
         scorecard = run_rl_benchmark(bench_cfg)
         payload = scorecard.to_dict()
@@ -2020,6 +2054,69 @@ def _dispatch_studio_tool(
             False,
             "forward",
             f"Entropy fork selector: {fp_payload['total_forks_selected']} fork(s) selected",
+        )
+
+    if name == "studio_overlong_shaping":
+        from ..training.dynamic_sampling import apply_dapo_overlong_shaping
+
+        base_rewards = args.get("base_rewards")
+        response_lengths = args.get("response_lengths")
+        if (
+            not isinstance(base_rewards, list)
+            or not isinstance(response_lengths, list)
+            or not base_rewards
+        ):
+            raise ValueError(
+                "base_rewards and response_lengths must be non-empty lists"
+            )
+        ov_payload = apply_dapo_overlong_shaping(
+            [float(r) for r in base_rewards],
+            [int(v) for v in response_lengths],
+            max_length=int(args.get("max_length", 4096)),
+            cache_length=int(args.get("cache_length", 512)),
+            max_penalty=float(args.get("max_penalty", 1.0)),
+        )
+        return (
+            ov_payload,
+            False,
+            "forward",
+            f"DAPO overlong shaping: {ov_payload['num_samples']} seqs (mean_pen={float(ov_payload['mean_penalty']):.3f})",
+        )
+
+    if name == "studio_entropy_health":
+        import numpy as np
+
+        from ..core import rust_accelerator
+
+        raw_h = args.get("token_entropies")
+        raw_cur = args.get("logp_cur")
+        raw_old = args.get("logp_old")
+        raw_adv = args.get("advantages")
+        if raw_h is None or raw_cur is None or raw_old is None or raw_adv is None:
+            raise ValueError(
+                "token_entropies, logp_cur, logp_old, and advantages are required"
+            )
+        eh_payload = rust_accelerator.compute_entropy_health_stats(
+            np.asarray(raw_h, dtype=np.float64),
+            np.asarray(raw_cur, dtype=np.float64),
+            np.asarray(raw_old, dtype=np.float64),
+            np.asarray(raw_adv, dtype=np.float64),
+            (
+                np.asarray(args["mask"], dtype=np.float64)
+                if args.get("mask") is not None
+                else None
+            ),
+            clip_low=float(args.get("clip_low", 0.2)),
+            clip_high=float(args.get("clip_high", 0.28)),
+            entropy_floor=float(args.get("entropy_floor", 0.08)),
+            entropy_ceiling=float(args.get("entropy_ceiling", 2.5)),
+            max_clip_high_pos_frac=float(args.get("max_clip_high_pos_frac", 0.25)),
+        )
+        return (
+            eh_payload,
+            False,
+            "forward",
+            f"Entropy Watchdog: {eh_payload['verdict']} (H={float(eh_payload['mean_entropy']):.3f})",
         )
 
     raise KeyError(f"Unknown MCP tool: {name}")

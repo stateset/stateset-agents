@@ -66,6 +66,7 @@ class RLBenchmarkConfig:
     include_turn_credit_ablation: bool = True
     include_opd_proof: bool = True
     include_sdpo_branching_proof: bool = True
+    include_dynamic_replay_proof: bool = True
 
     def __post_init__(self) -> None:
         if not self.objectives:
@@ -202,6 +203,32 @@ class SDPOBranchingProofResult:
 
 
 @dataclass
+class DynamicReplayEntropyProofResult:
+    """Head-to-head proof of DAPO verified replay rescue, soft overlong shaping & entropy watchdog."""
+
+    replay_optimizer_steps: int
+    control_optimizer_steps: int
+    replay_rescued_groups: int
+    control_skipped_groups: int
+    replay_buffer_size: int
+    replay_parameter_l2_delta: float
+    control_parameter_l2_delta: float
+    overlong_safe_penalty: float
+    overlong_mid_ramp_penalty: float
+    overlong_truncated_penalty: float
+    overlong_truncated_fraction: float
+    collapsed_entropy_verdict: str
+    healthy_entropy_verdict: str
+    watchdog_entropy_coef_before: float
+    watchdog_entropy_coef_after: float
+    rust_accelerated: bool
+    proof_passed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class RLBenchmarkScorecard:
     """Tamper-evident multi-algorithm RL benchmark scorecard."""
 
@@ -221,6 +248,7 @@ class RLBenchmarkScorecard:
     turn_credit_ablation: TurnCreditAblationResult | None = None
     opd_distillation_proof: OPDDistillationProofResult | None = None
     sdpo_branching_proof: SDPOBranchingProofResult | None = None
+    dynamic_replay_proof: DynamicReplayEntropyProofResult | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -250,6 +278,11 @@ class RLBenchmarkScorecard:
             "sdpo_branching_proof": (
                 self.sdpo_branching_proof.to_dict()
                 if self.sdpo_branching_proof is not None
+                else None
+            ),
+            "dynamic_replay_proof": (
+                self.dynamic_replay_proof.to_dict()
+                if self.dynamic_replay_proof is not None
                 else None
             ),
             "rust_kernel_benchmark": self.rust_kernel_benchmark,
@@ -406,6 +439,40 @@ class RLBenchmarkScorecard:
                 ]
             )
 
+        if self.dynamic_replay_proof is not None:
+            dr_p = self.dynamic_replay_proof
+            sec_dr = (
+                3
+                + (1 if self.turn_credit_ablation is not None else 0)
+                + (1 if self.opd_distillation_proof is not None else 0)
+                + (1 if self.sdpo_branching_proof is not None else 0)
+            )
+            lines.extend(
+                [
+                    "",
+                    f"## {sec_dr}. DAPO Verified Replay Rescue, Soft Overlong Shaping & Entropy Watchdog Proof",
+                    "",
+                    "| Mechanism | Key Measurement | Baseline / Control | Adaptive Action / Shaping | Param Δ L2 | Proof |",
+                    "|---|---|---|---|---:|---|",
+                    (
+                        f"| Verified Replay Rescue (`enable_verified_replay=True`) | "
+                        f"`{dr_p.replay_optimizer_steps}` opt steps (`{dr_p.replay_rescued_groups}` dead groups rescued, buf=`{dr_p.replay_buffer_size}`) | "
+                        f"Unrescued RL: `{dr_p.control_optimizer_steps}` step (`{dr_p.control_skipped_groups}` skipped) | "
+                        f"**{dr_p.replay_optimizer_steps}x** update utilization | "
+                        f"`{dr_p.replay_parameter_l2_delta:.6f}` vs `{dr_p.control_parameter_l2_delta:.6f}` | "
+                        f"{'PASS' if dr_p.proof_passed else 'FAIL'} |"
+                    ),
+                    (
+                        f"| DAPO Soft Overlong + Entropy Watchdog (Rust v0.6.0) | "
+                        f"Safe=`{dr_p.overlong_safe_penalty:.1f}`, Mid=`{dr_p.overlong_mid_ramp_penalty:.1f}`, Trunc=`{dr_p.overlong_truncated_penalty:.1f}` | "
+                        f"Healthy=`{dr_p.healthy_entropy_verdict}` vs Collapsed=`{dr_p.collapsed_entropy_verdict}` | "
+                        f"Entropy coef `{dr_p.watchdog_entropy_coef_before:.4f}` → `{dr_p.watchdog_entropy_coef_after:.4f}` | "
+                        f"`—` | "
+                        f"{'PASS' if dr_p.proof_passed else 'FAIL'} |"
+                    ),
+                ]
+            )
+
         if self.rust_kernel_benchmark is not None:
             rb = self.rust_kernel_benchmark
             mode = (
@@ -418,6 +485,7 @@ class RLBenchmarkScorecard:
                 + (1 if self.turn_credit_ablation is not None else 0)
                 + (1 if self.opd_distillation_proof is not None else 0)
                 + (1 if self.sdpo_branching_proof is not None else 0)
+                + (1 if self.dynamic_replay_proof is not None else 0)
             )
             lines.extend(
                 [
@@ -1435,7 +1503,177 @@ def run_rl_benchmark(
                 ),
             )
 
-        # 6. Optional native Rust vs NumPy kernel benchmark
+        # 6. Optional DAPO Verified Replay Rescue, Soft Overlong Shaping & Entropy Watchdog proof
+        dynamic_replay_res: DynamicReplayEntropyProofResult | None = None
+        if cfg.include_dynamic_replay_proof:
+            import numpy as np
+
+            from stateset_agents.training.dynamic_sampling import (
+                EntropyCollapseWatchdog,
+                apply_dapo_overlong_shaping,
+            )
+
+            def _run_replay_arm(
+                enable_replay: bool,
+            ) -> tuple[int, int, int, int, float]:
+                m_rep = _BenchmarkLM()
+                m_rep.load_state_dict(base_state)
+
+                def _sparse_collapse_rollout(
+                    m_cur: Any,
+                    _tok: Any,
+                    _sb: Any,
+                    round_idx: int,
+                    rollout_idx: int,
+                ) -> FrontierRolloutSample:
+                    # Round 0: rollout 0 succeeds (1.0), rollout 1 fails (0.0).
+                    # Rounds 1..2: hard regime where all fresh rollouts fail (0.0).
+                    is_success = round_idx == 0 and rollout_idx == 0
+                    seq = (
+                        [1, 4, 8, 12, 16, 20, 24, 28]
+                        if is_success
+                        else [1, 5, 9, 13, 17, 21, 25, 29]
+                    )
+                    t_seq = torch.tensor([seq], dtype=torch.long)
+                    with torch.no_grad():
+                        lp = torch.log_softmax(
+                            m_cur(t_seq).logits[:, :-1, :].to(torch.float32), dim=-1
+                        )
+                        olp = [
+                            float(x)
+                            for x in lp.gather(-1, t_seq[:, 1:].unsqueeze(-1))
+                            .squeeze(-1)[0]
+                            .tolist()
+                        ]
+                    return FrontierRolloutSample(
+                        input_ids=seq,
+                        response_mask=[0, 0, 1, 1, 1, 1, 1, 1],
+                        old_logprobs=olp,
+                        reward=1.0 if is_success else 0.0,
+                        policy_version=round_idx,
+                    )
+
+                r_cfg = FrontierRLConfig(
+                    model="beam-1.0",
+                    objective="dr_cispo",
+                    lora_rank=4,
+                    lora_alpha=8,
+                    learning_rate=1e-2,
+                    rollout_group_size=2,
+                    max_completion_length=16,
+                    seed=cfg.seed,
+                )
+                rep_runner = FrontierRLRunner(
+                    r_cfg,
+                    model=m_rep,
+                    apply_lora=False,
+                    rollout_fn=_sparse_collapse_rollout,
+                    update_epochs=1,
+                )
+                rep_res = rep_runner.train_client_matters(
+                    tasks[:1],
+                    rounds=3,
+                    output_dir=work_root
+                    / "dynamic_replay_proof"
+                    / ("replay" if enable_replay else "control"),
+                    rollout_health_guard=True,
+                    enable_verified_replay=enable_replay,
+                    replay_min_reward=0.75,
+                    replay_max_staleness=4,
+                )
+                with torch.no_grad():
+                    dsq = sum(
+                        float(
+                            torch.sum(
+                                (p.detach() - base_state[name]).to(torch.float64) ** 2
+                            ).item()
+                        )
+                        for name, p in m_rep.named_parameters()
+                    )
+                opt_steps = sum(r.optimizer_steps for r in rep_res.rounds)
+                rescued = sum(r.rescued_groups_replay for r in rep_res.rounds)
+                skipped = sum(r.skipped_constant_groups for r in rep_res.rounds)
+                buf_sz = rep_res.rounds[-1].replay_buffer_size if rep_res.rounds else 0
+                return opt_steps, rescued, skipped, buf_sz, round(math.sqrt(dsq), 6)
+
+            rep_steps, rep_rescued, _rep_skip, rep_buf, rep_delta = _run_replay_arm(
+                True
+            )
+            ctrl_steps, _ctrl_rescued, ctrl_skip, _ctrl_buf, ctrl_delta = (
+                _run_replay_arm(False)
+            )
+
+            ov_probe = apply_dapo_overlong_shaping(
+                [1.0, 1.0, 1.0, 1.0, 0.5],
+                [60, 80, 90, 100, 140],
+                max_length=100,
+                cache_length=20,
+                max_penalty=1.0,
+            )
+            wd = EntropyCollapseWatchdog(
+                entropy_floor=0.08,
+                entropy_ceiling=2.5,
+                base_entropy_coef=0.01,
+            )
+            coef_before = wd.current_entropy_coef
+            lp_base = np.array([[-1.0, -1.0, -1.0, -1.0]], dtype=np.float64)
+            adv_probe = np.array([[1.0, -1.0, 1.0, -1.0]], dtype=np.float64)
+            mask_probe = np.ones((1, 4), dtype=np.float64)
+            healthy_ev = wd.assess(
+                np.array([[0.65, 0.72, 0.58, 0.61]], dtype=np.float64),
+                lp_base,
+                lp_base,
+                adv_probe,
+                mask_probe,
+            )
+            collapsed_ev = wd.assess(
+                np.array([[0.02, 0.03, 0.01, 0.02]], dtype=np.float64),
+                lp_base,
+                lp_base,
+                adv_probe,
+                mask_probe,
+            )
+            coef_after = wd.current_entropy_coef
+
+            dynamic_replay_res = DynamicReplayEntropyProofResult(
+                replay_optimizer_steps=rep_steps,
+                control_optimizer_steps=ctrl_steps,
+                replay_rescued_groups=rep_rescued,
+                control_skipped_groups=ctrl_skip,
+                replay_buffer_size=rep_buf,
+                replay_parameter_l2_delta=rep_delta,
+                control_parameter_l2_delta=ctrl_delta,
+                overlong_safe_penalty=round(float(ov_probe["penalties"][1]), 6),
+                overlong_mid_ramp_penalty=round(float(ov_probe["penalties"][2]), 6),
+                overlong_truncated_penalty=round(float(ov_probe["penalties"][3]), 6),
+                overlong_truncated_fraction=round(
+                    float(ov_probe["truncated_fraction"]), 6
+                ),
+                collapsed_entropy_verdict=str(collapsed_ev["verdict"]),
+                healthy_entropy_verdict=str(healthy_ev["verdict"]),
+                watchdog_entropy_coef_before=round(coef_before, 6),
+                watchdog_entropy_coef_after=round(coef_after, 6),
+                rust_accelerated=bool(
+                    ov_probe["rust_accelerated"]
+                    and healthy_ev["rust_accelerated"]
+                    and collapsed_ev["rust_accelerated"]
+                ),
+                proof_passed=(
+                    rep_steps == 3
+                    and ctrl_steps == 1
+                    and rep_rescued == 2
+                    and ctrl_skip == 2
+                    and rep_delta > ctrl_delta
+                    and abs(float(ov_probe["penalties"][1])) < 1e-12
+                    and abs(float(ov_probe["penalties"][2]) + 0.5) < 1e-12
+                    and abs(float(ov_probe["penalties"][3]) + 1.0) < 1e-12
+                    and healthy_ev["verdict"] == "HEALTHY"
+                    and collapsed_ev["verdict"] == "ENTROPY_COLLAPSING"
+                    and coef_after > coef_before
+                ),
+            )
+
+        # 7. Optional native Rust vs NumPy kernel benchmark
         rust_bench = (
             rust_accelerator.benchmark_rust_kernels(repeats=cfg.rust_bench_repeats)
             if cfg.include_rust_kernel_bench
@@ -1467,6 +1705,7 @@ def run_rl_benchmark(
             turn_credit_ablation=turn_credit_res,
             opd_distillation_proof=opd_proof_res,
             sdpo_branching_proof=sdpo_branch_res,
+            dynamic_replay_proof=dynamic_replay_res,
         )
 
         if out_path is not None:
@@ -1491,6 +1730,7 @@ __all__ = [
     "TurnCreditAblationResult",
     "OPDDistillationProofResult",
     "SDPOBranchingProofResult",
+    "DynamicReplayEntropyProofResult",
     "RLBenchmarkScorecard",
     "run_rl_benchmark",
 ]

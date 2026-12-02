@@ -14,6 +14,7 @@ Usage:
 """
 
 import logging
+import math
 from typing import Any, cast
 
 import numpy as np
@@ -1572,6 +1573,235 @@ def compute_pass_at_k_batch(
     }
 
 
+def compute_dapo_overlong_shaping(
+    base_rewards: list[float] | np.ndarray,
+    response_lengths: list[int] | np.ndarray,
+    max_length: int,
+    cache_length: int,
+    max_penalty: float = 1.0,
+) -> dict[str, Any]:
+    """Apply DAPO Soft Overlong Punishment & length-budget shaping across a batch.
+
+    Within ``[0, max_length - cache_length]`` the penalty is exact ``0.0``.
+    Within ``(max_length - cache_length, max_length)`` the penalty ramps linearly
+    down to ``-max_penalty``, saturating at ``-max_penalty`` at or beyond
+    ``max_length``.
+    """
+    rew_arr = np.ascontiguousarray(np.asarray(base_rewards, dtype=np.float64)).ravel()
+    len_arr = np.ascontiguousarray(
+        np.maximum(np.asarray(response_lengths, dtype=np.int64), 0)
+    ).ravel()
+    ml = max(0, int(max_length))
+    cl = max(0, int(cache_length))
+    mp = max(0.0, float(max_penalty)) if math.isfinite(float(max_penalty)) else 0.0
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_dapo_overlong_shaping"):
+        raw = cast(
+            dict[str, Any],
+            _rust_core.compute_dapo_overlong_shaping(rew_arr, len_arr, ml, cl, mp),
+        )
+        raw["rust_accelerated"] = True
+        return raw
+
+    n = min(int(rew_arr.shape[0]), int(len_arr.shape[0]))
+    if n == 0:
+        return {
+            "shaped_rewards": np.zeros((0,), dtype=np.float64),
+            "penalties": np.zeros((0,), dtype=np.float64),
+            "soft_penalized_fraction": 0.0,
+            "truncated_fraction": 0.0,
+            "mean_penalty": 0.0,
+            "mean_length": 0.0,
+            "p95_length": 0.0,
+            "num_samples": 0,
+            "rust_accelerated": False,
+        }
+
+    safe_limit = max(0, ml - cl)
+    rew_list = rew_arr[:n].tolist()
+    len_list = len_arr[:n].tolist()
+    shaped_rewards: list[float] = []
+    penalties: list[float] = []
+    pen_sum = 0.0
+    len_sum = 0.0
+    pen_cnt = 0
+    trunc_cnt = 0
+    for i in range(n):
+        r = rew_list[i] if math.isfinite(rew_list[i]) else 0.0
+        length = int(len_list[i])
+        if ml == 0 or mp == 0.0 or length <= safe_limit:
+            pen = 0.0
+        elif length >= ml or cl == 0:
+            pen = -mp
+        else:
+            pen = -((length - safe_limit) / float(cl)) * mp
+        shaped_rewards.append(r + pen)
+        penalties.append(pen)
+        pen_sum += pen
+        len_sum += float(length)
+        if pen < 0.0:
+            pen_cnt += 1
+        if ml > 0 and length >= ml:
+            trunc_cnt += 1
+
+    sorted_lens = sorted(len_list)
+    p95_idx = min(n - 1, int(math.floor((n - 1) * 0.95 + 0.5)))
+    denom = float(n)
+    return {
+        "shaped_rewards": np.asarray(shaped_rewards, dtype=np.float64),
+        "penalties": np.asarray(penalties, dtype=np.float64),
+        "soft_penalized_fraction": pen_cnt / denom,
+        "truncated_fraction": trunc_cnt / denom,
+        "mean_penalty": pen_sum / denom,
+        "mean_length": len_sum / denom,
+        "p95_length": float(sorted_lens[p95_idx]),
+        "num_samples": n,
+        "rust_accelerated": False,
+    }
+
+
+def compute_entropy_health_stats(
+    token_entropies: np.ndarray,
+    logp_cur: np.ndarray,
+    logp_old: np.ndarray,
+    advantages: np.ndarray,
+    mask: np.ndarray | None = None,
+    *,
+    clip_low: float = 0.2,
+    clip_high: float = 0.28,
+    entropy_floor: float = 0.08,
+    entropy_ceiling: float = 2.5,
+    max_clip_high_pos_frac: float = 0.25,
+) -> dict[str, Any]:
+    """Compute masked token-entropy health & asymmetric clip-saturation diagnostics."""
+    h_arr = np.ascontiguousarray(np.asarray(token_entropies, dtype=np.float64))
+    lc_arr = np.ascontiguousarray(np.asarray(logp_cur, dtype=np.float64))
+    lo_arr = np.ascontiguousarray(np.asarray(logp_old, dtype=np.float64))
+    adv_in = np.asarray(advantages, dtype=np.float64)
+    if h_arr.ndim == 1:
+        h_arr = h_arr[None, :]
+        lc_arr = lc_arr.reshape(1, -1)
+        lo_arr = lo_arr.reshape(1, -1)
+    if adv_in.ndim == 1 and adv_in.shape[0] == h_arr.shape[0]:
+        adv_arr = np.ascontiguousarray(
+            np.broadcast_to(adv_in[:, None], h_arr.shape).copy()
+        )
+    elif adv_in.ndim == 1 and adv_in.shape[0] == h_arr.shape[1] and h_arr.shape[0] == 1:
+        adv_arr = np.ascontiguousarray(adv_in[None, :])
+    else:
+        adv_arr = np.ascontiguousarray(adv_in)
+    if mask is None:
+        m_arr = np.ones_like(h_arr, dtype=np.float64)
+    else:
+        m_in = np.asarray(mask, dtype=np.float64)
+        m_arr = np.ascontiguousarray(m_in[None, :] if m_in.ndim == 1 else m_in)
+
+    if (
+        lc_arr.shape != h_arr.shape
+        or lo_arr.shape != h_arr.shape
+        or adv_arr.shape != h_arr.shape
+        or m_arr.shape != h_arr.shape
+    ):
+        raise ValueError(
+            "Shape mismatch across token_entropies, logp_cur, logp_old, advantages, and mask"
+        )
+
+    c_lo = max(0.0, float(clip_low))
+    c_hi = max(0.0, float(clip_high))
+    h_floor = max(0.0, float(entropy_floor))
+    h_ceil = max(h_floor, float(entropy_ceiling))
+    max_ch = min(1.0, max(0.0, float(max_clip_high_pos_frac)))
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_entropy_health_stats"):
+        raw = cast(
+            dict[str, Any],
+            _rust_core.compute_entropy_health_stats(
+                h_arr,
+                lc_arr,
+                lo_arr,
+                adv_arr,
+                m_arr,
+                c_lo,
+                c_hi,
+                h_floor,
+                h_ceil,
+                max_ch,
+            ),
+        )
+        raw["rust_accelerated"] = True
+        return raw
+
+    h_clean = np.where(np.isfinite(h_arr), np.maximum(h_arr, 0.0), 0.0)
+    lc_clean = np.where(np.isfinite(lc_arr), lc_arr, 0.0)
+    lo_clean = np.where(np.isfinite(lo_arr), lo_arr, 0.0)
+    adv_clean = np.where(np.isfinite(adv_arr), adv_arr, 0.0)
+    m_clean = np.where(np.isfinite(m_arr), m_arr, 0.0)
+
+    active = m_clean > 0.0
+    n_active = int(np.sum(active))
+    if n_active == 0:
+        return {
+            "mean_entropy": 0.0,
+            "std_entropy": 0.0,
+            "min_entropy": 0.0,
+            "max_entropy": 0.0,
+            "low_entropy_fraction": 0.0,
+            "clip_high_pos_fraction": 0.0,
+            "clip_low_neg_fraction": 0.0,
+            "active_tokens": 0,
+            "verdict": "HEALTHY",
+            "recommended_entropy_coef_scale": 1.0,
+            "rust_accelerated": False,
+        }
+
+    h_act = h_clean[active]
+    ratios = np.exp(np.clip(lc_clean[active] - lo_clean[active], -20.0, 20.0))
+    adv_act = adv_clean[active]
+
+    mean_h = float(np.mean(h_act))
+    var_h = max(0.0, float(np.mean(h_act * h_act)) - mean_h * mean_h)
+    std_h = math.sqrt(var_h)
+    min_h = float(np.min(h_act))
+    max_h = float(np.max(h_act))
+    low_frac = float(np.mean(h_act < h_floor))
+
+    pos_mask = adv_act > 0.0
+    neg_mask = adv_act < 0.0
+    pos_cnt = int(np.sum(pos_mask))
+    neg_cnt = int(np.sum(neg_mask))
+    ch_pos_frac = (
+        float(np.sum(ratios[pos_mask] > (1.0 + c_hi))) / pos_cnt if pos_cnt > 0 else 0.0
+    )
+    cl_neg_frac = (
+        float(np.sum(ratios[neg_mask] < max(0.0, 1.0 - c_lo))) / neg_cnt
+        if neg_cnt > 0
+        else 0.0
+    )
+
+    if mean_h < h_floor or low_frac >= 0.5:
+        verdict, scale = "ENTROPY_COLLAPSING", 1.5
+    elif mean_h > h_ceil:
+        verdict, scale = "ENTROPY_EXPLODING", 0.5
+    elif ch_pos_frac > max_ch:
+        verdict, scale = "CLIP_SATURATED", 1.25
+    else:
+        verdict, scale = "HEALTHY", 1.0
+
+    return {
+        "mean_entropy": mean_h,
+        "std_entropy": std_h,
+        "min_entropy": min_h,
+        "max_entropy": max_h,
+        "low_entropy_fraction": low_frac,
+        "clip_high_pos_fraction": ch_pos_frac,
+        "clip_low_neg_fraction": cl_neg_frac,
+        "active_tokens": n_active,
+        "verdict": verdict,
+        "recommended_entropy_coef_scale": scale,
+        "rust_accelerated": False,
+    }
+
+
 def compute_reward_statistics(rewards: list[float]) -> dict[str, float]:
     """Compute comprehensive reward statistics."""
     if _RUST_AVAILABLE:
@@ -1669,6 +1899,9 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
     passk_totals = [32] * 4096
     passk_correct = rng.integers(0, 33, size=4096).tolist()
     passk_ks = [1, 2, 4, 8, 16]
+    overlong_rewards = rng.random(8192, dtype=np.float64)
+    overlong_lengths = rng.integers(128, 4600, size=8192, dtype=np.int64)
+    entropy_grid = rng.random((128, 256), dtype=np.float64) * 2.0
 
     workloads: list[tuple[str, Any, Any]] = [
         (
@@ -1794,6 +2027,55 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
                 )
             ),
         ),
+        (
+            "compute_dapo_overlong_shaping",
+            lambda: compute_dapo_overlong_shaping(
+                overlong_rewards,
+                overlong_lengths,
+                max_length=4096,
+                cache_length=512,
+                max_penalty=1.0,
+            ),
+            lambda a, b: float(
+                max(
+                    abs(float(a["mean_penalty"]) - float(b["mean_penalty"])),
+                    abs(float(a["p95_length"]) - float(b["p95_length"])),
+                    float(
+                        np.max(
+                            np.abs(
+                                np.asarray(a["shaped_rewards"], dtype=np.float64)
+                                - np.asarray(b["shaped_rewards"], dtype=np.float64)
+                            )
+                        )
+                    ),
+                )
+            ),
+        ),
+        (
+            "compute_entropy_health_stats",
+            lambda: compute_entropy_health_stats(
+                entropy_grid,
+                lp_cur,
+                lp_old,
+                rl_adv_2d,
+                mask,
+                clip_low=0.2,
+                clip_high=0.28,
+            ),
+            lambda a, b: float(
+                max(
+                    abs(float(a["mean_entropy"]) - float(b["mean_entropy"])),
+                    abs(
+                        float(a["clip_high_pos_fraction"])
+                        - float(b["clip_high_pos_fraction"])
+                    ),
+                    abs(
+                        float(a["clip_low_neg_fraction"])
+                        - float(b["clip_low_neg_fraction"])
+                    ),
+                )
+            ),
+        ),
     ]
 
     kernels: dict[str, dict[str, float]] = {}
@@ -1829,6 +2111,8 @@ __all__ = [
     "compute_tree_branch_advantages",
     "select_entropy_fork_points",
     "compute_pass_at_k_batch",
+    "compute_dapo_overlong_shaping",
+    "compute_entropy_health_stats",
     "compute_gae",
     "batch_compute_gae",
     "normalize_rewards",

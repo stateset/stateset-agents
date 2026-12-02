@@ -1667,6 +1667,9 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
                 include_sdpo_branching_proof=bool(
                     body.get("include_sdpo_branching_proof", True)
                 ),
+                include_dynamic_replay_proof=bool(
+                    body.get("include_dynamic_replay_proof", True)
+                ),
             )
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1967,6 +1970,115 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
             summary=(
                 f"Entropy fork selector: {payload['total_forks_selected']} fork(s) · "
                 f"prefix reuse={float(payload['mean_prefix_reuse_fraction']) * 100:.1f}%"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
+    @api.post("/rl/overlong-shaping")
+    async def post_rl_overlong_shaping(request: Request) -> dict[str, Any]:
+        from ..training.dynamic_sampling import apply_dapo_overlong_shaping
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        base_rewards = body.get("base_rewards")
+        response_lengths = body.get("response_lengths")
+        if (
+            not isinstance(base_rewards, list)
+            or not isinstance(response_lengths, list)
+            or not base_rewards
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="base_rewards and response_lengths must be non-empty lists.",
+            )
+        try:
+            payload = apply_dapo_overlong_shaping(
+                [float(r) for r in base_rewards],
+                [int(v) for v in response_lengths],
+                max_length=int(body.get("max_length", 4096)),
+                cache_length=int(body.get("cache_length", 512)),
+                max_penalty=float(body.get("max_penalty", 1.0)),
+            )
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt = _rt()
+        rt.events.publish(
+            "rl_overlong_shaping",
+            source="studio_api",
+            tool="studio_overlong_shaping",
+            summary=(
+                f"DAPO overlong shaping: {payload['num_samples']} seqs · "
+                f"trunc={float(payload['truncated_fraction']) * 100:.1f}% · "
+                f"mean_pen={float(payload['mean_penalty']):.3f}"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
+    @api.post("/rl/entropy-health")
+    async def post_rl_entropy_health(request: Request) -> dict[str, Any]:
+        import numpy as np
+
+        from ..core import rust_accelerator
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        raw_h = body.get("token_entropies")
+        raw_cur = body.get("logp_cur")
+        raw_old = body.get("logp_old")
+        raw_adv = body.get("advantages")
+        if raw_h is None or raw_cur is None or raw_old is None or raw_adv is None:
+            raise HTTPException(
+                status_code=400,
+                detail="token_entropies, logp_cur, logp_old, and advantages are required.",
+            )
+        try:
+            payload = rust_accelerator.compute_entropy_health_stats(
+                np.asarray(raw_h, dtype=np.float64),
+                np.asarray(raw_cur, dtype=np.float64),
+                np.asarray(raw_old, dtype=np.float64),
+                np.asarray(raw_adv, dtype=np.float64),
+                (
+                    np.asarray(body["mask"], dtype=np.float64)
+                    if body.get("mask") is not None
+                    else None
+                ),
+                clip_low=float(body.get("clip_low", 0.2)),
+                clip_high=float(body.get("clip_high", 0.28)),
+                entropy_floor=float(body.get("entropy_floor", 0.08)),
+                entropy_ceiling=float(body.get("entropy_ceiling", 2.5)),
+                max_clip_high_pos_frac=float(body.get("max_clip_high_pos_frac", 0.25)),
+            )
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt = _rt()
+        rt.events.publish(
+            "rl_entropy_health",
+            source="studio_api",
+            tool="studio_entropy_health",
+            summary=(
+                f"Entropy Watchdog: {payload['verdict']} · "
+                f"H={float(payload['mean_entropy']):.3f} · "
+                f"clip_hi+={float(payload['clip_high_pos_fraction']) * 100:.1f}%"
             ),
             mutated=False,
             pulse="forward",

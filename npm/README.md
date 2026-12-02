@@ -62,9 +62,9 @@ const pool = await studio.studio.runSandboxPool({
 // Compile production traces into binary rubrics + canary separation proofs
 const compiled = await studio.studio.compileSandbox({ demo: true });
 
-// Benchmark Rust stateset_rl_core v0.5.0 kernels (12 kernels), assess Kish ESS/KL rollout health,
-// audit multi-turn GiGPO & TreeRPO credit, compute pass@k / τ-bench pass^k, select entropy fork points,
-// preview On-Policy Distillation & compare RL objectives
+// Benchmark Rust stateset_rl_core v0.6.0 kernels (14 kernels), assess Kish ESS/KL rollout health,
+// shape DAPO overlong rewards, run entropy-collapse watchdog, audit multi-turn GiGPO & TreeRPO credit,
+// compute pass@k / τ-bench pass^k, select entropy fork points, preview OPD & compare RL objectives
 const rustBench = await studio.studio.rustBench({ repeats: 2 });
 const health = await studio.studio.assessRolloutHealth({
   logp_cur: [[-1.05, -0.82, -1.21, -0.94]],
@@ -102,6 +102,19 @@ const forks = await studio.studio.selectForkPoints({
   max_forks_per_episode: 1,
   min_uncertainty: 0.8,
 });
+const shaped = await studio.studio.shapeOverlongRewards({
+  base_rewards: [1.0, 1.0, 1.0],
+  response_lengths: [80, 90, 120],
+  max_length: 100,
+  cache_length: 20,
+  max_penalty: 1.0,
+});
+const entropy = await studio.studio.assessEntropyHealth({
+  token_entropies: [[0.65, 0.72, 0.58, 0.61]],
+  logp_cur: [[-1.0, -1.0, -1.0, -1.0]],
+  logp_old: [[-1.0, -1.0, -1.0, -1.0]],
+  advantages: [[1.0, -1.0, 1.0, -1.0]],
+});
 const scorecard = await studio.studio.runRlBenchmark({
   objectives: ["dr_cispo", "gspo", "dapo", "grpo"],
   rounds: 2,
@@ -109,6 +122,7 @@ const scorecard = await studio.studio.runRlBenchmark({
   include_turn_credit_ablation: true,
   include_opd_proof: true,
   include_sdpo_branching_proof: true,
+  include_dynamic_replay_proof: true,
 });
 
 // Inspect RL telemetry, query SQLite WAL ledger, and send live Pause/Rollback controls
@@ -123,7 +137,7 @@ const calibration = await studio.studio.auditRewardCalibration();
 
 ## Streamable HTTP MCP Client
 
-Invoke any of StateSet's 41 canonical annotated Weight Studio MCP tools and 8 live `stateset://studio/*` resources over HTTP JSON-RPC via `stateset.mcp`:
+Invoke any of StateSet's 43 canonical annotated Weight Studio MCP tools and 8 live `stateset://studio/*` resources over HTTP JSON-RPC via `stateset.mcp`:
 
 ```js
 await studio.mcp.initialize();

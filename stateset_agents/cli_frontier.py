@@ -211,6 +211,34 @@ def frontier_rl(
         "--sdpo-adv-clip",
         help="Symmetric clip bound for dense per-token SDPO hindsight reverse-KL advantages.",
     ),
+    dynamic_sampling: bool = typer.Option(
+        False,
+        "--dynamic-sampling/--no-dynamic-sampling",
+        help="Enable DAPO dynamic oversampling to rescue zero-variance rollout groups.",
+    ),
+    verified_replay: bool = typer.Option(
+        False,
+        "--verified-replay/--no-verified-replay",
+        help="Enable bounded VerifiedReplayBuffer injection for all-failure zero-variance rollout groups.",
+    ),
+    overlong_max_len: int = typer.Option(
+        0,
+        "--overlong-max-len",
+        min=0,
+        help="Optional DAPO soft overlong response budget in tokens (0 disables).",
+    ),
+    overlong_cache_len: int = typer.Option(
+        0,
+        "--overlong-cache-len",
+        min=0,
+        help="Soft linear-ramp buffer length below --overlong-max-len.",
+    ),
+    overlong_penalty: float = typer.Option(
+        0.0,
+        "--overlong-penalty",
+        min=0.0,
+        help="Maximum DAPO soft overlong punishment magnitude (0.0 disables).",
+    ),
 ) -> None:
     """Preview, export cluster launch bundles, or execute rank-64 Dr. GRPO + CISPO RL."""
     from stateset_agents.core.client_matter_sandbox import load_client_matter_tasks
@@ -305,6 +333,11 @@ def frontier_rl(
                 opd_adv_clip=opd_adv_clip,
                 sdpo_coef=sdpo_coef,
                 sdpo_adv_clip=sdpo_adv_clip,
+                enable_dynamic_sampling=dynamic_sampling,
+                enable_verified_replay=verified_replay,
+                overlong_max_length=overlong_max_len,
+                overlong_cache_length=overlong_cache_len,
+                overlong_penalty=overlong_penalty,
             )
             typer.echo(json.dumps(result.to_dict(), indent=2))
             return
@@ -637,6 +670,11 @@ def benchmark_rl(
         "--sdpo-branching-proof/--no-sdpo-branching-proof",
         help="Include zero-teacher SDPO plateau-escape and entropy-guided branching TreeRPO proof.",
     ),
+    dynamic_replay_proof: bool = typer.Option(
+        True,
+        "--dynamic-replay-proof/--no-dynamic-replay-proof",
+        help="Include DAPO dynamic replay rescue, soft overlong shaping, and entropy watchdog proof.",
+    ),
 ) -> None:
     """Run a controlled multi-algorithm RL benchmark scorecard (dr_cispo vs gspo vs dapo vs grpo)."""
     from stateset_agents.evaluation.rl_benchmark import (
@@ -658,6 +696,7 @@ def benchmark_rl(
             include_rust_kernel_bench=rust_bench,
             traces_path=str(traces) if traces is not None else None,
             include_sdpo_branching_proof=sdpo_branching_proof,
+            include_dynamic_replay_proof=dynamic_replay_proof,
         )
         scorecard = run_rl_benchmark(cfg, output_dir=output_dir)
         if as_markdown:

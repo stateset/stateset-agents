@@ -477,6 +477,22 @@ export class WeightStudioClient {
       ...options,
     });
   }
+
+  shapeOverlongRewards(body, options) {
+    return this._client.request("/api/weight-studio/rl/overlong-shaping", {
+      method: "POST",
+      body,
+      ...options,
+    });
+  }
+
+  assessEntropyHealth(body, options) {
+    return this._client.request("/api/weight-studio/rl/entropy-health", {
+      method: "POST",
+      body,
+      ...options,
+    });
+  }
 }
 
 /** Typed JSON-RPC 2.0 client for the Streamable HTTP MCP endpoint. */

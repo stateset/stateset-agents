@@ -1702,6 +1702,7 @@ def studio_rl_benchmark(
     include_turn_credit_ablation: bool = True,
     include_opd_proof: bool = True,
     include_sdpo_branching_proof: bool = True,
+    include_dynamic_replay_proof: bool = True,
 ) -> dict[str, Any]:
     """Run a controlled multi-algorithm RL benchmark scorecard (dr_cispo vs gspo vs dapo vs grpo)."""
     rt = None
@@ -1733,6 +1734,7 @@ def studio_rl_benchmark(
             include_turn_credit_ablation=bool(include_turn_credit_ablation),
             include_opd_proof=bool(include_opd_proof),
             include_sdpo_branching_proof=bool(include_sdpo_branching_proof),
+            include_dynamic_replay_proof=bool(include_dynamic_replay_proof),
         )
         scorecard = run_rl_benchmark(cfg)
         payload = scorecard.to_dict()
@@ -1930,6 +1932,78 @@ def studio_select_fork_points(
             spans,
             max_forks_per_episode=int(max_forks_per_episode),
             min_uncertainty=float(min_uncertainty),
+        )
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
+def studio_overlong_shaping(
+    base_rewards: list[float],
+    response_lengths: list[int],
+    max_length: int = 4096,
+    cache_length: int = 512,
+    max_penalty: float = 1.0,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Apply DAPO Soft Overlong Punishment & length-budget shaping via Rust v0.6.0."""
+    rt = None
+    try:
+        from stateset_agents.training.dynamic_sampling import (
+            apply_dapo_overlong_shaping,
+        )
+
+        rt = _get_mcp_studio_runtime(workspace)
+        if (
+            not isinstance(base_rewards, list)
+            or not isinstance(response_lengths, list)
+            or not base_rewards
+        ):
+            raise ValueError(
+                "base_rewards and response_lengths must be non-empty lists"
+            )
+        return apply_dapo_overlong_shaping(
+            [float(r) for r in base_rewards],
+            [int(v) for v in response_lengths],
+            max_length=int(max_length),
+            cache_length=int(cache_length),
+            max_penalty=float(max_penalty),
+        )
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
+def studio_entropy_health(
+    token_entropies: list[list[float]] | list[float],
+    logp_cur: list[list[float]] | list[float],
+    logp_old: list[list[float]] | list[float],
+    advantages: list[list[float]] | list[float],
+    mask: list[list[float]] | list[float] | None = None,
+    clip_low: float = 0.2,
+    clip_high: float = 0.28,
+    entropy_floor: float = 0.08,
+    entropy_ceiling: float = 2.5,
+    max_clip_high_pos_frac: float = 0.25,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Diagnose token-level policy entropy collapse & asymmetric clip saturation via Rust v0.6.0."""
+    rt = None
+    try:
+        import numpy as np
+
+        from stateset_agents.core import rust_accelerator
+
+        rt = _get_mcp_studio_runtime(workspace)
+        return rust_accelerator.compute_entropy_health_stats(
+            np.asarray(token_entropies, dtype=np.float64),
+            np.asarray(logp_cur, dtype=np.float64),
+            np.asarray(logp_old, dtype=np.float64),
+            np.asarray(advantages, dtype=np.float64),
+            np.asarray(mask, dtype=np.float64) if mask is not None else None,
+            clip_low=float(clip_low),
+            clip_high=float(clip_high),
+            entropy_floor=float(entropy_floor),
+            entropy_ceiling=float(entropy_ceiling),
+            max_clip_high_pos_frac=float(max_clip_high_pos_frac),
         )
     except Exception as exc:
         return _studio_err(exc, rt)
@@ -2284,6 +2358,8 @@ def create_server(*, workspace: str | Path | None = None) -> Any:
     mcp.tool(annotations=ro)(studio_tree_credit_audit)
     mcp.tool(annotations=ro)(studio_pass_at_k)
     mcp.tool(annotations=ro)(studio_select_fork_points)
+    mcp.tool(annotations=ro)(studio_overlong_shaping)
+    mcp.tool(annotations=ro)(studio_entropy_health)
 
     # Live MCP Resources (8)
     mcp.resource(

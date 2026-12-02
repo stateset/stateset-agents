@@ -675,6 +675,8 @@ class TestLiveProtocolSession:
                     "studio_tree_credit_audit",
                     "studio_pass_at_k",
                     "studio_select_fork_points",
+                    "studio_overlong_shaping",
+                    "studio_entropy_health",
                 }
                 assert set(tool_by_name) == expected_tools
                 assert len(tools_result.tools) == len(expected_tools)

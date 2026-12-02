@@ -265,8 +265,21 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
     max_forks_per_episode: 1,
     min_uncertainty: 0.8,
   });
+  await client.studio.shapeOverlongRewards({
+    base_rewards: [1.0, 1.0, 1.0],
+    response_lengths: [80, 90, 120],
+    max_length: 100,
+    cache_length: 20,
+    max_penalty: 1.0,
+  });
+  await client.studio.assessEntropyHealth({
+    token_entropies: [[0.65, 0.72, 0.58, 0.61]],
+    logp_cur: [[-1.0, -1.0, -1.0, -1.0]],
+    logp_old: [[-1.0, -1.0, -1.0, -1.0]],
+    advantages: [[1.0, -1.0, 1.0, -1.0]],
+  });
 
-  assert.equal(calls.length, 18);
+  assert.equal(calls.length, 20);
   assert.equal(
     calls[0].url,
     "http://127.0.0.1:8765/api/weight-studio/rl/telemetry?limit=25&run_name=gspo-1",
@@ -310,4 +323,10 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
   assert.equal(calls[17].url, "http://127.0.0.1:8765/api/weight-studio/rl/fork-points");
   assert.equal(calls[17].method, "POST");
   assert.equal(calls[17].body.max_forks_per_episode, 1);
+  assert.equal(calls[18].url, "http://127.0.0.1:8765/api/weight-studio/rl/overlong-shaping");
+  assert.equal(calls[18].method, "POST");
+  assert.equal(calls[18].body.max_length, 100);
+  assert.equal(calls[19].url, "http://127.0.0.1:8765/api/weight-studio/rl/entropy-health");
+  assert.equal(calls[19].method, "POST");
+  assert.equal(calls[19].body.token_entropies[0].length, 4);
 });

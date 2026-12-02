@@ -141,6 +141,28 @@ export interface RlBenchmarkRequest {
   include_turn_credit_ablation?: boolean;
   include_opd_proof?: boolean;
   include_sdpo_branching_proof?: boolean;
+  include_dynamic_replay_proof?: boolean;
+}
+
+export interface OverlongShapingRequest {
+  base_rewards: number[];
+  response_lengths: number[];
+  max_length?: number;
+  cache_length?: number;
+  max_penalty?: number;
+}
+
+export interface EntropyHealthRequest {
+  token_entropies: number[][] | number[];
+  logp_cur: number[][] | number[];
+  logp_old: number[][] | number[];
+  advantages: number[][] | number[];
+  mask?: number[][] | number[];
+  clip_low?: number;
+  clip_high?: number;
+  entropy_floor?: number;
+  entropy_ceiling?: number;
+  max_clip_high_pos_frac?: number;
 }
 
 export interface PassAtKRequest {
@@ -261,6 +283,14 @@ export class WeightStudioClient {
   ): Promise<T>;
   selectForkPoints<T = Record<string, unknown>>(
     body: SelectForkPointsRequest,
+    options?: RequestOptions,
+  ): Promise<T>;
+  shapeOverlongRewards<T = Record<string, unknown>>(
+    body: OverlongShapingRequest,
+    options?: RequestOptions,
+  ): Promise<T>;
+  assessEntropyHealth<T = Record<string, unknown>>(
+    body: EntropyHealthRequest,
     options?: RequestOptions,
   ): Promise<T>;
 }

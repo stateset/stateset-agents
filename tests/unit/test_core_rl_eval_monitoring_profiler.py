@@ -140,12 +140,12 @@ def test_assess_rollout_health_verdicts_and_mcp_parity(tmp_path: Path) -> None:
         assert r_mcp.status_code == 200, r_mcp.text
         res_obj = json.loads(r_mcp.json()["result"]["content"][0]["text"])
         if tool_name == "studio_rust_bench":
-            assert len(res_obj["kernels"]) == 12
+            assert len(res_obj["kernels"]) == 14
         else:
             assert res_obj["action"] == "SYNC_WEIGHTS_NOW"
 
     stdio_bench = studio_rust_bench(repeats=1, workspace=str(tmp_path))
-    assert len(stdio_bench["kernels"]) == 12
+    assert len(stdio_bench["kernels"]) == 14
     stdio_health = studio_assess_rollout_health(
         lp_base.tolist(),
         lp_base.tolist(),

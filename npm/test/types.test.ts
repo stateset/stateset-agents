@@ -91,6 +91,20 @@ void client.studio.selectForkPoints({
   max_forks_per_episode: 1,
   min_uncertainty: 0.8,
 });
+void client.studio.shapeOverlongRewards({
+  base_rewards: [1.0, 1.0],
+  response_lengths: [80, 95],
+  max_length: 100,
+  cache_length: 20,
+  max_penalty: 1.0,
+});
+void client.studio.assessEntropyHealth({
+  token_entropies: [[0.5, 0.6]],
+  logp_cur: [[-1.0, -1.0]],
+  logp_old: [[-1.0, -1.0]],
+  advantages: [[1.0, -1.0]],
+  clip_high: 0.28,
+});
 void client.mcp.listTools();
 void client.mcp.callTool("studio_list_models", {});
 void client.mcp.readResource("stateset://studio/traces");

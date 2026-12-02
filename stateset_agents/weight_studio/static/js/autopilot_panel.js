@@ -705,6 +705,21 @@ export function initAutopilotAndMcpPanel({
         `pass@3=${Number(sp.tree_pass_at_3 ?? 0).toFixed(2)}`;
       bodyEl.appendChild(spCard);
     }
+
+    if (sc.dynamic_replay_proof) {
+      const dr = sc.dynamic_replay_proof;
+      const drCard = document.createElement('div');
+      drCard.style.cssText =
+        'padding:5px 6px;border-radius:5px;background:rgba(16,185,129,0.16);margin-top:4px;font-size:10px;';
+      drCard.className = 'mono';
+      const drBadge = dr.proof_passed ? '♻️ REPLAY+ENTROPY PASS' : '⚠️ REPLAY+ENTROPY CHECK';
+      drCard.textContent =
+        `${drBadge} · steps=${Number(dr.replay_optimizer_steps ?? 0)} vs ${Number(dr.control_optimizer_steps ?? 0)} ` +
+        `(${Number(dr.replay_rescued_groups ?? 0)} rescued) · ` +
+        `overlong=${Number(dr.overlong_mid_ramp_penalty ?? 0).toFixed(1)} · ` +
+        `watchdog=${dr.collapsed_entropy_verdict ?? '-'}`;
+      bodyEl.appendChild(drCard);
+    }
   };
 
   const loadRlBenchmark = async () => {

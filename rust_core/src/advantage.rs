@@ -2,6 +2,8 @@
 //!
 //! High-performance advantage calculations for GRPO and related algorithms.
 
+use rayon::prelude::*;
+
 /// Compute advantages for a single group
 ///
 /// Supports multiple baseline types:
@@ -1073,6 +1075,315 @@ pub fn compute_pass_at_k_batch_internal(
     }
 }
 
+/// Output of DAPO Soft Overlong Punishment & length-budget shaping.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DapoOverlongShapingResult {
+    pub shaped_rewards: Vec<f64>,
+    pub penalties: Vec<f64>,
+    pub soft_penalized_fraction: f64,
+    pub truncated_fraction: f64,
+    pub mean_penalty: f64,
+    pub mean_length: f64,
+    pub p95_length: f64,
+    pub num_samples: usize,
+}
+
+/// Apply DAPO Soft Overlong Punishment (Yu et al., 2025) across a batch of trajectories.
+///
+/// Within ``[0, max_length - cache_length]`` the penalty is exact ``0.0``.
+/// Within ``(max_length - cache_length, max_length)`` the penalty ramps linearly
+/// down to ``-max_penalty``. At or above ``max_length`` the penalty saturates at
+/// ``-max_penalty``.
+pub fn compute_dapo_overlong_shaping_internal(
+    base_rewards: &[f64],
+    response_lengths: &[usize],
+    max_length: usize,
+    cache_length: usize,
+    max_penalty: f64,
+) -> DapoOverlongShapingResult {
+    let n = base_rewards.len().min(response_lengths.len());
+    if n == 0 {
+        return DapoOverlongShapingResult {
+            shaped_rewards: vec![],
+            penalties: vec![],
+            soft_penalized_fraction: 0.0,
+            truncated_fraction: 0.0,
+            mean_penalty: 0.0,
+            mean_length: 0.0,
+            p95_length: 0.0,
+            num_samples: 0,
+        };
+    }
+
+    let pen_cap = sanitize_f64(max_penalty).max(0.0);
+    let safe_limit = max_length.saturating_sub(cache_length);
+
+    let compute_one = |i: usize| -> (f64, f64, usize, usize) {
+        let r = sanitize_f64(base_rewards[i]);
+        let len = response_lengths[i];
+        let pen = if max_length == 0 || pen_cap == 0.0 || len <= safe_limit {
+            0.0
+        } else if len >= max_length || cache_length == 0 {
+            -pen_cap
+        } else {
+            -((len - safe_limit) as f64 / (cache_length as f64)) * pen_cap
+        };
+        let is_pen = usize::from(pen < 0.0);
+        let is_trunc = usize::from(max_length > 0 && len >= max_length);
+        (r + pen, pen, is_pen, is_trunc)
+    };
+
+    let tuples: Vec<(f64, f64, usize, usize)> = if n >= 2048 {
+        (0..n).into_par_iter().map(compute_one).collect()
+    } else {
+        (0..n).map(compute_one).collect()
+    };
+
+    let mut shaped_rewards = Vec::with_capacity(n);
+    let mut penalties = Vec::with_capacity(n);
+    let mut pen_sum = 0.0_f64;
+    let mut len_sum = 0.0_f64;
+    let mut pen_cnt = 0usize;
+    let mut trunc_cnt = 0usize;
+    let mut sorted_lens: Vec<usize> = response_lengths[..n].to_vec();
+    sorted_lens.sort_unstable();
+
+    for (i, (sr, pen, is_p, is_t)) in tuples.into_iter().enumerate() {
+        shaped_rewards.push(sr);
+        penalties.push(pen);
+        pen_sum += pen;
+        len_sum += response_lengths[i] as f64;
+        pen_cnt += is_p;
+        trunc_cnt += is_t;
+    }
+
+    let p95_idx = (((n - 1) as f64) * 0.95).round() as usize;
+    let p95_length = sorted_lens[p95_idx.min(n - 1)] as f64;
+    let denom = n as f64;
+
+    DapoOverlongShapingResult {
+        shaped_rewards,
+        penalties,
+        soft_penalized_fraction: (pen_cnt as f64) / denom,
+        truncated_fraction: (trunc_cnt as f64) / denom,
+        mean_penalty: pen_sum / denom,
+        mean_length: len_sum / denom,
+        p95_length,
+        num_samples: n,
+    }
+}
+
+/// Output of fused token-level policy entropy collapse & clip-asymmetry diagnostics.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EntropyHealthStatsResult {
+    pub mean_entropy: f64,
+    pub std_entropy: f64,
+    pub min_entropy: f64,
+    pub max_entropy: f64,
+    pub low_entropy_fraction: f64,
+    pub clip_high_pos_fraction: f64,
+    pub clip_low_neg_fraction: f64,
+    pub active_tokens: usize,
+    pub verdict: String,
+    pub recommended_entropy_coef_scale: f64,
+}
+
+/// Compute masked policy entropy statistics, positive/negative asymmetric clipping
+/// saturation, and an actionable exploration-collapse watchdog verdict.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_entropy_health_stats_internal(
+    token_entropies: &[f64],
+    logp_cur: &[f64],
+    logp_old: &[f64],
+    advantages: &[f64],
+    mask: &[f64],
+    clip_low: f64,
+    clip_high: f64,
+    entropy_floor: f64,
+    entropy_ceiling: f64,
+    max_clip_high_pos_frac: f64,
+) -> EntropyHealthStatsResult {
+    let n = token_entropies
+        .len()
+        .min(logp_cur.len())
+        .min(logp_old.len())
+        .min(advantages.len())
+        .min(mask.len());
+    if n == 0 {
+        return EntropyHealthStatsResult {
+            mean_entropy: 0.0,
+            std_entropy: 0.0,
+            min_entropy: 0.0,
+            max_entropy: 0.0,
+            low_entropy_fraction: 0.0,
+            clip_high_pos_fraction: 0.0,
+            clip_low_neg_fraction: 0.0,
+            active_tokens: 0,
+            verdict: "HEALTHY".to_string(),
+            recommended_entropy_coef_scale: 1.0,
+        };
+    }
+
+    let c_lo = sanitize_f64(clip_low).max(0.0);
+    let c_hi = sanitize_f64(clip_high).max(0.0);
+    let h_floor = sanitize_f64(entropy_floor).max(0.0);
+    let h_ceil = sanitize_f64(entropy_ceiling).max(h_floor);
+    let max_ch_pos = sanitize_f64(max_clip_high_pos_frac).clamp(0.0, 1.0);
+    let upper_bound = 1.0 + c_hi;
+    let lower_bound = (1.0 - c_lo).max(0.0);
+
+    #[derive(Clone, Copy)]
+    struct Acc {
+        sum_h: f64,
+        sum_h2: f64,
+        min_h: f64,
+        max_h: f64,
+        active: usize,
+        low_h: usize,
+        pos_cnt: usize,
+        clip_hi_pos: usize,
+        neg_cnt: usize,
+        clip_lo_neg: usize,
+    }
+    impl Acc {
+        fn empty() -> Self {
+            Self {
+                sum_h: 0.0,
+                sum_h2: 0.0,
+                min_h: f64::INFINITY,
+                max_h: 0.0,
+                active: 0,
+                low_h: 0,
+                pos_cnt: 0,
+                clip_hi_pos: 0,
+                neg_cnt: 0,
+                clip_lo_neg: 0,
+            }
+        }
+        fn merge(self, other: Self) -> Self {
+            Self {
+                sum_h: self.sum_h + other.sum_h,
+                sum_h2: self.sum_h2 + other.sum_h2,
+                min_h: self.min_h.min(other.min_h),
+                max_h: self.max_h.max(other.max_h),
+                active: self.active + other.active,
+                low_h: self.low_h + other.low_h,
+                pos_cnt: self.pos_cnt + other.pos_cnt,
+                clip_hi_pos: self.clip_hi_pos + other.clip_hi_pos,
+                neg_cnt: self.neg_cnt + other.neg_cnt,
+                clip_lo_neg: self.clip_lo_neg + other.clip_lo_neg,
+            }
+        }
+    }
+
+    let fold_range = |start: usize, end: usize| -> Acc {
+        let mut a = Acc::empty();
+        for i in start..end {
+            if sanitize_f64(mask[i]) <= 0.0 {
+                continue;
+            }
+            let h = sanitize_f64(token_entropies[i]).max(0.0);
+            let delta = (sanitize_f64(logp_cur[i]) - sanitize_f64(logp_old[i])).clamp(-20.0, 20.0);
+            let ratio = delta.exp();
+            let adv = sanitize_f64(advantages[i]);
+
+            a.sum_h += h;
+            a.sum_h2 += h * h;
+            if h < a.min_h {
+                a.min_h = h;
+            }
+            if h > a.max_h {
+                a.max_h = h;
+            }
+            a.active += 1;
+            if h < h_floor {
+                a.low_h += 1;
+            }
+            if adv > 0.0 {
+                a.pos_cnt += 1;
+                if ratio > upper_bound {
+                    a.clip_hi_pos += 1;
+                }
+            } else if adv < 0.0 {
+                a.neg_cnt += 1;
+                if ratio < lower_bound {
+                    a.clip_lo_neg += 1;
+                }
+            }
+        }
+        a
+    };
+
+    let acc = if n >= 8192 {
+        let chunk = 2048usize;
+        let num_chunks = n.div_ceil(chunk);
+        (0..num_chunks)
+            .into_par_iter()
+            .map(|c| {
+                let s = c * chunk;
+                let e = (s + chunk).min(n);
+                fold_range(s, e)
+            })
+            .reduce(Acc::empty, Acc::merge)
+    } else {
+        fold_range(0, n)
+    };
+
+    if acc.active == 0 {
+        return EntropyHealthStatsResult {
+            mean_entropy: 0.0,
+            std_entropy: 0.0,
+            min_entropy: 0.0,
+            max_entropy: 0.0,
+            low_entropy_fraction: 0.0,
+            clip_high_pos_fraction: 0.0,
+            clip_low_neg_fraction: 0.0,
+            active_tokens: 0,
+            verdict: "HEALTHY".to_string(),
+            recommended_entropy_coef_scale: 1.0,
+        };
+    }
+
+    let active_f = acc.active as f64;
+    let mean_h = acc.sum_h / active_f;
+    let var_h = ((acc.sum_h2 / active_f) - mean_h * mean_h).max(0.0);
+    let std_h = var_h.sqrt();
+    let low_frac = (acc.low_h as f64) / active_f;
+    let ch_pos_frac = if acc.pos_cnt > 0 {
+        (acc.clip_hi_pos as f64) / (acc.pos_cnt as f64)
+    } else {
+        0.0
+    };
+    let cl_neg_frac = if acc.neg_cnt > 0 {
+        (acc.clip_lo_neg as f64) / (acc.neg_cnt as f64)
+    } else {
+        0.0
+    };
+
+    let (verdict, scale) = if mean_h < h_floor || low_frac >= 0.5 {
+        ("ENTROPY_COLLAPSING", 1.5)
+    } else if mean_h > h_ceil {
+        ("ENTROPY_EXPLODING", 0.5)
+    } else if ch_pos_frac > max_ch_pos {
+        ("CLIP_SATURATED", 1.25)
+    } else {
+        ("HEALTHY", 1.0)
+    };
+
+    EntropyHealthStatsResult {
+        mean_entropy: mean_h,
+        std_entropy: std_h,
+        min_entropy: if acc.min_h.is_finite() { acc.min_h } else { 0.0 },
+        max_entropy: acc.max_h,
+        low_entropy_fraction: low_frac,
+        clip_high_pos_fraction: ch_pos_frac,
+        clip_low_neg_fraction: cl_neg_frac,
+        active_tokens: acc.active,
+        verdict: verdict.to_string(),
+        recommended_entropy_coef_scale: scale,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1420,5 +1731,51 @@ mod tests {
         assert!((res.pass_pow_k[1] - ((1.0 / 6.0 + 1.0) / 2.0)).abs() < 1e-12);
         assert!((res.pass_pow_k_iid[1] - ((0.25 + 1.0) / 2.0)).abs() < 1e-12);
         assert!((res.pass_pow_k[2] - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_dapo_overlong_shaping_safe_ramp_and_cap() {
+        // max_length=100, cache_length=20 -> safe_limit=80
+        // len 60 -> 0.0, len 80 -> 0.0, len 90 -> -0.5, len 100 -> -1.0, len 140 -> -1.0
+        let rewards = vec![1.0, 1.0, 1.0, 1.0, 0.5];
+        let lens = vec![60, 80, 90, 100, 140];
+        let res = compute_dapo_overlong_shaping_internal(&rewards, &lens, 100, 20, 1.0);
+        assert_eq!(res.num_samples, 5);
+        assert!((res.penalties[0] - 0.0).abs() < 1e-12);
+        assert!((res.penalties[1] - 0.0).abs() < 1e-12);
+        assert!((res.penalties[2] - (-0.5)).abs() < 1e-12);
+        assert!((res.penalties[3] - (-1.0)).abs() < 1e-12);
+        assert!((res.penalties[4] - (-1.0)).abs() < 1e-12);
+        assert!((res.shaped_rewards[2] - 0.5).abs() < 1e-12);
+        assert!((res.shaped_rewards[4] - (-0.5)).abs() < 1e-12);
+        assert!((res.soft_penalized_fraction - 0.6).abs() < 1e-12);
+        assert!((res.truncated_fraction - 0.4).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_entropy_health_stats_collapse_and_clip_asymmetry() {
+        // Collapsed low-entropy batch
+        let h_low = vec![0.02, 0.03, 0.01, 2.0];
+        let lp = vec![-1.0, -1.0, -1.0, -1.0];
+        let adv = vec![1.0, 1.0, -1.0, 1.0];
+        let mask = vec![1.0, 1.0, 1.0, 0.0];
+        let col = compute_entropy_health_stats_internal(
+            &h_low, &lp, &lp, &adv, &mask, 0.2, 0.28, 0.08, 2.5, 0.25,
+        );
+        assert_eq!(col.active_tokens, 3);
+        assert_eq!(col.verdict, "ENTROPY_COLLAPSING");
+        assert!((col.low_entropy_fraction - 1.0).abs() < 1e-12);
+        assert!((col.recommended_entropy_coef_scale - 1.5).abs() < 1e-12);
+
+        // Healthy entropy, but positive-advantage tokens exceed clip_high=0.28
+        let h_ok = vec![0.6, 0.7, 0.5, 0.5];
+        let lp_cur = vec![-0.5, -0.5, -1.5, -1.0];
+        let lp_old = vec![-1.0, -1.0, -1.0, -1.0]; // ratios: exp(0.5)=1.65 > 1.28 on pos tokens
+        let sat = compute_entropy_health_stats_internal(
+            &h_ok, &lp_cur, &lp_old, &adv, &mask, 0.2, 0.28, 0.08, 2.5, 0.25,
+        );
+        assert_eq!(sat.verdict, "CLIP_SATURATED");
+        assert!((sat.clip_high_pos_fraction - 1.0).abs() < 1e-12);
+        assert!((sat.clip_low_neg_fraction - 1.0).abs() < 1e-12);
     }
 }
