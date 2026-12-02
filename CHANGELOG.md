@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-02 — Offline-to-Online Preference Alignment (DPO/SimPO/ORPO/IPO), Verifier Ensemble Meta-Judge & Rust Core v0.10.0 (22 Kernels)
+
+### Added
+
+- **Offline-to-Online Preference Alignment (`DPO` / `SimPO` / `ORPO` / `IPO`) & Verifier Ensemble Meta-Judge** (`stateset_agents/training/preference_alignment.py`, `stateset_agents/training/frontier_rl.py`, `stateset_agents/cli_frontier.py`):
+  - Added zero-eager-`torch` `PreferenceConfig`, `PreferencePair`, `PreferenceBatchResult`, `build_preference_pairs_from_rollouts` (high-contrast verified pair mining), `compute_preference_batch` (`dpo` with optional cDPO label smoothing, reference-free length-normalized `simpo`, `orpo`, and quadratic-regularized `ipo` with exact analytical gradients), and `aggregate_verifier_ensemble` (median-anchored inverse-MSE reliability weighting, outlier/adversarial judge flagging, pairwise inter-rater agreement, and selective abstention).
+  - Wired per-round `preference_accuracy` and `preference_margin` telemetry on `FrontierRLRoundSummary`, keyword-only `preference_mode`, `preference_beta`, `preference_gamma`, and `preference_coef` into `FrontierRLRunner.train_client_matters`, `--preference-mode` / `--preference-beta` / `--preference-coef` / `--preference-ensemble-proof` CLI flags, and refreshed `notebooks/open_weight_rl_colab_gpu.ipynb` to install directly from PyPI `stateset-agents[training,api]`.
+- **Rust Core `stateset_rl_core` v0.10.0 — 22 Rayon-Parallel Native Kernels** (`rust_core/`, `stateset_agents/core/rust_accelerator.py`):
+  - Added zero-copy `compute_preference_losses` (**135.16x** vs. NumPy fallback, `0.00e+00` max abs error) and `compute_verifier_ensemble_scores` (**128.89x** vs. NumPy fallback, `2.22e-16` max abs error) with bit-exact Python/NumPy fallbacks — **41/41** native Cargo tests passing and all **22** kernels benchmarked in `stateset-agents rl --rust-bench`.
+- **11-Section Tamper-Evident `benchmark-rl` Scorecard** (`stateset_agents/evaluation/rl_benchmark.py`, `stateset_agents/cli_frontier.py`, `benchmark_results/controlled_frontier_rl/v1_9_preference_ensemble_scorecard/`):
+  - Added deterministic Section 10 (`PreferenceEnsembleProofResult`, `--preference-ensemble-proof`), shifting the 22-kernel Rust micro-benchmark to Section 11: SimPO/DPO/ORPO/IPO preference alignment lifts SimPO reward margin from `-0.593 -> +5.787` (**`+6.380`** lift, `100%` accuracy across all 4 methods, Param Δ L2 `4.043428`), while Verifier Ensemble Meta-Judge suppresses an inverted adversarial judge to `0.021` weight vs. `0.326` trusted mean (**15.3x** suppression), achieves `100%` consensus accuracy, and triggers abstention on genuinely ambiguous samples.
+- **3D Weight Studio Live RL Cockpit v1.9, 58 Stdio / 51 HTTP MCP Tools & `@stateset/agents@1.9.0` Parity** (`stateset_agents/weight_studio/{router,mcp_bridge}.py`, `static/js/autopilot_panel.js`, `stateset_agents/mcp_server.py`, `npm/`):
+  - Added `POST /api/weight-studio/rl/preference-losses`, `POST /api/weight-studio/rl/verifier-ensemble`, Live Cockpit v1.9 Preference+Ensemble proof badge card, read-only `studio_preference_losses` and `studio_verifier_ensemble` across HTTP MCP (**51** canonical tools) & Stdio MCP (**58** annotated tools), and typed `computePreferenceLosses` / `aggregateVerifierEnsemble` methods plus `include_preference_ensemble_proof` support in `@stateset/agents@1.9.0`.
+  - Ratcheted strict `mypy` allowlist coverage to **432/432** packaged Python modules (`ALLOWLIST_FLOOR = 432`).
+
 ## [1.8.0] - 2026-12-02 — Bradley-Terry Elo Arena, Paired Bootstrap Promotion Gate, Online Domain-Mix & Rust Core v0.9.0 (20 Kernels)
 
 ### Added

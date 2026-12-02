@@ -427,7 +427,7 @@ locally built wheel instead of PyPI (the pinned version cannot resolve before
 it is published):
 
 ```python
-RunPodExecutor(wheel=Path("dist/stateset_agents-1.8.0-py3-none-any.whl"))
+RunPodExecutor(wheel=Path("dist/stateset_agents-1.9.0-py3-none-any.whl"))
 ```
 
 ### `stateset-agents undeploy`
@@ -1989,6 +1989,7 @@ stateset-agents frontier-rl --model beam-1.0 --execute --dynamic-sampling --veri
 stateset-agents frontier-rl --model beam-1.0 --execute --constraint-cost-limit 0.10 --constraint-dual-lr 0.40 --output-dir outputs/beam_constrained
 stateset-agents frontier-rl --model beam-1.0 --execute --cvar-alpha 0.25 --cvar-risk-weight 0.50 --adaptive-kl-target 0.02 --output-dir outputs/beam_cvar
 stateset-agents frontier-rl --model beam-1.0 --execute --domain-mix --domain-mix-eta 0.50 --output-dir outputs/beam_domain_mix
+stateset-agents frontier-rl --model beam-1.0 --execute --preference-mode simpo --preference-beta 2.0 --preference-coef 0.50 --output-dir outputs/beam_simpo
 ```
 
 ### `stateset-agents controlled-study`
@@ -2019,10 +2020,10 @@ stateset-agents compile-sandbox --traces prod_traces.jsonl --output-dir outputs/
 
 ### `stateset-agents benchmark-rl`
 
-Run a controlled, deterministic multi-algorithm RL benchmark comparing `dr_cispo`, `gspo`, `dapo`, `grpo`, `cispo`, and `dr_grpo` from identical initial weights on compiled verifiable agent sandboxes (`length_penalty = 0.0`, anti-reward-hacking canary proofs), complete with Rust v0.9.0 Kish ESS / Schulman k3 KL stability diagnostics, a guarded-vs-unguarded poisoned stale-batch stress test, GiGPO multi-turn credit ablation, OPD reverse-KL proof, zero-teacher SDPO & entropy-guided branching TreeRPO proof (`--sdpo-branching-proof`), DAPO verified replay rescue + soft overlong shaping + entropy watchdog proof (`--dynamic-replay-proof`), Primal-Dual Lagrangian SLA + multi-objective Pareto + Goodhart drift proof (`--constrained-pareto-proof`), CVaR tail-safe RL + Adaptive KL + Best-of-N test-time scaling calibration proof (`--risk-tts-proof`), Bradley-Terry Elo arena + paired SplitMix64 bootstrap promotion gate + online domain-mix proof (`--arena-promotion-proof`), all 20 native Rust kernel speedups, and SHA-256 attested `scorecard.json` + `scorecard.md` outputs.
+Run a controlled, deterministic multi-algorithm RL benchmark comparing `dr_cispo`, `gspo`, `dapo`, `grpo`, `cispo`, and `dr_grpo` from identical initial weights on compiled verifiable agent sandboxes (`length_penalty = 0.0`, anti-reward-hacking canary proofs), complete with Rust v0.10.0 Kish ESS / Schulman k3 KL stability diagnostics, a guarded-vs-unguarded poisoned stale-batch stress test, GiGPO multi-turn credit ablation, OPD reverse-KL proof, zero-teacher SDPO & entropy-guided branching TreeRPO proof (`--sdpo-branching-proof`), DAPO verified replay rescue + soft overlong shaping + entropy watchdog proof (`--dynamic-replay-proof`), Primal-Dual Lagrangian SLA + multi-objective Pareto + Goodhart drift proof (`--constrained-pareto-proof`), CVaR tail-safe RL + Adaptive KL + Best-of-N test-time scaling calibration proof (`--risk-tts-proof`), Bradley-Terry Elo arena + paired SplitMix64 bootstrap promotion gate + online domain-mix proof (`--arena-promotion-proof`), offline-to-online DPO/SimPO/ORPO/IPO preference alignment + Verifier Ensemble Meta-Judge proof (`--preference-ensemble-proof`), all 22 native Rust kernel speedups, and SHA-256 attested `scorecard.json` + `scorecard.md` outputs.
 
 ```bash
 stateset-agents benchmark-rl --objectives dr_cispo,gspo,dapo,grpo --rounds 3 --output-dir outputs/rl_benchmark
-stateset-agents benchmark-rl --objectives dr_cispo,gspo --rounds 2 --sdpo-branching-proof --dynamic-replay-proof --constrained-pareto-proof --risk-tts-proof --arena-promotion-proof --markdown
+stateset-agents benchmark-rl --objectives dr_cispo,gspo --rounds 2 --sdpo-branching-proof --dynamic-replay-proof --constrained-pareto-proof --risk-tts-proof --arena-promotion-proof --preference-ensemble-proof --markdown
 stateset-agents benchmark-rl --traces prod_traces.jsonl --output-dir outputs/prod_benchmark
 ```
