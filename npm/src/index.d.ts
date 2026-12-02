@@ -142,6 +142,29 @@ export interface RlBenchmarkRequest {
   include_opd_proof?: boolean;
   include_sdpo_branching_proof?: boolean;
   include_dynamic_replay_proof?: boolean;
+  include_constrained_pareto_proof?: boolean;
+}
+
+export interface ConstraintSpecInput {
+  name: string;
+  cost_limit?: number;
+  init_lambda?: number;
+  dual_lr?: number;
+  max_lambda?: number;
+}
+
+export interface ConstrainedStepRequest {
+  specs: ConstraintSpecInput[];
+  task_rewards: number[];
+  constraint_costs: Array<Record<string, number>> | number[][];
+  update_duals?: boolean;
+}
+
+export interface ParetoFrontierRequest {
+  candidates: Array<Record<string, unknown>>;
+  objective_keys: string[];
+  weights?: number[];
+  id_key?: string;
 }
 
 export interface OverlongShapingRequest {
@@ -291,6 +314,14 @@ export class WeightStudioClient {
   ): Promise<T>;
   assessEntropyHealth<T = Record<string, unknown>>(
     body: EntropyHealthRequest,
+    options?: RequestOptions,
+  ): Promise<T>;
+  evaluateConstrainedStep<T = Record<string, unknown>>(
+    body: ConstrainedStepRequest,
+    options?: RequestOptions,
+  ): Promise<T>;
+  rankParetoFrontier<T = Record<string, unknown>>(
+    body: ParetoFrontierRequest,
     options?: RequestOptions,
   ): Promise<T>;
 }

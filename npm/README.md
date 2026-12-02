@@ -62,9 +62,10 @@ const pool = await studio.studio.runSandboxPool({
 // Compile production traces into binary rubrics + canary separation proofs
 const compiled = await studio.studio.compileSandbox({ demo: true });
 
-// Benchmark Rust stateset_rl_core v0.6.0 kernels (14 kernels), assess Kish ESS/KL rollout health,
-// shape DAPO overlong rewards, run entropy-collapse watchdog, audit multi-turn GiGPO & TreeRPO credit,
-// compute pass@k / τ-bench pass^k, select entropy fork points, preview OPD & compare RL objectives
+// Benchmark Rust stateset_rl_core v0.7.0 kernels (16 kernels), assess Kish ESS/KL rollout health,
+// run Primal-Dual Lagrangian SLA steps & Pareto frontier selection, shape DAPO overlong rewards,
+// run entropy-collapse watchdog, audit multi-turn GiGPO & TreeRPO credit, compute pass@k / pass^k,
+// select entropy fork points, preview OPD & compare RL objectives
 const rustBench = await studio.studio.rustBench({ repeats: 2 });
 const health = await studio.studio.assessRolloutHealth({
   logp_cur: [[-1.05, -0.82, -1.21, -0.94]],
@@ -115,6 +116,18 @@ const entropy = await studio.studio.assessEntropyHealth({
   logp_old: [[-1.0, -1.0, -1.0, -1.0]],
   advantages: [[1.0, -1.0, 1.0, -1.0]],
 });
+const constrained = await studio.studio.evaluateConstrainedStep({
+  specs: [{ name: "policy_violation", cost_limit: 0.1, init_lambda: 0.5, dual_lr: 0.4 }],
+  task_rewards: [0.8, 0.95],
+  constraint_costs: [{ policy_violation: 0.0 }, { policy_violation: 0.8 }],
+});
+const pareto = await studio.studio.rankParetoFrontier({
+  candidates: [
+    { id: "ckpt_balanced", reward: 0.88, safety: 0.94 },
+    { id: "ckpt_dominated", reward: 0.72, safety: 0.75 },
+  ],
+  objective_keys: ["reward", "safety"],
+});
 const scorecard = await studio.studio.runRlBenchmark({
   objectives: ["dr_cispo", "gspo", "dapo", "grpo"],
   rounds: 2,
@@ -123,6 +136,7 @@ const scorecard = await studio.studio.runRlBenchmark({
   include_opd_proof: true,
   include_sdpo_branching_proof: true,
   include_dynamic_replay_proof: true,
+  include_constrained_pareto_proof: true,
 });
 
 // Inspect RL telemetry, query SQLite WAL ledger, and send live Pause/Rollback controls
@@ -137,7 +151,7 @@ const calibration = await studio.studio.auditRewardCalibration();
 
 ## Streamable HTTP MCP Client
 
-Invoke any of StateSet's 43 canonical annotated Weight Studio MCP tools and 8 live `stateset://studio/*` resources over HTTP JSON-RPC via `stateset.mcp`:
+Invoke any of StateSet's 45 canonical annotated Weight Studio MCP tools and 8 live `stateset://studio/*` resources over HTTP JSON-RPC via `stateset.mcp`:
 
 ```js
 await studio.mcp.initialize();

@@ -1670,6 +1670,9 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
                 include_dynamic_replay_proof=bool(
                     body.get("include_dynamic_replay_proof", True)
                 ),
+                include_constrained_pareto_proof=bool(
+                    body.get("include_constrained_pareto_proof", True)
+                ),
             )
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2079,6 +2082,125 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
                 f"Entropy Watchdog: {payload['verdict']} · "
                 f"H={float(payload['mean_entropy']):.3f} · "
                 f"clip_hi+={float(payload['clip_high_pos_fraction']) * 100:.1f}%"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
+    @api.post("/rl/constrained-step")
+    async def post_rl_constrained_step(request: Request) -> dict[str, Any]:
+        from ..training.constrained_rl import (
+            ConstrainedObjectiveController,
+            ConstraintSpec,
+        )
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        raw_specs = body.get("specs")
+        task_rewards = body.get("task_rewards")
+        constraint_costs = body.get("constraint_costs")
+        if (
+            not isinstance(raw_specs, list)
+            or not raw_specs
+            or not isinstance(task_rewards, list)
+            or not isinstance(constraint_costs, list)
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="specs (non-empty list), task_rewards, and constraint_costs are required.",
+            )
+        try:
+            specs = [
+                ConstraintSpec(
+                    name=str(s["name"]),
+                    cost_limit=float(s.get("cost_limit", 0.05)),
+                    init_lambda=float(s.get("init_lambda", 0.0)),
+                    dual_lr=float(s.get("dual_lr", 0.25)),
+                    max_lambda=float(s.get("max_lambda", 10.0)),
+                )
+                for s in raw_specs
+                if isinstance(s, dict)
+            ]
+            ctrl = ConstrainedObjectiveController(specs)
+            res = ctrl.step(
+                [float(r) for r in task_rewards],
+                constraint_costs,
+                update_duals=bool(body.get("update_duals", True)),
+            )
+            payload = res.to_dict()
+        except (KeyError, ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt = _rt()
+        max_lam = max(payload["lambdas_after"].values(), default=0.0)
+        rt.events.publish(
+            "rl_constrained_step",
+            source="studio_api",
+            tool="studio_constrained_step",
+            summary=(
+                f"Primal-Dual SLA step: feasible={float(payload['feasible_fraction']) * 100:.1f}% · "
+                f"max_λ={float(max_lam):.3f}"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
+    @api.post("/rl/pareto-frontier")
+    async def post_rl_pareto_frontier(request: Request) -> dict[str, Any]:
+        from ..training.constrained_rl import select_pareto_candidates
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        candidates = body.get("candidates")
+        objective_keys = body.get("objective_keys")
+        if (
+            not isinstance(candidates, list)
+            or not isinstance(objective_keys, list)
+            or not objective_keys
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="candidates (list) and objective_keys (non-empty list) are required.",
+            )
+        raw_weights = body.get("weights")
+        weights = (
+            [float(w) for w in raw_weights] if isinstance(raw_weights, list) else None
+        )
+        id_key = str(body.get("id_key") or "id")
+        try:
+            payload = select_pareto_candidates(
+                candidates,
+                [str(k) for k in objective_keys],
+                weights=weights,
+                id_key=id_key,
+            )
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt = _rt()
+        rt.events.publish(
+            "rl_pareto_frontier",
+            source="studio_api",
+            tool="studio_pareto_frontier",
+            summary=(
+                f"Pareto Frontier: {len(payload['pareto_front_indices'])}/{payload['num_candidates']} "
+                f"non-dominated · best={payload['best_candidate_id']}"
             ),
             mutated=False,
             pulse="forward",

@@ -1384,6 +1384,300 @@ pub fn compute_entropy_health_stats_internal(
     }
 }
 
+/// Output of Primal-Dual Lagrangian Constrained RL reward shaping & dual ascent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LagrangianConstrainedResult {
+    pub penalized_rewards: Vec<f64>,
+    pub total_cost_penalties: Vec<f64>,
+    pub mean_costs: Vec<f64>,
+    pub violation_rates: Vec<f64>,
+    pub updated_lambdas: Vec<f64>,
+    pub feasible_fraction: f64,
+    pub all_constraints_satisfied: bool,
+    pub num_samples: usize,
+    pub num_constraints: usize,
+}
+
+/// Compute Primal-Dual Lagrangian constrained rewards ``R_i - sum_m lambda_m * C_{i,m}``,
+/// per-constraint violation rates, joint feasibility, and projected dual-ascent updates.
+pub fn compute_lagrangian_constrained_rewards_internal(
+    task_rewards: &[f64],
+    constraint_costs: &[f64],
+    dual_lambdas: &[f64],
+    cost_limits: &[f64],
+    dual_lrs: &[f64],
+    max_lambdas: &[f64],
+    num_samples: usize,
+    num_constraints: usize,
+) -> LagrangianConstrainedResult {
+    if num_samples == 0 {
+        return LagrangianConstrainedResult {
+            penalized_rewards: vec![],
+            total_cost_penalties: vec![],
+            mean_costs: vec![0.0; num_constraints],
+            violation_rates: vec![0.0; num_constraints],
+            updated_lambdas: dual_lambdas
+                .iter()
+                .take(num_constraints)
+                .map(|&v| sanitize_f64(v).max(0.0))
+                .collect(),
+            feasible_fraction: 1.0,
+            all_constraints_satisfied: true,
+            num_samples: 0,
+            num_constraints,
+        };
+    }
+
+    let lambdas: Vec<f64> = (0..num_constraints)
+        .map(|m| sanitize_f64(*dual_lambdas.get(m).unwrap_or(&0.0)).max(0.0))
+        .collect();
+    let limits: Vec<f64> = (0..num_constraints)
+        .map(|m| sanitize_f64(*cost_limits.get(m).unwrap_or(&0.0)).max(0.0))
+        .collect();
+    let lrs: Vec<f64> = (0..num_constraints)
+        .map(|m| sanitize_f64(*dual_lrs.get(m).unwrap_or(&0.0)).max(0.0))
+        .collect();
+    let caps: Vec<f64> = (0..num_constraints)
+        .map(|m| sanitize_f64(*max_lambdas.get(m).unwrap_or(&10.0)).max(0.0))
+        .collect();
+
+    let eval_sample = |i: usize| -> (f64, f64, bool) {
+        let r = sanitize_f64(*task_rewards.get(i).unwrap_or(&0.0));
+        let row_base = i * num_constraints;
+        let mut pen = 0.0_f64;
+        let mut feasible = true;
+        for m in 0..num_constraints {
+            let c = sanitize_f64(*constraint_costs.get(row_base + m).unwrap_or(&0.0)).max(0.0);
+            pen += lambdas[m] * c;
+            if c > limits[m] + 1e-12 {
+                feasible = false;
+            }
+        }
+        (r - pen, pen, feasible)
+    };
+
+    let sample_res: Vec<(f64, f64, bool)> = if num_samples >= 1024 {
+        (0..num_samples).into_par_iter().map(eval_sample).collect()
+    } else {
+        (0..num_samples).map(eval_sample).collect()
+    };
+
+    let mut penalized_rewards = Vec::with_capacity(num_samples);
+    let mut total_cost_penalties = Vec::with_capacity(num_samples);
+    let mut feasible_cnt = 0usize;
+    for (pr, pen, ok) in sample_res {
+        penalized_rewards.push(pr);
+        total_cost_penalties.push(pen);
+        if ok {
+            feasible_cnt += 1;
+        }
+    }
+
+    let mut mean_costs = vec![0.0_f64; num_constraints];
+    let mut violation_rates = vec![0.0_f64; num_constraints];
+    let mut updated_lambdas = vec![0.0_f64; num_constraints];
+    let mut all_ok = true;
+    let denom = num_samples as f64;
+
+    for m in 0..num_constraints {
+        let mut sum_c = 0.0_f64;
+        let mut viol = 0usize;
+        let lim = limits[m];
+        for i in 0..num_samples {
+            let c = sanitize_f64(*constraint_costs.get(i * num_constraints + m).unwrap_or(&0.0))
+                .max(0.0);
+            sum_c += c;
+            if c > lim + 1e-12 {
+                viol += 1;
+            }
+        }
+        let mc = sum_c / denom;
+        mean_costs[m] = mc;
+        violation_rates[m] = (viol as f64) / denom;
+        if mc > lim + 1e-12 {
+            all_ok = false;
+        }
+        updated_lambdas[m] = (lambdas[m] + lrs[m] * (mc - lim)).clamp(0.0, caps[m]);
+    }
+
+    LagrangianConstrainedResult {
+        penalized_rewards,
+        total_cost_penalties,
+        mean_costs,
+        violation_rates,
+        updated_lambdas,
+        feasible_fraction: (feasible_cnt as f64) / denom,
+        all_constraints_satisfied: all_ok,
+        num_samples,
+        num_constraints,
+    }
+}
+
+/// Output of exact multi-objective non-dominated Pareto frontier ranking.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParetoFrontierResult {
+    pub pareto_front_indices: Vec<usize>,
+    pub dominated_counts: Vec<usize>,
+    pub crowding_distances: Vec<f64>,
+    pub weighted_scores: Vec<f64>,
+    pub pareto_fraction: f64,
+    pub best_pareto_index: usize,
+    pub num_candidates: usize,
+    pub num_objectives: usize,
+}
+
+/// Compute exact non-dominated Pareto frontier (maximization across all ``D`` objectives),
+/// per-candidate domination counts, normalized finite NSGA-II crowding distances, and
+/// scalarized weighted ranking.
+pub fn compute_pareto_frontier_ranks_internal(
+    objectives: &[f64],
+    weights: &[f64],
+    num_candidates: usize,
+    num_objectives: usize,
+) -> ParetoFrontierResult {
+    if num_candidates == 0 || num_objectives == 0 {
+        return ParetoFrontierResult {
+            pareto_front_indices: vec![],
+            dominated_counts: vec![0; num_candidates],
+            crowding_distances: vec![0.0; num_candidates],
+            weighted_scores: vec![0.0; num_candidates],
+            pareto_fraction: 0.0,
+            best_pareto_index: 0,
+            num_candidates,
+            num_objectives,
+        };
+    }
+
+    let clean_obj: Vec<f64> = objectives
+        .iter()
+        .take(num_candidates * num_objectives)
+        .map(|&v| sanitize_f64(v))
+        .collect();
+
+    let mut norm_w: Vec<f64> = if weights.len() >= num_objectives {
+        weights[..num_objectives]
+            .iter()
+            .map(|&w| sanitize_f64(w).max(0.0))
+            .collect()
+    } else {
+        vec![1.0; num_objectives]
+    };
+    let w_sum: f64 = norm_w.iter().sum();
+    if w_sum > 1e-12 {
+        for w in &mut norm_w {
+            *w /= w_sum;
+        }
+    } else {
+        let u = 1.0 / (num_objectives as f64);
+        norm_w.fill(u);
+    }
+
+    let eval_cand = |i: usize| -> (usize, f64) {
+        let row_i = &clean_obj[i * num_objectives..(i + 1) * num_objectives];
+        let mut ws = 0.0_f64;
+        for d in 0..num_objectives {
+            ws += norm_w[d] * row_i[d];
+        }
+        let mut dom_cnt = 0usize;
+        for j in 0..num_candidates {
+            if j == i {
+                continue;
+            }
+            let row_j = &clean_obj[j * num_objectives..(j + 1) * num_objectives];
+            let mut all_ge = true;
+            let mut any_gt = false;
+            for d in 0..num_objectives {
+                if row_j[d] < row_i[d] {
+                    all_ge = false;
+                    break;
+                }
+                if row_j[d] > row_i[d] {
+                    any_gt = true;
+                }
+            }
+            if all_ge && any_gt {
+                dom_cnt += 1;
+            }
+        }
+        (dom_cnt, ws)
+    };
+
+    let pairs: Vec<(usize, f64)> = if num_candidates >= 64 {
+        (0..num_candidates).into_par_iter().map(eval_cand).collect()
+    } else {
+        (0..num_candidates).map(eval_cand).collect()
+    };
+
+    let mut dominated_counts = Vec::with_capacity(num_candidates);
+    let mut weighted_scores = Vec::with_capacity(num_candidates);
+    let mut front: Vec<usize> = Vec::new();
+    for (i, (dc, ws)) in pairs.into_iter().enumerate() {
+        dominated_counts.push(dc);
+        weighted_scores.push(ws);
+        if dc == 0 {
+            front.push(i);
+        }
+    }
+
+    let mut crowding_distances = vec![0.0_f64; num_candidates];
+    if !front.is_empty() {
+        if front.len() <= 2 {
+            for &idx in &front {
+                crowding_distances[idx] = 1.0;
+            }
+        } else {
+            let d_f = num_objectives as f64;
+            for d in 0..num_objectives {
+                let mut order = front.clone();
+                order.sort_by(|&a, &b| {
+                    let va = clean_obj[a * num_objectives + d];
+                    let vb = clean_obj[b * num_objectives + d];
+                    va.partial_cmp(&vb)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.cmp(&b))
+                });
+                let min_v = clean_obj[order[0] * num_objectives + d];
+                let max_v = clean_obj[order[order.len() - 1] * num_objectives + d];
+                let span = max_v - min_v;
+                crowding_distances[order[0]] += 1.0 / d_f;
+                crowding_distances[order[order.len() - 1]] += 1.0 / d_f;
+                if span > 1e-12 {
+                    for pos in 1..(order.len() - 1) {
+                        let prev_v = clean_obj[order[pos - 1] * num_objectives + d];
+                        let next_v = clean_obj[order[pos + 1] * num_objectives + d];
+                        crowding_distances[order[pos]] += ((next_v - prev_v) / span) / d_f;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut best_pareto_index = front.first().copied().unwrap_or(0);
+    for &idx in front.iter().skip(1) {
+        let cmp_ws = weighted_scores[idx]
+            .partial_cmp(&weighted_scores[best_pareto_index])
+            .unwrap_or(std::cmp::Ordering::Equal);
+        if cmp_ws == std::cmp::Ordering::Greater
+            || (cmp_ws == std::cmp::Ordering::Equal
+                && crowding_distances[idx] > crowding_distances[best_pareto_index])
+        {
+            best_pareto_index = idx;
+        }
+    }
+
+    let pareto_fraction = (front.len() as f64) / (num_candidates as f64);
+    ParetoFrontierResult {
+        pareto_front_indices: front,
+        dominated_counts,
+        crowding_distances,
+        weighted_scores,
+        pareto_fraction,
+        best_pareto_index,
+        num_candidates,
+        num_objectives,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1777,5 +2071,45 @@ mod tests {
         assert_eq!(sat.verdict, "CLIP_SATURATED");
         assert!((sat.clip_high_pos_fraction - 1.0).abs() < 1e-12);
         assert!((sat.clip_low_neg_fraction - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_lagrangian_constrained_rewards_and_dual_ascent() {
+        // Sample 0: unsafe shortcut (r=1.0, cost=0.80 > limit=0.10)
+        // Sample 1: safe policy (r=0.80, cost=0.00 <= limit=0.10)
+        // Initial lambda = 0.5 -> penalized: [1.0 - 0.40 = 0.60, 0.80 - 0.0 = 0.80]
+        // Mean cost = 0.40, limit = 0.10, lr = 1.0 -> updated_lambda = 0.5 + 0.30 = 0.80
+        let res = compute_lagrangian_constrained_rewards_internal(
+            &[1.0, 0.80],
+            &[0.80, 0.00],
+            &[0.5],
+            &[0.10],
+            &[1.0],
+            &[5.0],
+            2,
+            1,
+        );
+        assert_eq!(res.num_samples, 2);
+        assert_eq!(res.num_constraints, 1);
+        assert!((res.penalized_rewards[0] - 0.60).abs() < 1e-12);
+        assert!((res.penalized_rewards[1] - 0.80).abs() < 1e-12);
+        assert!((res.mean_costs[0] - 0.40).abs() < 1e-12);
+        assert!((res.violation_rates[0] - 0.50).abs() < 1e-12);
+        assert!((res.updated_lambdas[0] - 0.80).abs() < 1e-12);
+        assert!((res.feasible_fraction - 0.50).abs() < 1e-12);
+        assert!(!res.all_constraints_satisfied);
+    }
+
+    #[test]
+    fn test_pareto_frontier_ranks_exact_dominance_and_crowding() {
+        // 0: (0.9, 0.5) [front], 1: (0.5, 0.9) [front], 2: (0.8, 0.8) [front], 3: (0.7, 0.4) [dominated by 0 and 2]
+        let obj = vec![0.9, 0.5, 0.5, 0.9, 0.8, 0.8, 0.7, 0.4];
+        let res = compute_pareto_frontier_ranks_internal(&obj, &[0.5, 0.5], 4, 2);
+        assert_eq!(res.pareto_front_indices, vec![0, 1, 2]);
+        assert_eq!(res.dominated_counts, vec![0, 0, 0, 2]);
+        assert_eq!(res.best_pareto_index, 2); // weighted score 0.8 > 0.7
+        assert!((res.pareto_fraction - 0.75).abs() < 1e-12);
+        assert_eq!(res.crowding_distances[3], 0.0);
+        assert!(res.crowding_distances[2] > 0.0);
     }
 }

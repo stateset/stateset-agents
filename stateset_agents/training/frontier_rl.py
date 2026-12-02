@@ -440,6 +440,7 @@ class FrontierRolloutSample:
     teacher_logprobs: list[float] | None = None
     hindsight_input_ids: list[int] | None = None
     hindsight_response_mask: list[int] | None = None
+    constraint_costs: dict[str, float] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if len(self.input_ids) < 2:
@@ -521,6 +522,9 @@ class FrontierRLRoundSummary:
     mean_overlong_penalty: float = 0.0
     mean_policy_entropy: float = 0.0
     entropy_health: str = "HEALTHY"
+    constraint_feasible_fraction: float = 1.0
+    max_dual_lambda: float = 0.0
+    dual_lambdas: dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1734,6 +1738,7 @@ class FrontierRLRunner:
         overlong_penalty: float = 0.0,
         entropy_floor: float = 0.08,
         entropy_ceiling: float = 2.5,
+        constraint_specs: Sequence[Any] | None = None,
     ) -> FrontierRLResult:
         """Execute multi-round rank-64 RL over StateSet Client Matter Sandboxes."""
         if rounds < 1:
@@ -1898,6 +1903,18 @@ class FrontierRLRunner:
             if dyn_cfg.enable_verified_replay
             else None
         )
+        constraint_controller = None
+        if constraint_specs:
+            from stateset_agents.training.constrained_rl import (
+                ConstrainedObjectiveController,
+                ConstraintSpec,
+            )
+
+            resolved_specs = [
+                s if isinstance(s, ConstraintSpec) else ConstraintSpec(**dict(s))
+                for s in constraint_specs
+            ]
+            constraint_controller = ConstrainedObjectiveController(resolved_specs)
         curriculum = None
         task_registry: dict[str, ClientMatterTask] = {
             t.matter_id: t for t in active_tasks
@@ -1948,6 +1965,7 @@ class FrontierRLRunner:
             round_rescued_replay = 0
             round_overlong_penalties: list[float] = []
             round_entropies: list[float] = []
+            round_feasible_fracs: list[float] = []
             entropy_severity = {
                 "HEALTHY": 0,
                 "CLIP_SATURATED": 1,
@@ -2045,6 +2063,15 @@ class FrontierRLRunner:
                     )
                     group_rewards = [float(r) for r in ov["shaped_rewards"]]
                     round_overlong_penalties.append(float(ov["mean_penalty"]))
+
+                if constraint_controller is not None:
+                    c_res = constraint_controller.step(
+                        group_rewards,
+                        [s.constraint_costs for s in group_samples],
+                        update_duals=True,
+                    )
+                    group_rewards = list(c_res.penalized_rewards)
+                    round_feasible_fracs.append(float(c_res.feasible_fraction))
 
                 if replay_buffer is not None:
                     for s_item, r_item in zip(
@@ -2346,6 +2373,21 @@ class FrontierRLRunner:
                     else 0.0
                 ),
                 entropy_health=worst_entropy_health,
+                constraint_feasible_fraction=(
+                    round(sum(round_feasible_fracs) / len(round_feasible_fracs), 6)
+                    if round_feasible_fracs
+                    else 1.0
+                ),
+                max_dual_lambda=(
+                    round(constraint_controller.max_lambda(), 6)
+                    if constraint_controller is not None
+                    else 0.0
+                ),
+                dual_lambdas=(
+                    {k: round(v, 6) for k, v in constraint_controller.lambdas.items()}
+                    if constraint_controller is not None
+                    else {}
+                ),
             )
             round_summaries.append(summary)
 

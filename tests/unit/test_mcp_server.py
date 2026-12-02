@@ -677,6 +677,8 @@ class TestLiveProtocolSession:
                     "studio_select_fork_points",
                     "studio_overlong_shaping",
                     "studio_entropy_health",
+                    "studio_constrained_step",
+                    "studio_pareto_frontier",
                 }
                 assert set(tool_by_name) == expected_tools
                 assert len(tools_result.tools) == len(expected_tools)

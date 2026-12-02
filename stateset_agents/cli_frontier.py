@@ -239,6 +239,18 @@ def frontier_rl(
         min=0.0,
         help="Maximum DAPO soft overlong punishment magnitude (0.0 disables).",
     ),
+    constraint_cost_limit: float | None = typer.Option(
+        None,
+        "--constraint-cost-limit",
+        min=0.0,
+        help="Optional Primal-Dual Lagrangian SLA safety cost limit (enables policy_violation constraint).",
+    ),
+    constraint_dual_lr: float = typer.Option(
+        0.25,
+        "--constraint-dual-lr",
+        min=0.0,
+        help="Dual-ascent learning rate for Primal-Dual Lagrangian multipliers.",
+    ),
 ) -> None:
     """Preview, export cluster launch bundles, or execute rank-64 Dr. GRPO + CISPO RL."""
     from stateset_agents.core.client_matter_sandbox import load_client_matter_tasks
@@ -319,6 +331,17 @@ def frontier_rl(
                 rollout_fn=rollout_fn,
                 update_epochs=update_epochs,
             )
+            c_specs = None
+            if constraint_cost_limit is not None:
+                from stateset_agents.training.constrained_rl import ConstraintSpec
+
+                c_specs = [
+                    ConstraintSpec(
+                        name="policy_violation",
+                        cost_limit=float(constraint_cost_limit),
+                        dual_lr=float(constraint_dual_lr),
+                    )
+                ]
             result = runner.train_client_matters(
                 tasks,
                 rounds=rounds,
@@ -338,6 +361,7 @@ def frontier_rl(
                 overlong_max_length=overlong_max_len,
                 overlong_cache_length=overlong_cache_len,
                 overlong_penalty=overlong_penalty,
+                constraint_specs=c_specs,
             )
             typer.echo(json.dumps(result.to_dict(), indent=2))
             return
@@ -675,6 +699,11 @@ def benchmark_rl(
         "--dynamic-replay-proof/--no-dynamic-replay-proof",
         help="Include DAPO dynamic replay rescue, soft overlong shaping, and entropy watchdog proof.",
     ),
+    constrained_pareto_proof: bool = typer.Option(
+        True,
+        "--constrained-pareto-proof/--no-constrained-pareto-proof",
+        help="Include Primal-Dual Lagrangian constraint enforcement, Pareto frontier, and reward-hacking drift proof.",
+    ),
 ) -> None:
     """Run a controlled multi-algorithm RL benchmark scorecard (dr_cispo vs gspo vs dapo vs grpo)."""
     from stateset_agents.evaluation.rl_benchmark import (
@@ -697,6 +726,7 @@ def benchmark_rl(
             traces_path=str(traces) if traces is not None else None,
             include_sdpo_branching_proof=sdpo_branching_proof,
             include_dynamic_replay_proof=dynamic_replay_proof,
+            include_constrained_pareto_proof=constrained_pareto_proof,
         )
         scorecard = run_rl_benchmark(cfg, output_dir=output_dir)
         if as_markdown:

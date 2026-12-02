@@ -493,6 +493,22 @@ export class WeightStudioClient {
       ...options,
     });
   }
+
+  evaluateConstrainedStep(body, options) {
+    return this._client.request("/api/weight-studio/rl/constrained-step", {
+      method: "POST",
+      body,
+      ...options,
+    });
+  }
+
+  rankParetoFrontier(body, options) {
+    return this._client.request("/api/weight-studio/rl/pareto-frontier", {
+      method: "POST",
+      body,
+      ...options,
+    });
+  }
 }
 
 /** Typed JSON-RPC 2.0 client for the Streamable HTTP MCP endpoint. */

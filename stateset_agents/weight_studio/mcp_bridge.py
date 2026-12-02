@@ -583,7 +583,7 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "studio_rust_bench",
-        "Benchmark native Rust stateset_rl_core v0.3.0 kernels (Dr. GRPO, CISPO, Schulman KL k3, fused ESS/ratio stats, hierarchical rubrics, batch GAE) against bit-exact NumPy fallbacks.",
+        "Benchmark native Rust stateset_rl_core v0.7.0 kernels (16 Rayon-parallel kernels including Primal-Dual Lagrangian, Pareto Frontier, DAPO overlong/entropy, SDPO/TreeRPO/pass@k, GiGPO, OPD, and Dr. GRPO/CISPO) against bit-exact NumPy fallbacks.",
         {
             "repeats": {"type": "integer", "default": 2},
         },
@@ -609,7 +609,7 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "studio_rl_benchmark",
-        "Run a controlled multi-algorithm RL benchmark scorecard comparing dr_cispo, gspo, dapo, grpo, cispo, and dr_grpo from identical initial weights on compiled verifiable sandboxes with Rust v0.4.0 ESS/KL stability scoring, poisoned stale-batch stress testing, and GiGPO multi-turn credit ablation.",
+        "Run a controlled 8-section multi-algorithm RL benchmark scorecard comparing dr_cispo, gspo, dapo, grpo, cispo, and dr_grpo from identical initial weights on compiled verifiable sandboxes with Rust v0.7.0 kernels, poisoned stale-batch stress testing, GiGPO credit, OPD, Zero-Teacher SDPO + TreeRPO, DAPO Replay + Entropy Watchdog, and Primal-Dual Lagrangian + Pareto + Goodhart drift proofs.",
         {
             "objectives": {"type": "array", "items": {"type": "string"}},
             "rounds": {"type": "integer", "default": 2},
@@ -619,6 +619,10 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
             "include_poisoned_stress_test": {"type": "boolean", "default": True},
             "include_rust_kernel_bench": {"type": "boolean", "default": True},
             "include_turn_credit_ablation": {"type": "boolean", "default": True},
+            "include_opd_proof": {"type": "boolean", "default": True},
+            "include_sdpo_branching_proof": {"type": "boolean", "default": True},
+            "include_dynamic_replay_proof": {"type": "boolean", "default": True},
+            "include_constrained_pareto_proof": {"type": "boolean", "default": True},
         },
         [],
         read_only=True,
@@ -749,6 +753,43 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
             "max_clip_high_pos_frac": {"type": "number", "default": 0.25},
         },
         ["token_entropies", "logp_cur", "logp_old", "advantages"],
+        read_only=True,
+    ),
+    _tool_spec(
+        "studio_constrained_step",
+        "Run one Primal-Dual Lagrangian SLA reward-shaping and projected dual-ascent step across multi-constraint rollout costs via Rust v0.7.0.",
+        {
+            "specs": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "cost_limit": {"type": "number", "default": 0.05},
+                        "init_lambda": {"type": "number", "default": 0.0},
+                        "dual_lr": {"type": "number", "default": 0.25},
+                        "max_lambda": {"type": "number", "default": 10.0},
+                    },
+                    "required": ["name"],
+                },
+            },
+            "task_rewards": {"type": "array", "items": {"type": "number"}},
+            "constraint_costs": {"type": "array"},
+            "update_duals": {"type": "boolean", "default": True},
+        },
+        ["specs", "task_rewards", "constraint_costs"],
+        read_only=True,
+    ),
+    _tool_spec(
+        "studio_pareto_frontier",
+        "Compute non-dominated multi-objective Pareto frontier ranks, NSGA-II crowding distances, and best Pareto-optimal candidate via Rust v0.7.0.",
+        {
+            "candidates": {"type": "array", "items": {"type": "object"}},
+            "objective_keys": {"type": "array", "items": {"type": "string"}},
+            "weights": {"type": "array", "items": {"type": "number"}},
+            "id_key": {"type": "string", "default": "id"},
+        },
+        ["candidates", "objective_keys"],
         read_only=True,
     ),
 ]
@@ -1877,6 +1918,9 @@ def _dispatch_studio_tool(
             include_dynamic_replay_proof=bool(
                 args.get("include_dynamic_replay_proof", True)
             ),
+            include_constrained_pareto_proof=bool(
+                args.get("include_constrained_pareto_proof", True)
+            ),
         )
         scorecard = run_rl_benchmark(bench_cfg)
         payload = scorecard.to_dict()
@@ -2117,6 +2161,80 @@ def _dispatch_studio_tool(
             False,
             "forward",
             f"Entropy Watchdog: {eh_payload['verdict']} (H={float(eh_payload['mean_entropy']):.3f})",
+        )
+
+    if name == "studio_constrained_step":
+        from ..training.constrained_rl import (
+            ConstrainedObjectiveController,
+            ConstraintSpec,
+        )
+
+        raw_specs = args.get("specs")
+        task_rewards = args.get("task_rewards")
+        constraint_costs = args.get("constraint_costs")
+        if (
+            not isinstance(raw_specs, list)
+            or not raw_specs
+            or not isinstance(task_rewards, list)
+            or not isinstance(constraint_costs, list)
+        ):
+            raise ValueError(
+                "specs (non-empty list), task_rewards, and constraint_costs are required"
+            )
+        constraint_specs = [
+            ConstraintSpec(
+                name=str(s["name"]),
+                cost_limit=float(s.get("cost_limit", 0.05)),
+                init_lambda=float(s.get("init_lambda", 0.0)),
+                dual_lr=float(s.get("dual_lr", 0.25)),
+                max_lambda=float(s.get("max_lambda", 10.0)),
+            )
+            for s in raw_specs
+            if isinstance(s, dict)
+        ]
+        ctrl = ConstrainedObjectiveController(constraint_specs)
+        cs_res = ctrl.step(
+            [float(r) for r in task_rewards],
+            constraint_costs,
+            update_duals=bool(args.get("update_duals", True)),
+        )
+        cs_payload = cs_res.to_dict()
+        max_lam = max(cs_payload["lambdas_after"].values(), default=0.0)
+        return (
+            cs_payload,
+            False,
+            "forward",
+            f"Primal-Dual SLA step: feasible={float(cs_payload['feasible_fraction']) * 100:.1f}% (max_λ={float(max_lam):.3f})",
+        )
+
+    if name == "studio_pareto_frontier":
+        from ..training.constrained_rl import select_pareto_candidates
+
+        candidates = args.get("candidates")
+        objective_keys = args.get("objective_keys")
+        if (
+            not isinstance(candidates, list)
+            or not isinstance(objective_keys, list)
+            or not objective_keys
+        ):
+            raise ValueError(
+                "candidates (list) and objective_keys (non-empty list) are required"
+            )
+        raw_weights = args.get("weights")
+        weights = (
+            [float(w) for w in raw_weights] if isinstance(raw_weights, list) else None
+        )
+        pf_payload = select_pareto_candidates(
+            candidates,
+            [str(k) for k in objective_keys],
+            weights=weights,
+            id_key=str(args.get("id_key") or "id"),
+        )
+        return (
+            pf_payload,
+            False,
+            "forward",
+            f"Pareto Frontier: {len(pf_payload['pareto_front_indices'])}/{pf_payload['num_candidates']} non-dominated (best={pf_payload['best_candidate_id']})",
         )
 
     raise KeyError(f"Unknown MCP tool: {name}")

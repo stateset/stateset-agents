@@ -52,6 +52,7 @@ void client.studio.runRlBenchmark({
   rounds: 2,
   group_size: 4,
   include_turn_credit_ablation: true,
+  include_constrained_pareto_proof: true,
 });
 void client.studio.auditTurnCredit({
   episodes: [
@@ -104,6 +105,20 @@ void client.studio.assessEntropyHealth({
   logp_old: [[-1.0, -1.0]],
   advantages: [[1.0, -1.0]],
   clip_high: 0.28,
+});
+void client.studio.evaluateConstrainedStep({
+  specs: [{ name: "policy_violation", cost_limit: 0.1, dual_lr: 0.4 }],
+  task_rewards: [0.8, 0.95],
+  constraint_costs: [{ policy_violation: 0.0 }, { policy_violation: 0.8 }],
+  update_duals: true,
+});
+void client.studio.rankParetoFrontier({
+  candidates: [
+    { id: "safe", reward: 0.8, safety: 0.95 },
+    { id: "dom", reward: 0.7, safety: 0.8 },
+  ],
+  objective_keys: ["reward", "safety"],
+  weights: [0.5, 0.5],
 });
 void client.mcp.listTools();
 void client.mcp.callTool("studio_list_models", {});

@@ -1703,6 +1703,7 @@ def studio_rl_benchmark(
     include_opd_proof: bool = True,
     include_sdpo_branching_proof: bool = True,
     include_dynamic_replay_proof: bool = True,
+    include_constrained_pareto_proof: bool = True,
 ) -> dict[str, Any]:
     """Run a controlled multi-algorithm RL benchmark scorecard (dr_cispo vs gspo vs dapo vs grpo)."""
     rt = None
@@ -1735,6 +1736,7 @@ def studio_rl_benchmark(
             include_opd_proof=bool(include_opd_proof),
             include_sdpo_branching_proof=bool(include_sdpo_branching_proof),
             include_dynamic_replay_proof=bool(include_dynamic_replay_proof),
+            include_constrained_pareto_proof=bool(include_constrained_pareto_proof),
         )
         scorecard = run_rl_benchmark(cfg)
         payload = scorecard.to_dict()
@@ -2004,6 +2006,74 @@ def studio_entropy_health(
             entropy_floor=float(entropy_floor),
             entropy_ceiling=float(entropy_ceiling),
             max_clip_high_pos_frac=float(max_clip_high_pos_frac),
+        )
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
+def studio_constrained_step(
+    specs: list[dict[str, Any]],
+    task_rewards: list[float],
+    constraint_costs: list[dict[str, float]] | list[list[float]],
+    update_duals: bool = True,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Run one Primal-Dual Lagrangian SLA reward-shaping & dual-ascent step via Rust v0.7.0."""
+    rt = None
+    try:
+        from stateset_agents.training.constrained_rl import (
+            ConstrainedObjectiveController,
+            ConstraintSpec,
+        )
+
+        rt = _get_mcp_studio_runtime(workspace)
+        if not isinstance(specs, list) or not specs:
+            raise ValueError("specs must be a non-empty list of constraint specs")
+        parsed_specs = [
+            ConstraintSpec(
+                name=str(s["name"]),
+                cost_limit=float(s.get("cost_limit", 0.05)),
+                init_lambda=float(s.get("init_lambda", 0.0)),
+                dual_lr=float(s.get("dual_lr", 0.25)),
+                max_lambda=float(s.get("max_lambda", 10.0)),
+            )
+            for s in specs
+            if isinstance(s, dict)
+        ]
+        ctrl = ConstrainedObjectiveController(parsed_specs)
+        res = ctrl.step(
+            [float(r) for r in task_rewards],
+            constraint_costs,
+            update_duals=bool(update_duals),
+        )
+        return res.to_dict()
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
+def studio_pareto_frontier(
+    candidates: list[dict[str, Any]],
+    objective_keys: list[str],
+    weights: list[float] | None = None,
+    id_key: str = "id",
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Compute non-dominated Pareto frontier ranks, NSGA-II crowding distances & best candidate via Rust v0.7.0."""
+    rt = None
+    try:
+        from stateset_agents.training.constrained_rl import select_pareto_candidates
+
+        rt = _get_mcp_studio_runtime(workspace)
+        if not isinstance(objective_keys, list) or not objective_keys:
+            raise ValueError(
+                "objective_keys must be a non-empty list of objective names"
+            )
+        w = [float(x) for x in weights] if isinstance(weights, list) else None
+        return select_pareto_candidates(
+            candidates,
+            [str(k) for k in objective_keys],
+            weights=w,
+            id_key=str(id_key or "id"),
         )
     except Exception as exc:
         return _studio_err(exc, rt)
@@ -2360,6 +2430,8 @@ def create_server(*, workspace: str | Path | None = None) -> Any:
     mcp.tool(annotations=ro)(studio_select_fork_points)
     mcp.tool(annotations=ro)(studio_overlong_shaping)
     mcp.tool(annotations=ro)(studio_entropy_health)
+    mcp.tool(annotations=ro)(studio_constrained_step)
+    mcp.tool(annotations=ro)(studio_pareto_frontier)
 
     # Live MCP Resources (8)
     mcp.resource(

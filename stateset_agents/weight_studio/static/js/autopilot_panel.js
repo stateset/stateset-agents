@@ -720,6 +720,20 @@ export function initAutopilotAndMcpPanel({
         `watchdog=${dr.collapsed_entropy_verdict ?? '-'}`;
       bodyEl.appendChild(drCard);
     }
+
+    if (sc.constrained_pareto_proof) {
+      const cp = sc.constrained_pareto_proof;
+      const cpCard = document.createElement('div');
+      cpCard.style.cssText =
+        'padding:5px 6px;border-radius:5px;background:rgba(245,158,11,0.16);margin-top:4px;font-size:10px;';
+      cpCard.className = 'mono';
+      const cpBadge = cp.proof_passed ? '⚖️ CONSTRAINED+PARETO PASS' : '⚠️ CONSTRAINED+PARETO CHECK';
+      cpCard.textContent =
+        `${cpBadge} · λ=${Number(cp.constrained_final_lambda ?? 0).toFixed(3)} · ` +
+        `front=${Number(cp.pareto_front_count ?? 0)}/${Number(cp.pareto_total_candidates ?? 0)} ` +
+        `(${cp.pareto_best_id ?? '-'}) · drift=${cp.hacking_drift_verdict ?? '-'}`;
+      bodyEl.appendChild(cpCard);
+    }
   };
 
   const loadRlBenchmark = async () => {

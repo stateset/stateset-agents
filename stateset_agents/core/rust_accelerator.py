@@ -1802,6 +1802,255 @@ def compute_entropy_health_stats(
     }
 
 
+def compute_lagrangian_constrained_rewards(
+    task_rewards: list[float] | np.ndarray,
+    constraint_costs: list[list[float]] | np.ndarray,
+    dual_lambdas: list[float] | np.ndarray,
+    cost_limits: list[float] | np.ndarray,
+    dual_lrs: list[float] | np.ndarray,
+    max_lambdas: list[float] | np.ndarray,
+) -> dict[str, Any]:
+    """Compute Primal-Dual Lagrangian constrained rewards & projected dual-ascent updates."""
+    r_arr = np.ascontiguousarray(np.asarray(task_rewards, dtype=np.float64)).ravel()
+    c_in = np.asarray(constraint_costs, dtype=np.float64)
+    if c_in.ndim == 1:
+        c_arr = np.ascontiguousarray(c_in.reshape(-1, 1))
+    else:
+        c_arr = np.ascontiguousarray(c_in)
+    if c_arr.ndim != 2 or int(c_arr.shape[0]) != int(r_arr.shape[0]):
+        raise ValueError(
+            "Length mismatch between task_rewards and constraint_costs rows"
+        )
+    n, m = int(c_arr.shape[0]), int(c_arr.shape[1])
+    l_arr = np.ascontiguousarray(np.asarray(dual_lambdas, dtype=np.float64)).ravel()
+    lim_arr = np.ascontiguousarray(np.asarray(cost_limits, dtype=np.float64)).ravel()
+    lr_arr = np.ascontiguousarray(np.asarray(dual_lrs, dtype=np.float64)).ravel()
+    cap_arr = np.ascontiguousarray(np.asarray(max_lambdas, dtype=np.float64)).ravel()
+
+    if _RUST_AVAILABLE and hasattr(
+        _rust_core, "compute_lagrangian_constrained_rewards"
+    ):
+        raw = cast(
+            dict[str, Any],
+            _rust_core.compute_lagrangian_constrained_rewards(
+                r_arr, c_arr, l_arr, lim_arr, lr_arr, cap_arr
+            ),
+        )
+        raw["rust_accelerated"] = True
+        return raw
+
+    lambdas = [
+        (
+            max(0.0, float(l_arr[k]))
+            if k < len(l_arr) and math.isfinite(float(l_arr[k]))
+            else 0.0
+        )
+        for k in range(m)
+    ]
+    limits = [
+        (
+            max(0.0, float(lim_arr[k]))
+            if k < len(lim_arr) and math.isfinite(float(lim_arr[k]))
+            else 0.0
+        )
+        for k in range(m)
+    ]
+    lrs = [
+        (
+            max(0.0, float(lr_arr[k]))
+            if k < len(lr_arr) and math.isfinite(float(lr_arr[k]))
+            else 0.0
+        )
+        for k in range(m)
+    ]
+    caps = [
+        (
+            max(0.0, float(cap_arr[k]))
+            if k < len(cap_arr) and math.isfinite(float(cap_arr[k]))
+            else 10.0
+        )
+        for k in range(m)
+    ]
+
+    if n == 0:
+        return {
+            "penalized_rewards": np.zeros((0,), dtype=np.float64),
+            "total_cost_penalties": np.zeros((0,), dtype=np.float64),
+            "mean_costs": [0.0] * m,
+            "violation_rates": [0.0] * m,
+            "updated_lambdas": lambdas,
+            "feasible_fraction": 1.0,
+            "all_constraints_satisfied": True,
+            "num_samples": 0,
+            "num_constraints": m,
+            "rust_accelerated": False,
+        }
+
+    r_clean = np.where(np.isfinite(r_arr), r_arr, 0.0)
+    c_clean = np.where(np.isfinite(c_arr), np.maximum(c_arr, 0.0), 0.0)
+    penalties: list[float] = []
+    penalized: list[float] = []
+    feasible_cnt = 0
+    for i in range(n):
+        pen = 0.0
+        ok = True
+        for k in range(m):
+            cv = float(c_clean[i, k])
+            pen += lambdas[k] * cv
+            if cv > limits[k] + 1e-12:
+                ok = False
+        penalties.append(pen)
+        penalized.append(float(r_clean[i]) - pen)
+        if ok:
+            feasible_cnt += 1
+
+    mean_costs: list[float] = []
+    violation_rates: list[float] = []
+    updated_lambdas: list[float] = []
+    all_ok = True
+    denom = float(n)
+    for k in range(m):
+        col = c_clean[:, k]
+        mc = float(np.sum(col)) / denom
+        viol = int(np.sum(col > limits[k] + 1e-12))
+        mean_costs.append(mc)
+        violation_rates.append(viol / denom)
+        if mc > limits[k] + 1e-12:
+            all_ok = False
+        upd = lambdas[k] + lrs[k] * (mc - limits[k])
+        updated_lambdas.append(max(0.0, min(caps[k], upd)))
+
+    return {
+        "penalized_rewards": np.asarray(penalized, dtype=np.float64),
+        "total_cost_penalties": np.asarray(penalties, dtype=np.float64),
+        "mean_costs": mean_costs,
+        "violation_rates": violation_rates,
+        "updated_lambdas": updated_lambdas,
+        "feasible_fraction": feasible_cnt / denom,
+        "all_constraints_satisfied": all_ok,
+        "num_samples": n,
+        "num_constraints": m,
+        "rust_accelerated": False,
+    }
+
+
+def compute_pareto_frontier_ranks(
+    objectives: list[list[float]] | np.ndarray,
+    weights: list[float] | np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Compute exact multi-objective non-dominated Pareto frontier, domination counts & crowding."""
+    obj_arr = np.ascontiguousarray(np.asarray(objectives, dtype=np.float64))
+    if obj_arr.ndim != 2:
+        raise ValueError(
+            "objectives must be a 2D [num_candidates, num_objectives] array"
+        )
+    n, d = int(obj_arr.shape[0]), int(obj_arr.shape[1])
+    w_arr = (
+        np.ascontiguousarray(np.asarray(weights, dtype=np.float64)).ravel()
+        if weights is not None
+        else None
+    )
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_pareto_frontier_ranks"):
+        raw = cast(
+            dict[str, Any],
+            _rust_core.compute_pareto_frontier_ranks(obj_arr, w_arr),
+        )
+        raw["rust_accelerated"] = True
+        return raw
+
+    if n == 0 or d == 0:
+        return {
+            "pareto_front_indices": [],
+            "dominated_counts": [0] * n,
+            "crowding_distances": [0.0] * n,
+            "weighted_scores": [0.0] * n,
+            "pareto_fraction": 0.0,
+            "best_pareto_index": 0,
+            "num_candidates": n,
+            "num_objectives": d,
+            "rust_accelerated": False,
+        }
+
+    clean = np.where(np.isfinite(obj_arr), obj_arr, 0.0)
+    if w_arr is not None and len(w_arr) >= d:
+        norm_w = [
+            max(0.0, float(w_arr[k])) if math.isfinite(float(w_arr[k])) else 0.0
+            for k in range(d)
+        ]
+    else:
+        norm_w = [1.0] * d
+    w_sum = sum(norm_w)
+    if w_sum > 1e-12:
+        norm_w = [w / w_sum for w in norm_w]
+    else:
+        norm_w = [1.0 / float(d)] * d
+
+    rows = clean.tolist()
+    dominated_counts: list[int] = [0] * n
+    weighted_scores: list[float] = [0.0] * n
+    front: list[int] = []
+    for i in range(n):
+        ri = rows[i]
+        weighted_scores[i] = sum(norm_w[k] * ri[k] for k in range(d))
+        dom = 0
+        for j in range(n):
+            if j == i:
+                continue
+            rj = rows[j]
+            all_ge = True
+            any_gt = False
+            for k in range(d):
+                if rj[k] < ri[k]:
+                    all_ge = False
+                    break
+                if rj[k] > ri[k]:
+                    any_gt = True
+            if all_ge and any_gt:
+                dom += 1
+        dominated_counts[i] = dom
+        if dom == 0:
+            front.append(i)
+
+    crowding: list[float] = [0.0] * n
+    if front:
+        if len(front) <= 2:
+            for idx in front:
+                crowding[idx] = 1.0
+        else:
+            d_f = float(d)
+            for k in range(d):
+                order = sorted(front, key=lambda idx: (rows[idx][k], idx))
+                span = rows[order[-1]][k] - rows[order[0]][k]
+                crowding[order[0]] += 1.0 / d_f
+                crowding[order[-1]] += 1.0 / d_f
+                if span > 1e-12:
+                    for pos in range(1, len(order) - 1):
+                        crowding[order[pos]] += (
+                            (rows[order[pos + 1]][k] - rows[order[pos - 1]][k]) / span
+                        ) / d_f
+
+    best_idx = front[0] if front else 0
+    for idx in front[1:]:
+        if weighted_scores[idx] > weighted_scores[best_idx] or (
+            weighted_scores[idx] == weighted_scores[best_idx]
+            and crowding[idx] > crowding[best_idx]
+        ):
+            best_idx = idx
+
+    return {
+        "pareto_front_indices": front,
+        "dominated_counts": dominated_counts,
+        "crowding_distances": crowding,
+        "weighted_scores": weighted_scores,
+        "pareto_fraction": len(front) / float(n),
+        "best_pareto_index": best_idx,
+        "num_candidates": n,
+        "num_objectives": d,
+        "rust_accelerated": False,
+    }
+
+
 def compute_reward_statistics(rewards: list[float]) -> dict[str, float]:
     """Compute comprehensive reward statistics."""
     if _RUST_AVAILABLE:
@@ -1902,6 +2151,14 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
     overlong_rewards = rng.random(8192, dtype=np.float64)
     overlong_lengths = rng.integers(128, 4600, size=8192, dtype=np.int64)
     entropy_grid = rng.random((128, 256), dtype=np.float64) * 2.0
+    lag_rewards = rng.random(4096, dtype=np.float64)
+    lag_costs = rng.random((4096, 4), dtype=np.float64) * 0.3
+    lag_lambdas = np.array([0.4, 0.2, 0.1, 0.3], dtype=np.float64)
+    lag_limits = np.array([0.1, 0.15, 0.05, 0.2], dtype=np.float64)
+    lag_lrs = np.array([0.5, 0.5, 0.5, 0.5], dtype=np.float64)
+    lag_caps = np.array([5.0, 5.0, 5.0, 5.0], dtype=np.float64)
+    pareto_objs = rng.random((512, 4), dtype=np.float64)
+    pareto_weights = np.array([0.4, 0.3, 0.2, 0.1], dtype=np.float64)
 
     workloads: list[tuple[str, Any, Any]] = [
         (
@@ -2076,6 +2333,47 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
                 )
             ),
         ),
+        (
+            "compute_lagrangian_constrained_rewards",
+            lambda: compute_lagrangian_constrained_rewards(
+                lag_rewards, lag_costs, lag_lambdas, lag_limits, lag_lrs, lag_caps
+            ),
+            lambda a, b: float(
+                max(
+                    float(
+                        np.max(
+                            np.abs(
+                                np.asarray(a["penalized_rewards"], dtype=np.float64)
+                                - np.asarray(b["penalized_rewards"], dtype=np.float64)
+                            )
+                        )
+                    ),
+                    max(
+                        abs(x - y)
+                        for x, y in zip(
+                            a["updated_lambdas"], b["updated_lambdas"], strict=True
+                        )
+                    ),
+                )
+            ),
+        ),
+        (
+            "compute_pareto_frontier_ranks",
+            lambda: compute_pareto_frontier_ranks(pareto_objs, pareto_weights),
+            lambda a, b: float(
+                max(
+                    abs(int(a["best_pareto_index"]) - int(b["best_pareto_index"])),
+                    max(
+                        abs(x - y)
+                        for x, y in zip(
+                            a["crowding_distances"],
+                            b["crowding_distances"],
+                            strict=True,
+                        )
+                    ),
+                )
+            ),
+        ),
     ]
 
     kernels: dict[str, dict[str, float]] = {}
@@ -2113,6 +2411,8 @@ __all__ = [
     "compute_pass_at_k_batch",
     "compute_dapo_overlong_shaping",
     "compute_entropy_health_stats",
+    "compute_lagrangian_constrained_rewards",
+    "compute_pareto_frontier_ranks",
     "compute_gae",
     "batch_compute_gae",
     "normalize_rewards",

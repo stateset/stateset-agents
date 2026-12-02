@@ -1342,6 +1342,111 @@ fn compute_entropy_health_stats<'py>(
     Ok(out)
 }
 
+/// Compute Primal-Dual Lagrangian constrained rewards, violation rates, joint
+/// feasibility, and projected dual-ascent multiplier updates.
+#[pyfunction]
+#[pyo3(signature = (task_rewards, constraint_costs, dual_lambdas, cost_limits, dual_lrs, max_lambdas))]
+fn compute_lagrangian_constrained_rewards<'py>(
+    py: Python<'py>,
+    task_rewards: PyReadonlyArray1<'py, f64>,
+    constraint_costs: PyReadonlyArray2<'py, f64>,
+    dual_lambdas: PyReadonlyArray1<'py, f64>,
+    cost_limits: PyReadonlyArray1<'py, f64>,
+    dual_lrs: PyReadonlyArray1<'py, f64>,
+    max_lambdas: PyReadonlyArray1<'py, f64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let r_arr = task_rewards.as_array();
+    let c_arr = constraint_costs.as_array();
+    let (n, m) = c_arr.dim();
+    if r_arr.len() != n {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "Length mismatch between task_rewards and constraint_costs rows",
+        ));
+    }
+    let to_vec1 = |arr: ndarray::ArrayView1<'_, f64>| -> Vec<f64> {
+        if let Some(sl) = arr.as_slice() {
+            sl.to_vec()
+        } else {
+            arr.iter().copied().collect()
+        }
+    };
+    let r_vec = to_vec1(r_arr);
+    let c_vec: Vec<f64> = if let Some(sl) = c_arr.as_slice() {
+        sl.to_vec()
+    } else {
+        c_arr.iter().copied().collect()
+    };
+    let l_vec = to_vec1(dual_lambdas.as_array());
+    let lim_vec = to_vec1(cost_limits.as_array());
+    let lr_vec = to_vec1(dual_lrs.as_array());
+    let cap_vec = to_vec1(max_lambdas.as_array());
+
+    let res = py.detach(|| {
+        advantage::compute_lagrangian_constrained_rewards_internal(
+            &r_vec, &c_vec, &l_vec, &lim_vec, &lr_vec, &cap_vec, n, m,
+        )
+    });
+
+    let out = PyDict::new(py);
+    out.set_item("penalized_rewards", Array1::from(res.penalized_rewards).to_pyarray(py))?;
+    out.set_item(
+        "total_cost_penalties",
+        Array1::from(res.total_cost_penalties).to_pyarray(py),
+    )?;
+    out.set_item("mean_costs", res.mean_costs)?;
+    out.set_item("violation_rates", res.violation_rates)?;
+    out.set_item("updated_lambdas", res.updated_lambdas)?;
+    out.set_item("feasible_fraction", res.feasible_fraction)?;
+    out.set_item("all_constraints_satisfied", res.all_constraints_satisfied)?;
+    out.set_item("num_samples", res.num_samples)?;
+    out.set_item("num_constraints", res.num_constraints)?;
+    Ok(out)
+}
+
+/// Compute exact multi-objective non-dominated Pareto frontier, domination counts,
+/// finite NSGA-II crowding distances, and scalarized weighted scores.
+#[pyfunction]
+#[pyo3(signature = (objectives, weights=None))]
+fn compute_pareto_frontier_ranks<'py>(
+    py: Python<'py>,
+    objectives: PyReadonlyArray2<'py, f64>,
+    weights: Option<PyReadonlyArray1<'py, f64>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let obj_arr = objectives.as_array();
+    let (n, d) = obj_arr.dim();
+    let obj_vec: Vec<f64> = if let Some(sl) = obj_arr.as_slice() {
+        sl.to_vec()
+    } else {
+        obj_arr.iter().copied().collect()
+    };
+    let w_vec: Vec<f64> = match weights {
+        Some(w_in) => {
+            let wa = w_in.as_array();
+            if let Some(sl) = wa.as_slice() {
+                sl.to_vec()
+            } else {
+                wa.iter().copied().collect()
+            }
+        }
+        None => vec![],
+    };
+
+    let res = py.detach(|| {
+        advantage::compute_pareto_frontier_ranks_internal(&obj_vec, &w_vec, n, d)
+    });
+
+    let out = PyDict::new(py);
+    out.set_item("pareto_front_indices", res.pareto_front_indices)?;
+    out.set_item("dominated_counts", res.dominated_counts)?;
+    out.set_item("crowding_distances", res.crowding_distances)?;
+    out.set_item("weighted_scores", res.weighted_scores)?;
+    out.set_item("pareto_fraction", res.pareto_fraction)?;
+    out.set_item("best_pareto_index", res.best_pareto_index)?;
+    out.set_item("num_candidates", res.num_candidates)?;
+    out.set_item("num_objectives", res.num_objectives)?;
+    Ok(out)
+}
+
 /// Python module definition
 #[pymodule]
 fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -1355,6 +1460,8 @@ fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_pass_at_k_batch, m)?)?;
     m.add_function(wrap_pyfunction!(compute_dapo_overlong_shaping, m)?)?;
     m.add_function(wrap_pyfunction!(compute_entropy_health_stats, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_lagrangian_constrained_rewards, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_pareto_frontier_ranks, m)?)?;
     m.add_function(wrap_pyfunction!(compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(batch_compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(normalize_rewards, m)?)?;

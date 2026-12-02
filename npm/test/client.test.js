@@ -278,8 +278,21 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
     logp_old: [[-1.0, -1.0, -1.0, -1.0]],
     advantages: [[1.0, -1.0, 1.0, -1.0]],
   });
+  await client.studio.evaluateConstrainedStep({
+    specs: [{ name: "policy_violation", cost_limit: 0.1, init_lambda: 0.5, dual_lr: 0.4 }],
+    task_rewards: [0.8, 0.95],
+    constraint_costs: [{ policy_violation: 0.0 }, { policy_violation: 0.8 }],
+  });
+  await client.studio.rankParetoFrontier({
+    candidates: [
+      { id: "safe", reward: 0.8, safety: 0.95 },
+      { id: "dom", reward: 0.7, safety: 0.8 },
+    ],
+    objective_keys: ["reward", "safety"],
+    weights: [0.5, 0.5],
+  });
 
-  assert.equal(calls.length, 20);
+  assert.equal(calls.length, 22);
   assert.equal(
     calls[0].url,
     "http://127.0.0.1:8765/api/weight-studio/rl/telemetry?limit=25&run_name=gspo-1",
@@ -329,4 +342,10 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
   assert.equal(calls[19].url, "http://127.0.0.1:8765/api/weight-studio/rl/entropy-health");
   assert.equal(calls[19].method, "POST");
   assert.equal(calls[19].body.token_entropies[0].length, 4);
+  assert.equal(calls[20].url, "http://127.0.0.1:8765/api/weight-studio/rl/constrained-step");
+  assert.equal(calls[20].method, "POST");
+  assert.equal(calls[20].body.specs[0].name, "policy_violation");
+  assert.equal(calls[21].url, "http://127.0.0.1:8765/api/weight-studio/rl/pareto-frontier");
+  assert.equal(calls[21].method, "POST");
+  assert.deepEqual(calls[21].body.objective_keys, ["reward", "safety"]);
 });
