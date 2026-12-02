@@ -146,7 +146,7 @@ and retained evidence lives in the [proof ledger](docs/PROOFS.md).
   CoreWeave, and Nebius reports now carry the exact clean harness commit and
   framework version. Historical schema-v1 or unrelated fresh canaries cannot
   satisfy the A+ gate.
-- **Current Python release:** `stateset-agents==1.4.0`, published from the
+- **Current Python release:** `stateset-agents==1.5.0`, published from the
   annotated release tag with build attestation and an isolated wheel smoke test.
 - **Node client:** the typed, zero-runtime-dependency `@stateset/agents`
   package is tested and release-wired in [`npm/`](npm/). Its first registry
@@ -402,7 +402,14 @@ coverage, live hardware attempts, and successful inference by provider.
 
 ## What's new
 
-**v1.4.0 (latest release; publication triggered by tag):**
+**v1.5.0 (latest release; publication triggered by tag):**
+
+- **DAPO Dynamic Sampling & Verified Positive-Trajectory Replay Rescue (`dynamic_sampling.py`):** Adds zero-eager-`torch` `VerifiedReplayBuffer` (bounded ring buffer with SHA-256 deduplication and staleness pruning), `DynamicSamplingConfig`, and `rescue_zero_variance_group()` wired into `FrontierRLRunner` (`enable_dynamic_sampling`, `enable_verified_replay`, `--dynamic-sampling`, `--verified-replay`) — rescuing zero-variance all-failure groups (**3x** update utilization vs. stalled unrescued RL) under CISPO + Rust health guard bounds.
+- **DAPO Soft Overlong Shaping & Entropy-Collapse Watchdog:** Adds `OverlongShapingConfig`, `apply_dapo_overlong_shaping()`, and adaptive `EntropyCollapseWatchdog` (`--overlong-max-len`, `--overlong-cache-len`, `--overlong-penalty`) tracking per-round `mean_overlong_penalty`, `mean_policy_entropy`, and `entropy_health` on `FrontierRLRoundSummary`.
+- **Rust Core `stateset_rl_core` v0.6.0 (14 Rayon-Parallel Kernels):** Adds zero-copy `compute_dapo_overlong_shaping` (**12.36x** vs. NumPy, `0.00e+00` err) and `compute_entropy_health_stats` (**3.09x**, `1.11e-16` err, `HEALTHY` / `CLIP_SATURATED` / `ENTROPY_EXPLODING` / `ENTROPY_COLLAPSING`) — **33/33** native Cargo tests passing and all 14 kernels benchmarked.
+- **7-Section `benchmark-rl` Scorecard, Live Cockpit v1.5, 50 Stdio / 43 HTTP MCP Tools & `@stateset/agents@1.5.0`:** Adds Section 6 Verified Replay Rescue + Overlong/Entropy Watchdog proof (`v1_5_dynamic_replay_scorecard`, `--dynamic-replay-proof`), `POST /api/weight-studio/rl/{overlong-shaping,entropy-health}`, Live Cockpit v1.5 card, read-only `studio_overlong_shaping` & `studio_entropy_health` across HTTP/Stdio MCP, typed `shapeOverlongRewards` / `assessEntropyHealth` methods in `@stateset/agents@1.5.0`, and `428/428` strict `mypy` allowlist ratchet.
+
+**v1.4.0:**
 
 - **Zero-Teacher Self-Distillation Policy Optimization (`SDPO`):** Adds zero-eager-`torch` `SDPOConfig`, `build_hindsight_feedback()`, and chunked `compute_sdpo_hindsight_logprobs()` wired into `FrontierRLRunner` (`sdpo_coef`, `sdpo_rl_coef`, `sdpo_adv_clip`, `frontier-rl --sdpo-coef`) with fail-closed `FrontierRolloutSample` hindsight active-token alignment — escaping constant-zero sparse-reward plateaus (**+78.5%** reverse-KL reduction `0.3456 -> 0.0745` in 4 steps) with zero external teacher model.
 - **Entropy-Guided Branching `TreeRPO` & Isolated Sandbox Snapshotting:** Adds JSON-safe `ClientMatterSandbox.snapshot()`, fail-closed `from_snapshot()`, and deep-isolated `clone()`, paired with `collect_branching_tree_rollouts()` to fork sibling continuations at peak-uncertainty turns (**22.2%** KV-prefix reuse, exact zero-sum sibling advantages `<= 1.1e-16`).
@@ -1507,8 +1514,8 @@ asyncio.run(main())
 ### Core (lightweight, stub‑ready)
 
 ```bash
-pip install "stateset-agents==1.4.0" # current stable release
-pip install "stateset-agents @ git+https://github.com/stateset/stateset-agents.git@v1.4.0"
+pip install "stateset-agents==1.5.0" # current stable release
+pip install "stateset-agents @ git+https://github.com/stateset/stateset-agents.git@v1.5.0"
 ```
 
 That's enough for the [five-minute demo](#the-improvement-loop), the stub
@@ -2359,7 +2366,7 @@ For complex runs prefer the Python API and the examples folder.
 - [`docs/COOKBOOK.md`](docs/COOKBOOK.md) — copy-paste recipes for 8 common workflows (look up what you need).
 - [`notebooks/README.md`](notebooks/README.md) — a map of the **ten bundled Colab notebooks**: which to open when.
 - [`benchmark_results/whitepaper_v1/`](benchmark_results/whitepaper_v1/) — first-party result artifacts including the §11.7 canonical positive result.
-- [`CHANGELOG.md`](CHANGELOG.md) — what changed in each release (latest release `v1.4.0`).
+- [`CHANGELOG.md`](CHANGELOG.md) — what changed in each release (latest release `v1.5.0`).
 - [`docs/RELEASE_EVIDENCE.md`](docs/RELEASE_EVIDENCE.md) — exact test,
   provider, GPU, cleanup, and publication claims for the current release.
 

@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-02 — DAPO Dynamic Sampling, Verified Replay Rescue, Soft Overlong Shaping, Entropy Watchdog & Rust Core v0.6.0 (14 Kernels)
+
+### Added
+
+- **DAPO Dynamic Sampling, Verified Positive-Trajectory Replay Rescue, Soft Overlong Shaping & Entropy Watchdog** (`stateset_agents/training/dynamic_sampling.py`, `stateset_agents/training/frontier_rl.py`, `stateset_agents/cli_frontier.py`):
+  - Added zero-eager-`torch` `VerifiedReplayBuffer` (per-task bounded ring buffer with SHA-256 token-sequence deduplication, staleness pruning, and CISPO/health-guard-safe `policy_version` tracking), `DynamicSamplingConfig` & `rescue_zero_variance_group(...)`, `OverlongShapingConfig` / `apply_dapo_overlong_shaping(...)`, and adaptive `EntropyCollapseWatchdog`.
+  - Wired keyword-only `enable_dynamic_sampling`, `dynamic_sampling_max_resamples`, `enable_verified_replay`, `replay_min_reward`, `replay_max_staleness`, `replay_capacity_per_task`, `overlong_max_length`, `overlong_cache_length`, `overlong_penalty`, `entropy_floor`, and `entropy_ceiling` into `FrontierRLRunner.train_client_matters`, per-round rescue/overlong/entropy telemetry on `FrontierRLRoundSummary`, and `--dynamic-sampling`, `--verified-replay`, `--overlong-max-len`, `--overlong-cache-len`, and `--overlong-penalty` CLI flags on `stateset-agents frontier-rl`.
+- **Rust Core `stateset_rl_core` v0.6.0 — 14 Rayon-Parallel Native Kernels** (`rust_core/`, `stateset_agents/core/rust_accelerator.py`):
+  - Added zero-copy `compute_dapo_overlong_shaping` (**12.36x** vs. NumPy fallback, `0.00e+00` max abs error) for DAPO Soft Overlong Punishment & length-budget diagnostics, and `compute_entropy_health_stats` (**3.09x**, `1.11e-16` max abs error) for masked token-entropy collapse & asymmetric clip-higher saturation watchdogs (`HEALTHY` / `CLIP_SATURATED` / `ENTROPY_EXPLODING` / `ENTROPY_COLLAPSING`) — **33/33** native Cargo tests passing and all **14** kernels benchmarked in `stateset-agents rl --rust-bench`.
+- **7-Section Tamper-Evident `benchmark-rl` Scorecard** (`stateset_agents/evaluation/rl_benchmark.py`, `stateset_agents/cli_frontier.py`, `benchmark_results/controlled_frontier_rl/v1_5_dynamic_replay_scorecard/`):
+  - Added deterministic Section 6 (`DynamicReplayEntropyProofResult`, `--dynamic-replay-proof`): Verified Replay Rescue executes `3` optimizer steps (`2` dead zero-variance groups rescued, **3x** update utilization, Param Δ L2 `1.234981` vs. `0.445476`) compared to `1` step stalled (`2` skipped) for unrescued RL, alongside DAPO soft overlong shaping (`0.0` safe / `-0.5` mid-ramp / `-1.0` truncated) and Entropy Watchdog collapse adaptation (`0.0100 -> 0.0150`).
+- **3D Weight Studio Live RL Cockpit v1.5, 50 Stdio / 43 HTTP MCP Tools & `@stateset/agents@1.5.0` Parity** (`stateset_agents/weight_studio/{router,mcp_bridge}.py`, `static/js/autopilot_panel.js`, `stateset_agents/mcp_server.py`, `npm/`):
+  - Added `POST /api/weight-studio/rl/overlong-shaping`, `POST /api/weight-studio/rl/entropy-health`, Live Cockpit v1.5 Replay+Entropy proof card, read-only `studio_overlong_shaping` and `studio_entropy_health` across HTTP MCP (**43** canonical tools) & Stdio MCP (**50** annotated tools), and typed `shapeOverlongRewards` / `assessEntropyHealth` methods plus `include_dynamic_replay_proof` support in `@stateset/agents@1.5.0`.
+  - Ratcheted strict `mypy` allowlist coverage to **428/428** packaged Python modules (`ALLOWLIST_FLOOR = 428`).
+
 ## [1.4.0] - 2026-12-02 — Zero-Teacher SDPO, Entropy-Guided Branching TreeRPO, Pass@k/Pass^k & Rust Core v0.5.0 (12 Kernels)
 
 ### Added

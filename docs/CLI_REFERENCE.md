@@ -427,7 +427,7 @@ locally built wheel instead of PyPI (the pinned version cannot resolve before
 it is published):
 
 ```python
-RunPodExecutor(wheel=Path("dist/stateset_agents-1.4.0-py3-none-any.whl"))
+RunPodExecutor(wheel=Path("dist/stateset_agents-1.5.0-py3-none-any.whl"))
 ```
 
 ### `stateset-agents undeploy`
@@ -1985,6 +1985,7 @@ stateset-agents frontier-rl --model nemotron-3.5-super-vl --write-config outputs
 stateset-agents frontier-rl --model beam-1.0 --export-bundle outputs/beam_cluster --judge-model claude-sonnet-4-6
 stateset-agents frontier-rl --model beam-1.0 --execute --rounds 2 --update-epochs 2 --tasks-file matters.jsonl --judge-model claude-sonnet-4-6 --output-dir outputs/beam_rl
 stateset-agents frontier-rl --model beam-1.0 --execute --turn-credit-mode gigpo --adaptive-curriculum --opd-coef 0.5 --sdpo-coef 1.0 --output-dir outputs/beam_sdpo
+stateset-agents frontier-rl --model beam-1.0 --execute --dynamic-sampling --verified-replay --overlong-max-len 4096 --overlong-cache-len 512 --overlong-penalty 1.0 --output-dir outputs/beam_replay
 ```
 
 ### `stateset-agents controlled-study`
@@ -2015,10 +2016,10 @@ stateset-agents compile-sandbox --traces prod_traces.jsonl --output-dir outputs/
 
 ### `stateset-agents benchmark-rl`
 
-Run a controlled, deterministic multi-algorithm RL benchmark comparing `dr_cispo`, `gspo`, `dapo`, `grpo`, `cispo`, and `dr_grpo` from identical initial weights on compiled verifiable agent sandboxes (`length_penalty = 0.0`, anti-reward-hacking canary proofs), complete with Rust v0.5.0 Kish ESS / Schulman k3 KL stability diagnostics, a guarded-vs-unguarded poisoned stale-batch stress test, GiGPO multi-turn credit ablation, OPD reverse-KL proof, zero-teacher SDPO & entropy-guided branching TreeRPO proof (`--sdpo-branching-proof`), all 12 native Rust kernel speedups, and SHA-256 attested `scorecard.json` + `scorecard.md` outputs.
+Run a controlled, deterministic multi-algorithm RL benchmark comparing `dr_cispo`, `gspo`, `dapo`, `grpo`, `cispo`, and `dr_grpo` from identical initial weights on compiled verifiable agent sandboxes (`length_penalty = 0.0`, anti-reward-hacking canary proofs), complete with Rust v0.6.0 Kish ESS / Schulman k3 KL stability diagnostics, a guarded-vs-unguarded poisoned stale-batch stress test, GiGPO multi-turn credit ablation, OPD reverse-KL proof, zero-teacher SDPO & entropy-guided branching TreeRPO proof (`--sdpo-branching-proof`), DAPO verified replay rescue + soft overlong shaping + entropy watchdog proof (`--dynamic-replay-proof`), all 14 native Rust kernel speedups, and SHA-256 attested `scorecard.json` + `scorecard.md` outputs.
 
 ```bash
 stateset-agents benchmark-rl --objectives dr_cispo,gspo,dapo,grpo --rounds 3 --output-dir outputs/rl_benchmark
-stateset-agents benchmark-rl --objectives dr_cispo,gspo --rounds 2 --sdpo-branching-proof --markdown
+stateset-agents benchmark-rl --objectives dr_cispo,gspo --rounds 2 --sdpo-branching-proof --dynamic-replay-proof --markdown
 stateset-agents benchmark-rl --traces prod_traces.jsonl --output-dir outputs/prod_benchmark
 ```
