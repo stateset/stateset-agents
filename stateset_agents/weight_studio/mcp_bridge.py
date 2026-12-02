@@ -583,7 +583,7 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "studio_rust_bench",
-        "Benchmark native Rust stateset_rl_core v0.7.0 kernels (16 Rayon-parallel kernels including Primal-Dual Lagrangian, Pareto Frontier, DAPO overlong/entropy, SDPO/TreeRPO/pass@k, GiGPO, OPD, and Dr. GRPO/CISPO) against bit-exact NumPy fallbacks.",
+        "Benchmark native Rust stateset_rl_core v0.8.0 kernels (18 Rayon-parallel kernels including CVaR tail-risk advantages, Best-of-N test-time scaling + calibration, Primal-Dual Lagrangian, Pareto Frontier, DAPO overlong/entropy, SDPO/TreeRPO/pass@k, GiGPO, OPD, and Dr. GRPO/CISPO) against bit-exact NumPy fallbacks.",
         {
             "repeats": {"type": "integer", "default": 2},
         },
@@ -609,7 +609,7 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "studio_rl_benchmark",
-        "Run a controlled 8-section multi-algorithm RL benchmark scorecard comparing dr_cispo, gspo, dapo, grpo, cispo, and dr_grpo from identical initial weights on compiled verifiable sandboxes with Rust v0.7.0 kernels, poisoned stale-batch stress testing, GiGPO credit, OPD, Zero-Teacher SDPO + TreeRPO, DAPO Replay + Entropy Watchdog, and Primal-Dual Lagrangian + Pareto + Goodhart drift proofs.",
+        "Run a controlled 9-section multi-algorithm RL benchmark scorecard comparing dr_cispo, gspo, dapo, grpo, cispo, and dr_grpo from identical initial weights on compiled verifiable sandboxes with Rust v0.8.0 kernels, poisoned stale-batch stress testing, GiGPO credit, OPD, Zero-Teacher SDPO + TreeRPO, DAPO Replay + Entropy Watchdog, Primal-Dual Lagrangian + Pareto + Goodhart drift, and CVaR tail-safe RL + Best-of-N test-time scaling proofs.",
         {
             "objectives": {"type": "array", "items": {"type": "string"}},
             "rounds": {"type": "integer", "default": 2},
@@ -623,6 +623,7 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
             "include_sdpo_branching_proof": {"type": "boolean", "default": True},
             "include_dynamic_replay_proof": {"type": "boolean", "default": True},
             "include_constrained_pareto_proof": {"type": "boolean", "default": True},
+            "include_risk_tts_proof": {"type": "boolean", "default": True},
         },
         [],
         read_only=True,
@@ -790,6 +791,35 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
             "id_key": {"type": "string", "default": "id"},
         },
         ["candidates", "objective_keys"],
+        read_only=True,
+    ),
+    _tool_spec(
+        "studio_cvar_advantages",
+        "Compute grouped Rockafellar-Uryasev CVaR tail-risk-sensitive zero-sum RL advantages and tail-shortfall diagnostics via Rust v0.8.0.",
+        {
+            "rewards": {"type": "array", "items": {"type": "number"}},
+            "group_sizes": {"type": "array", "items": {"type": "integer"}},
+            "alpha": {"type": "number", "default": 0.25},
+            "risk_weight": {"type": "number", "default": 0.5},
+            "normalize_std": {"type": "boolean", "default": False},
+        },
+        ["rewards"],
+        read_only=True,
+    ),
+    _tool_spec(
+        "studio_test_time_scaling",
+        "Evaluate exact closed-form without-replacement Best-of-N test-time compute scaling curves, oracle bounds, reranker lifts, ECE, Brier score, and selective Risk-Coverage AURC via Rust v0.8.0.",
+        {
+            "candidate_scores": {"type": "array"},
+            "verifier_labels": {"type": "array"},
+            "ns": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "default": [1, 2, 4, 8],
+            },
+            "num_bins": {"type": "integer", "default": 10},
+        },
+        ["candidate_scores", "verifier_labels"],
         read_only=True,
     ),
 ]
@@ -1921,6 +1951,7 @@ def _dispatch_studio_tool(
             include_constrained_pareto_proof=bool(
                 args.get("include_constrained_pareto_proof", True)
             ),
+            include_risk_tts_proof=bool(args.get("include_risk_tts_proof", True)),
         )
         scorecard = run_rl_benchmark(bench_cfg)
         payload = scorecard.to_dict()
@@ -2235,6 +2266,68 @@ def _dispatch_studio_tool(
             False,
             "forward",
             f"Pareto Frontier: {len(pf_payload['pareto_front_indices'])}/{pf_payload['num_candidates']} non-dominated (best={pf_payload['best_candidate_id']})",
+        )
+
+    if name == "studio_cvar_advantages":
+        from ..training.risk_and_tts import compute_cvar_advantages
+
+        cvar_rewards_in = args.get("rewards")
+        if not isinstance(cvar_rewards_in, list) or not cvar_rewards_in:
+            raise ValueError("rewards must be a non-empty list of numbers")
+        raw_cvar_gs = args.get("group_sizes")
+        cvar_gs = (
+            [int(x) for x in raw_cvar_gs] if isinstance(raw_cvar_gs, list) else None
+        )
+        cvar_out = compute_cvar_advantages(
+            [float(r) for r in cvar_rewards_in],
+            cvar_gs,
+            alpha=float(args.get("alpha", 0.25)),
+            risk_weight=float(args.get("risk_weight", 0.5)),
+            normalize_std=bool(args.get("normalize_std", False)),
+        )
+        cvar_payload = cvar_out.to_dict()
+        return (
+            cvar_payload,
+            False,
+            "forward",
+            f"CVaR Tail-Safe RL: mean={cvar_payload['mean_reward']:.3f}, CVaR={cvar_payload['mean_cvar']:.3f}",
+        )
+
+    if name == "studio_test_time_scaling":
+        from ..training.risk_and_tts import evaluate_test_time_scaling
+
+        tts_scores_in = args.get("candidate_scores")
+        tts_labels_in = args.get("verifier_labels")
+        if (
+            not isinstance(tts_scores_in, list)
+            or not isinstance(tts_labels_in, list)
+            or not tts_scores_in
+        ):
+            raise ValueError(
+                "candidate_scores and verifier_labels must be non-empty arrays"
+            )
+        raw_tts_ns = args.get("ns")
+        tts_ns = (
+            [int(v) for v in raw_tts_ns]
+            if isinstance(raw_tts_ns, list) and raw_tts_ns
+            else [1, 2, 4, 8]
+        )
+        tts_payload = evaluate_test_time_scaling(
+            tts_scores_in,
+            tts_labels_in,
+            ns=tts_ns,
+            num_bins=int(args.get("num_bins", 10)),
+        )
+        top_bon = (
+            float(tts_payload["best_of_n_scores"][-1])
+            if tts_payload.get("best_of_n_scores")
+            else 0.0
+        )
+        return (
+            tts_payload,
+            False,
+            "forward",
+            f"Best-of-N Scaling: Pass@1={tts_payload['mean_pass_at_1']:.3f} → BoN={top_bon:.3f} (ECE={tts_payload['ece']:.3f})",
         )
 
     raise KeyError(f"Unknown MCP tool: {name}")

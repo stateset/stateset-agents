@@ -1673,6 +1673,7 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
                 include_constrained_pareto_proof=bool(
                     body.get("include_constrained_pareto_proof", True)
                 ),
+                include_risk_tts_proof=bool(body.get("include_risk_tts_proof", True)),
             )
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2201,6 +2202,107 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
             summary=(
                 f"Pareto Frontier: {len(payload['pareto_front_indices'])}/{payload['num_candidates']} "
                 f"non-dominated · best={payload['best_candidate_id']}"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
+    @api.post("/rl/cvar-advantages")
+    async def post_rl_cvar_advantages(request: Request) -> dict[str, Any]:
+        from ..training.risk_and_tts import compute_cvar_advantages
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        rewards = body.get("rewards")
+        if not isinstance(rewards, list) or not rewards:
+            raise HTTPException(
+                status_code=400, detail="rewards must be a non-empty list of numbers."
+            )
+        raw_gs = body.get("group_sizes")
+        group_sizes = [int(x) for x in raw_gs] if isinstance(raw_gs, list) else None
+        try:
+            res = compute_cvar_advantages(
+                [float(r) for r in rewards],
+                group_sizes,
+                alpha=float(body.get("alpha", 0.25)),
+                risk_weight=float(body.get("risk_weight", 0.5)),
+                normalize_std=bool(body.get("normalize_std", False)),
+            )
+            payload = res.to_dict()
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt = _rt()
+        rt.events.publish(
+            "rl_cvar_advantages",
+            source="studio_api",
+            tool="studio_cvar_advantages",
+            summary=(
+                f"CVaR Tail-Safe RL: mean={payload['mean_reward']:.3f} · "
+                f"CVaR={payload['mean_cvar']:.3f} · shortfall={payload['tail_shortfall']:.3f}"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
+    @api.post("/rl/test-time-scaling")
+    async def post_rl_test_time_scaling(request: Request) -> dict[str, Any]:
+        from ..training.risk_and_tts import evaluate_test_time_scaling
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        scores = body.get("candidate_scores")
+        labels = body.get("verifier_labels")
+        if not isinstance(scores, list) or not isinstance(labels, list) or not scores:
+            raise HTTPException(
+                status_code=400,
+                detail="candidate_scores and verifier_labels must be non-empty arrays.",
+            )
+        raw_ns = body.get("ns")
+        ns = (
+            [int(v) for v in raw_ns]
+            if isinstance(raw_ns, list) and raw_ns
+            else [1, 2, 4, 8]
+        )
+        try:
+            payload = evaluate_test_time_scaling(
+                scores,
+                labels,
+                ns=ns,
+                num_bins=int(body.get("num_bins", 10)),
+            )
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt = _rt()
+        top_bon = (
+            float(payload["best_of_n_scores"][-1])
+            if payload.get("best_of_n_scores")
+            else 0.0
+        )
+        rt.events.publish(
+            "rl_test_time_scaling",
+            source="studio_api",
+            tool="studio_test_time_scaling",
+            summary=(
+                f"Best-of-N Scaling: Pass@1={payload['mean_pass_at_1']:.3f} → "
+                f"BoN={top_bon:.3f} · ECE={payload['ece']:.3f}"
             ),
             mutated=False,
             pulse="forward",

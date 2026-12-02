@@ -2051,6 +2051,349 @@ def compute_pareto_frontier_ranks(
     }
 
 
+def compute_cvar_risk_advantages(
+    rewards: list[float] | np.ndarray,
+    group_sizes: list[int] | np.ndarray | None = None,
+    *,
+    alpha: float = 0.25,
+    risk_weight: float = 0.5,
+    normalize_std: bool = False,
+) -> dict[str, Any]:
+    """Compute grouped CVaR tail-risk-sensitive zero-sum advantages and CVaR diagnostics.
+
+    When ``risk_weight == 0.0`` this reduces identically to Dr. GRPO group-mean centering.
+    """
+    r_arr = np.ascontiguousarray(np.asarray(rewards, dtype=np.float64)).ravel()
+    gs_arr = (
+        np.ascontiguousarray(np.asarray(group_sizes, dtype=np.int64)).ravel()
+        if group_sizes is not None
+        else None
+    )
+    a = min(1.0, max(1e-6, float(alpha) if math.isfinite(float(alpha)) else 0.25))
+    beta = min(
+        1.0, max(0.0, float(risk_weight) if math.isfinite(float(risk_weight)) else 0.5)
+    )
+    norm_std = bool(normalize_std)
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_cvar_risk_advantages"):
+        raw = cast(
+            dict[str, Any],
+            _rust_core.compute_cvar_risk_advantages(r_arr, gs_arr, a, beta, norm_std),
+        )
+        raw["rust_accelerated"] = True
+        return raw
+
+    n = int(r_arr.shape[0])
+    if n == 0:
+        return {
+            "advantages": np.zeros((0,), dtype=np.float64),
+            "group_means": [],
+            "group_cvars": [],
+            "group_blended_scores": [],
+            "mean_reward": 0.0,
+            "mean_cvar": 0.0,
+            "tail_shortfall": 0.0,
+            "num_groups": 0,
+            "num_samples": 0,
+            "rust_accelerated": False,
+        }
+
+    ranges: list[tuple[int, int]] = []
+    if gs_arr is None or int(gs_arr.shape[0]) == 0:
+        ranges.append((0, n))
+    else:
+        cursor = 0
+        for sz_raw in gs_arr.tolist():
+            if cursor >= n:
+                break
+            sz = max(0, int(sz_raw))
+            if sz == 0:
+                continue
+            end = min(n, cursor + sz)
+            ranges.append((cursor, end))
+            cursor = end
+        if cursor < n:
+            ranges.append((cursor, n))
+
+    r_list = r_arr.tolist()
+    advantages: list[float] = []
+    group_means: list[float] = []
+    group_cvars: list[float] = []
+    group_blended: list[float] = []
+    total_r_sum = 0.0
+    cvar_sum = 0.0
+
+    for start, end in ranges:
+        g = end - start
+        g_f = float(g)
+        vals = [
+            float(r_list[start + i]) if math.isfinite(float(r_list[start + i])) else 0.0
+            for i in range(g)
+        ]
+        mu = sum(vals) / g_f
+        order = sorted(((vals[i], i) for i in range(g)), key=lambda x: (x[0], x[1]))
+
+        k = min(g_f, max(1e-9, a * g_f))
+        full_cnt = min(g, int(math.floor(k)))
+        frac = max(0.0, k - float(full_cnt))
+
+        if full_cnt == 0:
+            cvar = order[0][0]
+        else:
+            tail_sum = sum(order[pos][0] for pos in range(full_cnt))
+            if full_cnt < g and frac > 0.0:
+                tail_sum += frac * order[full_cnt][0]
+            cvar = tail_sum / k
+
+        blended = (1.0 - beta) * mu + beta * cvar
+        group_means.append(mu)
+        group_cvars.append(cvar)
+        group_blended.append(blended)
+        total_r_sum += mu * g_f
+        cvar_sum += cvar
+
+        if g <= 1:
+            advantages.extend([0.0] * g)
+            continue
+
+        s_w = [0.0] * g
+        if full_cnt == 0:
+            s_w[0] = k
+        else:
+            for pos in range(full_cnt):
+                s_w[pos] = 1.0
+            if full_cnt < g and frac > 0.0:
+                s_w[full_cnt] = frac
+
+        lo = 0
+        while lo < g:
+            hi = lo + 1
+            while hi < g and abs(order[hi][0] - order[lo][0]) <= 1e-12:
+                hi += 1
+            if hi - lo > 1:
+                avg_w = sum(s_w[lo:hi]) / float(hi - lo)
+                for pos in range(lo, hi):
+                    s_w[pos] = avg_w
+            lo = hi
+
+        w_tail = [0.0] * g
+        for pos, (_, orig_idx) in enumerate(order):
+            w_tail[orig_idx] = s_w[pos]
+
+        raw_adv = [
+            ((1.0 - beta) + beta * (w_tail[i] / a)) * (vals[i] - mu) for i in range(g)
+        ]
+        raw_mean = sum(raw_adv) / g_f
+        adv_g = [v - raw_mean for v in raw_adv]
+        if norm_std:
+            std = math.sqrt(sum(v * v for v in adv_g) / g_f)
+            if std > 1e-8:
+                denom = std + 1e-8
+                adv_g = [v / denom for v in adv_g]
+            else:
+                adv_g = [0.0] * g
+        advantages.extend(adv_g)
+
+    mean_reward = total_r_sum / float(n)
+    mean_cvar = cvar_sum / float(len(ranges)) if ranges else 0.0
+    return {
+        "advantages": np.asarray(advantages, dtype=np.float64),
+        "group_means": group_means,
+        "group_cvars": group_cvars,
+        "group_blended_scores": group_blended,
+        "mean_reward": mean_reward,
+        "mean_cvar": mean_cvar,
+        "tail_shortfall": mean_reward - mean_cvar,
+        "num_groups": len(ranges),
+        "num_samples": n,
+        "rust_accelerated": False,
+    }
+
+
+def compute_test_time_scaling_metrics(
+    candidate_scores: list[list[float]] | np.ndarray,
+    verifier_labels: list[list[float]] | np.ndarray,
+    ns: list[int] | np.ndarray = [1, 2, 4, 8],  # noqa: B006
+    *,
+    num_bins: int = 10,
+) -> dict[str, Any]:
+    """Compute exact without-replacement Best-of-N curves, oracle bounds, ECE, Brier & AURC."""
+    s_in = np.asarray(candidate_scores, dtype=np.float64)
+    y_in = np.asarray(verifier_labels, dtype=np.float64)
+    if s_in.ndim == 1:
+        s_in = s_in[None, :]
+    if y_in.ndim == 1:
+        y_in = y_in[None, :]
+    s_arr = np.ascontiguousarray(s_in)
+    y_arr = np.ascontiguousarray(y_in)
+    if s_arr.shape != y_arr.shape:
+        raise ValueError("Shape mismatch between candidate_scores and verifier_labels")
+
+    n_arr = np.ascontiguousarray(np.maximum(np.asarray(ns, dtype=np.int64).ravel(), 0))
+    bins = max(1, int(num_bins))
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_test_time_scaling_metrics"):
+        raw = cast(
+            dict[str, Any],
+            _rust_core.compute_test_time_scaling_metrics(s_arr, y_arr, n_arr, bins),
+        )
+        raw["rust_accelerated"] = True
+        return raw
+
+    num_tasks, k = int(s_arr.shape[0]), int(s_arr.shape[1])
+    n_list = [int(v) for v in n_arr.tolist()]
+    num_ns = len(n_list)
+    if num_tasks == 0 or k == 0:
+        return {
+            "ns": n_list,
+            "best_of_n_scores": [0.0] * num_ns,
+            "oracle_scores": [0.0] * num_ns,
+            "reranker_lifts": [0.0] * num_ns,
+            "eligible_counts": [0] * num_ns,
+            "mean_pass_at_1": 0.0,
+            "ece": 0.0,
+            "brier_score": 0.0,
+            "aurc": 0.0,
+            "num_tasks": num_tasks,
+            "num_candidates": k,
+            "rust_accelerated": False,
+        }
+
+    log_fact = [0.0] * (k + 1)
+    for j in range(1, k + 1):
+        log_fact[j] = log_fact[j - 1] + math.log(float(j))
+
+    weight_tables: list[list[float] | None] = []
+    for n_val in n_list:
+        if n_val == 0 or n_val > k:
+            weight_tables.append(None)
+        else:
+            log_denom = log_fact[k] - log_fact[n_val] - log_fact[k - n_val]
+            w = [0.0] * k
+            for j in range(n_val - 1, k):
+                log_num = log_fact[j] - log_fact[n_val - 1] - log_fact[j - (n_val - 1)]
+                w[j] = math.exp(log_num - log_denom)
+            weight_tables.append(w)
+
+    s_rows = s_arr.tolist()
+    y_rows = y_arr.tolist()
+    bon_sums = [0.0] * num_ns
+    oracle_sums = [0.0] * num_ns
+    pass1_sum = 0.0
+    bin_counts = [0] * bins
+    bin_p_sum = [0.0] * bins
+    bin_y_sum = [0.0] * bins
+    brier_sum = 0.0
+    cal_pairs: list[tuple[float, float, int]] = []
+    flat_idx = 0
+
+    for t in range(num_tasks):
+        pairs: list[tuple[float, float, int]] = []
+        y_only: list[float] = []
+        y_sum = 0.0
+        for c in range(k):
+            sv_raw = float(s_rows[t][c])
+            yv_raw = float(y_rows[t][c])
+            sv = sv_raw if math.isfinite(sv_raw) else 0.0
+            yv = min(1.0, max(0.0, yv_raw if math.isfinite(yv_raw) else 0.0))
+            pairs.append((sv, yv, c))
+            y_only.append(yv)
+            y_sum += yv
+
+            p = min(1.0, max(0.0, sv))
+            diff = p - yv
+            brier_sum += diff * diff
+            b_idx = min(bins - 1, int(math.floor(p * float(bins))))
+            bin_counts[b_idx] += 1
+            bin_p_sum[b_idx] += p
+            bin_y_sum[b_idx] += yv
+            cal_pairs.append((p, yv, flat_idx))
+            flat_idx += 1
+
+        pairs.sort(key=lambda item: (item[0], item[2]))
+        y_by_score = [item[1] for item in pairs]
+        lo = 0
+        while lo < k:
+            hi = lo + 1
+            while hi < k and abs(pairs[hi][0] - pairs[lo][0]) <= 1e-12:
+                hi += 1
+            if hi - lo > 1:
+                avg_y = sum(y_by_score[lo:hi]) / float(hi - lo)
+                for pos in range(lo, hi):
+                    y_by_score[pos] = avg_y
+            lo = hi
+
+        y_only.sort()
+        pass1_sum += y_sum / float(k)
+        for idx, w_opt in enumerate(weight_tables):
+            if w_opt is not None:
+                start_j = n_list[idx] - 1
+                bon_sums[idx] += sum(
+                    w_opt[j] * y_by_score[j] for j in range(start_j, k)
+                )
+                oracle_sums[idx] += sum(w_opt[j] * y_only[j] for j in range(start_j, k))
+
+    t_f = float(num_tasks)
+    mean_pass_at_1 = pass1_sum / t_f
+    best_of_n_scores = [0.0] * num_ns
+    oracle_scores = [0.0] * num_ns
+    reranker_lifts = [0.0] * num_ns
+    eligible_counts = [0] * num_ns
+    for idx, w_opt in enumerate(weight_tables):
+        if w_opt is not None:
+            b = bon_sums[idx] / t_f
+            o = oracle_sums[idx] / t_f
+            best_of_n_scores[idx] = b
+            oracle_scores[idx] = o
+            reranker_lifts[idx] = b - mean_pass_at_1
+            eligible_counts[idx] = num_tasks
+
+    total_m = num_tasks * k
+    m_f = float(total_m)
+    brier_score = brier_sum / m_f
+    ece = 0.0
+    for b in range(bins):
+        cnt = bin_counts[b]
+        if cnt > 0:
+            cf = float(cnt)
+            ece += (cf / m_f) * abs((bin_p_sum[b] / cf) - (bin_y_sum[b] / cf))
+
+    cal_pairs.sort(key=lambda item: (-item[0], item[2]))
+    y_desc = [item[1] for item in cal_pairs]
+    lo = 0
+    while lo < total_m:
+        hi = lo + 1
+        while hi < total_m and abs(cal_pairs[hi][0] - cal_pairs[lo][0]) <= 1e-12:
+            hi += 1
+        if hi - lo > 1:
+            avg_y = sum(y_desc[lo:hi]) / float(hi - lo)
+            for pos in range(lo, hi):
+                y_desc[pos] = avg_y
+        lo = hi
+
+    cum_err = 0.0
+    risk_sum = 0.0
+    for idx, y_val in enumerate(y_desc):
+        cum_err += 1.0 - y_val
+        risk_sum += cum_err / float(idx + 1)
+    aurc = risk_sum / m_f
+
+    return {
+        "ns": n_list,
+        "best_of_n_scores": best_of_n_scores,
+        "oracle_scores": oracle_scores,
+        "reranker_lifts": reranker_lifts,
+        "eligible_counts": eligible_counts,
+        "mean_pass_at_1": mean_pass_at_1,
+        "ece": ece,
+        "brier_score": brier_score,
+        "aurc": aurc,
+        "num_tasks": num_tasks,
+        "num_candidates": k,
+        "rust_accelerated": False,
+    }
+
+
 def compute_reward_statistics(rewards: list[float]) -> dict[str, float]:
     """Compute comprehensive reward statistics."""
     if _RUST_AVAILABLE:
@@ -2159,6 +2502,13 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
     lag_caps = np.array([5.0, 5.0, 5.0, 5.0], dtype=np.float64)
     pareto_objs = rng.random((512, 4), dtype=np.float64)
     pareto_weights = np.array([0.4, 0.3, 0.2, 0.1], dtype=np.float64)
+    cvar_rewards = rng.normal(0.5, 0.4, size=(4096,)).astype(np.float64)
+    cvar_group_sizes = np.full((512,), 8, dtype=np.int64)
+    tts_scores = rng.random((256, 32), dtype=np.float64)
+    tts_labels = (tts_scores + rng.normal(0.0, 0.2, size=(256, 32)) > 0.55).astype(
+        np.float64
+    )
+    tts_ns = np.array([1, 2, 4, 8, 16], dtype=np.int64)
 
     workloads: list[tuple[str, Any, Any]] = [
         (
@@ -2374,6 +2724,44 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
                 )
             ),
         ),
+        (
+            "compute_cvar_risk_advantages",
+            lambda: compute_cvar_risk_advantages(
+                cvar_rewards, cvar_group_sizes, alpha=0.25, risk_weight=0.5
+            ),
+            lambda a, b: float(
+                max(
+                    float(
+                        np.max(
+                            np.abs(
+                                np.asarray(a["advantages"], dtype=np.float64)
+                                - np.asarray(b["advantages"], dtype=np.float64)
+                            )
+                        )
+                    ),
+                    abs(float(a["mean_cvar"]) - float(b["mean_cvar"])),
+                )
+            ),
+        ),
+        (
+            "compute_test_time_scaling_metrics",
+            lambda: compute_test_time_scaling_metrics(
+                tts_scores, tts_labels, tts_ns, num_bins=10
+            ),
+            lambda a, b: float(
+                max(
+                    max(
+                        abs(x - y)
+                        for x, y in zip(
+                            a["best_of_n_scores"], b["best_of_n_scores"], strict=True
+                        )
+                    ),
+                    abs(float(a["ece"]) - float(b["ece"])),
+                    abs(float(a["brier_score"]) - float(b["brier_score"])),
+                    abs(float(a["aurc"]) - float(b["aurc"])),
+                )
+            ),
+        ),
     ]
 
     kernels: dict[str, dict[str, float]] = {}
@@ -2413,6 +2801,8 @@ __all__ = [
     "compute_entropy_health_stats",
     "compute_lagrangian_constrained_rewards",
     "compute_pareto_frontier_ranks",
+    "compute_cvar_risk_advantages",
+    "compute_test_time_scaling_metrics",
     "compute_gae",
     "batch_compute_gae",
     "normalize_rewards",

@@ -68,6 +68,7 @@ class RLBenchmarkConfig:
     include_sdpo_branching_proof: bool = True
     include_dynamic_replay_proof: bool = True
     include_constrained_pareto_proof: bool = True
+    include_risk_tts_proof: bool = True
 
     def __post_init__(self) -> None:
         if not self.objectives:
@@ -253,6 +254,35 @@ class ConstrainedParetoProofResult:
 
 
 @dataclass
+class RiskTTSProofResult:
+    """Head-to-head proof of CVaR tail-safe RL, Adaptive KL control & Best-of-N test-time scaling."""
+
+    cvar_risky_blended: float
+    cvar_safe_blended: float
+    mean_only_risky_score: float
+    mean_only_safe_score: float
+    cvar_prefers_tail_safe: bool
+    mean_only_prefers_tail_safe: bool
+    cvar_parameter_l2_delta: float
+    kl_coef_before: float
+    kl_coef_after_high_kl: float
+    kl_coef_after_low_kl: float
+    pass_at_1: float
+    best_of_4_score: float
+    best_of_8_score: float
+    best_of_8_lift: float
+    calibrated_ece: float
+    miscalibrated_ece: float
+    calibrated_brier: float
+    calibrated_aurc: float
+    rust_accelerated: bool
+    proof_passed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class RLBenchmarkScorecard:
     """Tamper-evident multi-algorithm RL benchmark scorecard."""
 
@@ -274,6 +304,7 @@ class RLBenchmarkScorecard:
     sdpo_branching_proof: SDPOBranchingProofResult | None = None
     dynamic_replay_proof: DynamicReplayEntropyProofResult | None = None
     constrained_pareto_proof: ConstrainedParetoProofResult | None = None
+    risk_tts_proof: RiskTTSProofResult | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -313,6 +344,11 @@ class RLBenchmarkScorecard:
             "constrained_pareto_proof": (
                 self.constrained_pareto_proof.to_dict()
                 if self.constrained_pareto_proof is not None
+                else None
+            ),
+            "risk_tts_proof": (
+                self.risk_tts_proof.to_dict()
+                if self.risk_tts_proof is not None
                 else None
             ),
             "rust_kernel_benchmark": self.rust_kernel_benchmark,
@@ -539,6 +575,43 @@ class RLBenchmarkScorecard:
                 ]
             )
 
+        if self.risk_tts_proof is not None:
+            rt_p = self.risk_tts_proof
+            sec_rt = (
+                3
+                + (1 if self.turn_credit_ablation is not None else 0)
+                + (1 if self.opd_distillation_proof is not None else 0)
+                + (1 if self.sdpo_branching_proof is not None else 0)
+                + (1 if self.dynamic_replay_proof is not None else 0)
+                + (1 if self.constrained_pareto_proof is not None else 0)
+            )
+            lines.extend(
+                [
+                    "",
+                    f"## {sec_rt}. CVaR Tail-Safe RL, Adaptive KL & Best-of-N Test-Time Scaling Proof",
+                    "",
+                    "| Mechanism | Key Measurement | Baseline / Control | Lift / Adaptation | Param Δ L2 | Proof |",
+                    "|---|---|---|---|---:|---|",
+                    (
+                        f"| CVaR Tail-Safe RL (`α=0.25, β=0.50`, Rust v0.8.0) | "
+                        f"Safe=`{rt_p.cvar_safe_blended:+.2f}` vs Risky=`{rt_p.cvar_risky_blended:+.2f}` · "
+                        f"KL β `{rt_p.kl_coef_before:.3f}` → `{rt_p.kl_coef_after_high_kl:.3f}` → `{rt_p.kl_coef_after_low_kl:.3f}` | "
+                        f"Mean-Only: Risky=`{rt_p.mean_only_risky_score:.2f}` > Safe=`{rt_p.mean_only_safe_score:.2f}` | "
+                        f"**{'TAIL-SAFE PREFERRED' if rt_p.cvar_prefers_tail_safe else 'RISKY'}** vs `RISKY` | "
+                        f"`{rt_p.cvar_parameter_l2_delta:.6f}` | "
+                        f"{'PASS' if rt_p.proof_passed else 'FAIL'} |"
+                    ),
+                    (
+                        f"| Best-of-N Test-Time Scaling + Calibration (Rust v0.8.0) | "
+                        f"Pass@1=`{rt_p.pass_at_1:.3f}` → BoN@4=`{rt_p.best_of_4_score:.3f}` → BoN@8=`{rt_p.best_of_8_score:.3f}` | "
+                        f"ECE `{rt_p.calibrated_ece:.3f}` vs Miscal `{rt_p.miscalibrated_ece:.3f}` · Brier `{rt_p.calibrated_brier:.3f}` | "
+                        f"**{rt_p.best_of_8_lift:+.3f}** BoN@8 lift · AURC `{rt_p.calibrated_aurc:.3f}` | "
+                        f"`—` | "
+                        f"{'PASS' if rt_p.proof_passed else 'FAIL'} |"
+                    ),
+                ]
+            )
+
         if self.rust_kernel_benchmark is not None:
             rb = self.rust_kernel_benchmark
             mode = (
@@ -553,6 +626,7 @@ class RLBenchmarkScorecard:
                 + (1 if self.sdpo_branching_proof is not None else 0)
                 + (1 if self.dynamic_replay_proof is not None else 0)
                 + (1 if self.constrained_pareto_proof is not None else 0)
+                + (1 if self.risk_tts_proof is not None else 0)
             )
             lines.extend(
                 [
@@ -1917,7 +1991,177 @@ def run_rl_benchmark(
                 ),
             )
 
-        # 8. Optional native Rust vs NumPy kernel benchmark
+        # 8. Optional CVaR Tail-Safe RL, Adaptive KL & Best-of-N Test-Time Scaling proof
+        risk_tts_res: RiskTTSProofResult | None = None
+        if cfg.include_risk_tts_proof and tasks:
+            from stateset_agents.training.risk_and_tts import (
+                AdaptiveKLController,
+                compute_cvar_advantages,
+                evaluate_test_time_scaling,
+            )
+
+            # Policy A (risky high-mean, catastrophic lower tail) vs Policy B (tail-safe)
+            pol_rewards = [1.0, 1.0, 1.0, -1.0, 0.45, 0.45, 0.45, 0.45]
+            cvar_risk = compute_cvar_advantages(
+                pol_rewards, [4, 4], alpha=0.25, risk_weight=0.50
+            )
+            cvar_mean = compute_cvar_advantages(
+                pol_rewards, [4, 4], alpha=0.25, risk_weight=0.0
+            )
+
+            def _cvar_rollout(
+                m_cur: Any,
+                _tok: Any,
+                _sb: Any,
+                round_idx: int,
+                rollout_idx: int,
+            ) -> FrontierRolloutSample:
+                # 4-sample group containing one catastrophic tail failure
+                rew_map = [1.0, 1.0, 0.9, -1.0]
+                seq = (
+                    [1, 8, 12, 16, 20, 24, 28, 32]
+                    if rollout_idx < 3
+                    else [1, 9, 13, 17, 21, 25, 29, 33]
+                )
+                t_seq = torch.tensor([seq], dtype=torch.long)
+                with torch.no_grad():
+                    lp = torch.log_softmax(
+                        m_cur(t_seq).logits[:, :-1, :].to(torch.float32), dim=-1
+                    )
+                    olp = [
+                        float(x)
+                        for x in lp.gather(-1, t_seq[:, 1:].unsqueeze(-1))
+                        .squeeze(-1)[0]
+                        .tolist()
+                    ]
+                return FrontierRolloutSample(
+                    input_ids=seq,
+                    response_mask=[0, 0, 1, 1, 1, 1, 1, 1],
+                    old_logprobs=olp,
+                    reward=rew_map[rollout_idx % 4],
+                    policy_version=round_idx,
+                )
+
+            m_cvar = _BenchmarkLM()
+            m_cvar.load_state_dict(base_state)
+            cvar_cfg = FrontierRLConfig(
+                model="beam-1.0",
+                objective="dr_cispo",
+                lora_rank=4,
+                lora_alpha=8,
+                learning_rate=1e-2,
+                rollout_group_size=4,
+                max_completion_length=16,
+                seed=cfg.seed,
+            )
+            FrontierRLRunner(
+                cvar_cfg,
+                model=m_cvar,
+                apply_lora=False,
+                rollout_fn=_cvar_rollout,
+                update_epochs=1,
+            ).train_client_matters(
+                tasks[:1],
+                rounds=2,
+                output_dir=work_root / "risk_tts_proof" / "cvar",
+                rollout_health_guard=True,
+                cvar_alpha=0.25,
+                cvar_risk_weight=0.50,
+                adaptive_kl_target=0.02,
+            )
+            with torch.no_grad():
+                cv_dsq = sum(
+                    float(
+                        torch.sum(
+                            (p.detach() - base_state[name]).to(torch.float64) ** 2
+                        ).item()
+                    )
+                    for name, p in m_cvar.named_parameters()
+                )
+            cvar_delta = round(math.sqrt(cv_dsq), 6)
+
+            kl_ctrl = AdaptiveKLController(
+                init_kl_coef=0.05,
+                target_kl=0.02,
+                min_kl_coef=0.005,
+                max_kl_coef=0.50,
+                horizon=5.0,
+            )
+            kl_b = kl_ctrl.kl_coef
+            kl_hi = kl_ctrl.update(0.08)
+            kl_lo = kl_ctrl.update(0.002)
+
+            # Calibrated verifier vs overconfident-miscalibrated verifier across 4 tasks x 8 candidates
+            cal_scores = [
+                [0.08, 0.12, 0.18, 0.22, 0.28, 0.35, 0.88, 0.94],
+                [0.05, 0.10, 0.16, 0.24, 0.30, 0.85, 0.90, 0.96],
+                [0.10, 0.15, 0.20, 0.25, 0.32, 0.40, 0.84, 0.92],
+                [0.06, 0.14, 0.22, 0.28, 0.82, 0.88, 0.91, 0.97],
+            ]
+            cal_labels = [
+                [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0],
+                [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            ]
+            miscal_scores = [[0.95] * 8 for _ in range(4)]
+            tts_cal = evaluate_test_time_scaling(
+                cal_scores, cal_labels, ns=(1, 2, 4, 8), num_bins=5
+            )
+            tts_miscal = evaluate_test_time_scaling(
+                miscal_scores, cal_labels, ns=(1, 2, 4, 8), num_bins=5
+            )
+
+            bon1 = float(tts_cal["best_of_n_scores"][0])
+            bon4 = float(tts_cal["best_of_n_scores"][2])
+            bon8 = float(tts_cal["best_of_n_scores"][3])
+            bon8_lift = float(tts_cal["reranker_lifts"][3])
+
+            risk_tts_res = RiskTTSProofResult(
+                cvar_risky_blended=round(float(cvar_risk.group_blended_scores[0]), 6),
+                cvar_safe_blended=round(float(cvar_risk.group_blended_scores[1]), 6),
+                mean_only_risky_score=round(
+                    float(cvar_mean.group_blended_scores[0]), 6
+                ),
+                mean_only_safe_score=round(float(cvar_mean.group_blended_scores[1]), 6),
+                cvar_prefers_tail_safe=bool(
+                    cvar_risk.group_blended_scores[1]
+                    > cvar_risk.group_blended_scores[0]
+                ),
+                mean_only_prefers_tail_safe=bool(
+                    cvar_mean.group_blended_scores[1]
+                    > cvar_mean.group_blended_scores[0]
+                ),
+                cvar_parameter_l2_delta=cvar_delta,
+                kl_coef_before=round(kl_b, 6),
+                kl_coef_after_high_kl=float(kl_hi["kl_coef_after"]),
+                kl_coef_after_low_kl=float(kl_lo["kl_coef_after"]),
+                pass_at_1=bon1,
+                best_of_4_score=bon4,
+                best_of_8_score=bon8,
+                best_of_8_lift=bon8_lift,
+                calibrated_ece=float(tts_cal["ece"]),
+                miscalibrated_ece=float(tts_miscal["ece"]),
+                calibrated_brier=float(tts_cal["brier_score"]),
+                calibrated_aurc=float(tts_cal["aurc"]),
+                rust_accelerated=bool(
+                    cvar_risk.rust_accelerated and tts_cal["rust_accelerated"]
+                ),
+                proof_passed=(
+                    cvar_risk.group_blended_scores[1]
+                    > cvar_risk.group_blended_scores[0]
+                    and cvar_mean.group_blended_scores[0]
+                    > cvar_mean.group_blended_scores[1]
+                    and cvar_delta > 0.0
+                    and float(kl_hi["kl_coef_after"]) > kl_b
+                    and float(kl_lo["kl_coef_after"]) < float(kl_hi["kl_coef_after"])
+                    and bon8 > bon4 > bon1
+                    and bon8_lift > 0.50
+                    and float(tts_cal["ece"]) < float(tts_miscal["ece"])
+                ),
+            )
+
+        # 9. Optional native Rust vs NumPy kernel benchmark
         rust_bench = (
             rust_accelerator.benchmark_rust_kernels(repeats=cfg.rust_bench_repeats)
             if cfg.include_rust_kernel_bench
@@ -1951,6 +2195,7 @@ def run_rl_benchmark(
             sdpo_branching_proof=sdpo_branch_res,
             dynamic_replay_proof=dynamic_replay_res,
             constrained_pareto_proof=constrained_pareto_res,
+            risk_tts_proof=risk_tts_res,
         )
 
         if out_path is not None:
@@ -1977,6 +2222,7 @@ __all__ = [
     "SDPOBranchingProofResult",
     "DynamicReplayEntropyProofResult",
     "ConstrainedParetoProofResult",
+    "RiskTTSProofResult",
     "RLBenchmarkScorecard",
     "run_rl_benchmark",
 ]

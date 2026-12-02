@@ -143,6 +143,22 @@ export interface RlBenchmarkRequest {
   include_sdpo_branching_proof?: boolean;
   include_dynamic_replay_proof?: boolean;
   include_constrained_pareto_proof?: boolean;
+  include_risk_tts_proof?: boolean;
+}
+
+export interface CvarAdvantagesRequest {
+  rewards: number[];
+  group_sizes?: number[];
+  alpha?: number;
+  risk_weight?: number;
+  normalize_std?: boolean;
+}
+
+export interface TestTimeScalingRequest {
+  candidate_scores: number[][] | number[];
+  verifier_labels: number[][] | number[];
+  ns?: number[];
+  num_bins?: number;
 }
 
 export interface ConstraintSpecInput {
@@ -322,6 +338,14 @@ export class WeightStudioClient {
   ): Promise<T>;
   rankParetoFrontier<T = Record<string, unknown>>(
     body: ParetoFrontierRequest,
+    options?: RequestOptions,
+  ): Promise<T>;
+  computeCvarAdvantages<T = Record<string, unknown>>(
+    body: CvarAdvantagesRequest,
+    options?: RequestOptions,
+  ): Promise<T>;
+  evaluateTestTimeScaling<T = Record<string, unknown>>(
+    body: TestTimeScalingRequest,
     options?: RequestOptions,
   ): Promise<T>;
 }

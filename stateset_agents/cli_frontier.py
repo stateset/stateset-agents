@@ -251,6 +251,23 @@ def frontier_rl(
         min=0.0,
         help="Dual-ascent learning rate for Primal-Dual Lagrangian multipliers.",
     ),
+    cvar_alpha: float = typer.Option(
+        0.25,
+        "--cvar-alpha",
+        help="Lower-tail CVaR quantile in (0, 1] for risk-sensitive RL.",
+    ),
+    cvar_risk_weight: float = typer.Option(
+        0.0,
+        "--cvar-risk-weight",
+        min=0.0,
+        max=1.0,
+        help="Weight on lower-tail CVaR objective in [0, 1] (0.0 disables CVaR risk shaping).",
+    ),
+    adaptive_kl_target: float | None = typer.Option(
+        None,
+        "--adaptive-kl-target",
+        help="Optional target k3 KL divergence for AdaptiveKLController.",
+    ),
 ) -> None:
     """Preview, export cluster launch bundles, or execute rank-64 Dr. GRPO + CISPO RL."""
     from stateset_agents.core.client_matter_sandbox import load_client_matter_tasks
@@ -362,6 +379,9 @@ def frontier_rl(
                 overlong_cache_length=overlong_cache_len,
                 overlong_penalty=overlong_penalty,
                 constraint_specs=c_specs,
+                cvar_alpha=cvar_alpha,
+                cvar_risk_weight=cvar_risk_weight,
+                adaptive_kl_target=adaptive_kl_target,
             )
             typer.echo(json.dumps(result.to_dict(), indent=2))
             return
@@ -704,6 +724,11 @@ def benchmark_rl(
         "--constrained-pareto-proof/--no-constrained-pareto-proof",
         help="Include Primal-Dual Lagrangian constraint enforcement, Pareto frontier, and reward-hacking drift proof.",
     ),
+    risk_tts_proof: bool = typer.Option(
+        True,
+        "--risk-tts-proof/--no-risk-tts-proof",
+        help="Include CVaR tail-safe RL, Adaptive KL control, and Best-of-N test-time scaling calibration proof.",
+    ),
 ) -> None:
     """Run a controlled multi-algorithm RL benchmark scorecard (dr_cispo vs gspo vs dapo vs grpo)."""
     from stateset_agents.evaluation.rl_benchmark import (
@@ -727,6 +752,7 @@ def benchmark_rl(
             include_sdpo_branching_proof=sdpo_branching_proof,
             include_dynamic_replay_proof=dynamic_replay_proof,
             include_constrained_pareto_proof=constrained_pareto_proof,
+            include_risk_tts_proof=risk_tts_proof,
         )
         scorecard = run_rl_benchmark(cfg, output_dir=output_dir)
         if as_markdown:

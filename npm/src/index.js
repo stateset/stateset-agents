@@ -509,6 +509,22 @@ export class WeightStudioClient {
       ...options,
     });
   }
+
+  computeCvarAdvantages(body, options) {
+    return this._client.request("/api/weight-studio/rl/cvar-advantages", {
+      method: "POST",
+      body,
+      ...options,
+    });
+  }
+
+  evaluateTestTimeScaling(body, options) {
+    return this._client.request("/api/weight-studio/rl/test-time-scaling", {
+      method: "POST",
+      body,
+      ...options,
+    });
+  }
 }
 
 /** Typed JSON-RPC 2.0 client for the Streamable HTTP MCP endpoint. */

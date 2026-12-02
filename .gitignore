@@ -267,6 +267,10 @@ benchmark_results/controlled_frontier_rl/v1_5_dynamic_replay_scorecard/*
 benchmark_results/controlled_frontier_rl/v1_6_constrained_pareto_scorecard/*
 !benchmark_results/controlled_frontier_rl/v1_6_constrained_pareto_scorecard/scorecard.json
 !benchmark_results/controlled_frontier_rl/v1_6_constrained_pareto_scorecard/scorecard.md
+!benchmark_results/controlled_frontier_rl/v1_7_risk_tts_scorecard/
+benchmark_results/controlled_frontier_rl/v1_7_risk_tts_scorecard/*
+!benchmark_results/controlled_frontier_rl/v1_7_risk_tts_scorecard/scorecard.json
+!benchmark_results/controlled_frontier_rl/v1_7_risk_tts_scorecard/scorecard.md
 !benchmark_results/training_contracts/
 benchmark_results/training_contracts/*
 !benchmark_results/training_contracts/20261201/

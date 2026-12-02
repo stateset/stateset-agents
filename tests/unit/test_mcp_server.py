@@ -679,6 +679,8 @@ class TestLiveProtocolSession:
                     "studio_entropy_health",
                     "studio_constrained_step",
                     "studio_pareto_frontier",
+                    "studio_cvar_advantages",
+                    "studio_test_time_scaling",
                 }
                 assert set(tool_by_name) == expected_tools
                 assert len(tools_result.tools) == len(expected_tools)

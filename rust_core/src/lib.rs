@@ -1447,6 +1447,111 @@ fn compute_pareto_frontier_ranks<'py>(
     Ok(out)
 }
 
+/// Compute grouped CVaR risk-sensitive zero-sum advantages and lower-tail CVaR diagnostics.
+#[pyfunction]
+#[pyo3(signature = (rewards, group_sizes=None, alpha=0.25, risk_weight=0.5, normalize_std=false))]
+fn compute_cvar_risk_advantages<'py>(
+    py: Python<'py>,
+    rewards: PyReadonlyArray1<'py, f64>,
+    group_sizes: Option<PyReadonlyArray1<'py, i64>>,
+    alpha: f64,
+    risk_weight: f64,
+    normalize_std: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let r_arr = rewards.as_array();
+    let r_vec: Vec<f64> = if let Some(sl) = r_arr.as_slice() {
+        sl.to_vec()
+    } else {
+        r_arr.iter().copied().collect()
+    };
+    let gs_vec: Vec<usize> = match group_sizes {
+        Some(g_in) => g_in
+            .as_array()
+            .iter()
+            .map(|&v| if v > 0 { v as usize } else { 0usize })
+            .collect(),
+        None => vec![],
+    };
+
+    let res = py.detach(|| {
+        advantage::compute_cvar_risk_advantages_internal(
+            &r_vec,
+            &gs_vec,
+            alpha,
+            risk_weight,
+            normalize_std,
+        )
+    });
+
+    let out = PyDict::new(py);
+    out.set_item("advantages", Array1::from(res.advantages).to_pyarray(py))?;
+    out.set_item("group_means", res.group_means)?;
+    out.set_item("group_cvars", res.group_cvars)?;
+    out.set_item("group_blended_scores", res.group_blended_scores)?;
+    out.set_item("mean_reward", res.mean_reward)?;
+    out.set_item("mean_cvar", res.mean_cvar)?;
+    out.set_item("tail_shortfall", res.tail_shortfall)?;
+    out.set_item("num_groups", res.num_groups)?;
+    out.set_item("num_samples", res.num_samples)?;
+    Ok(out)
+}
+
+/// Compute exact closed-form without-replacement Best-of-N test-time scaling curves,
+/// oracle upper bounds, reranker lifts, ECE, Brier score, and selective Risk-Coverage AURC.
+#[pyfunction]
+#[pyo3(signature = (candidate_scores, verifier_labels, ns, num_bins=10))]
+fn compute_test_time_scaling_metrics<'py>(
+    py: Python<'py>,
+    candidate_scores: PyReadonlyArray2<'py, f64>,
+    verifier_labels: PyReadonlyArray2<'py, f64>,
+    ns: PyReadonlyArray1<'py, i64>,
+    num_bins: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let s_arr = candidate_scores.as_array();
+    let y_arr = verifier_labels.as_array();
+    let (t, k) = s_arr.dim();
+    if y_arr.dim() != (t, k) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "Shape mismatch between candidate_scores and verifier_labels",
+        ));
+    }
+    let s_vec: Vec<f64> = if let Some(sl) = s_arr.as_slice() {
+        sl.to_vec()
+    } else {
+        s_arr.iter().copied().collect()
+    };
+    let y_vec: Vec<f64> = if let Some(sl) = y_arr.as_slice() {
+        sl.to_vec()
+    } else {
+        y_arr.iter().copied().collect()
+    };
+    let n_vec: Vec<usize> = ns
+        .as_array()
+        .iter()
+        .map(|&v| if v > 0 { v as usize } else { 0usize })
+        .collect();
+
+    let res = py.detach(|| {
+        advantage::compute_test_time_scaling_metrics_internal(
+            &s_vec, &y_vec, &n_vec, t, k, num_bins,
+        )
+    });
+
+    let out = PyDict::new(py);
+    out.set_item("ns", res.ns)?;
+    out.set_item("best_of_n_scores", res.best_of_n_scores)?;
+    out.set_item("oracle_scores", res.oracle_scores)?;
+    out.set_item("reranker_lifts", res.reranker_lifts)?;
+    out.set_item("eligible_counts", res.eligible_counts)?;
+    out.set_item("mean_pass_at_1", res.mean_pass_at_1)?;
+    out.set_item("ece", res.ece)?;
+    out.set_item("brier_score", res.brier_score)?;
+    out.set_item("aurc", res.aurc)?;
+    out.set_item("num_tasks", res.num_tasks)?;
+    out.set_item("num_candidates", res.num_candidates)?;
+    Ok(out)
+}
+
 /// Python module definition
 #[pymodule]
 fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -1462,6 +1567,8 @@ fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_entropy_health_stats, m)?)?;
     m.add_function(wrap_pyfunction!(compute_lagrangian_constrained_rewards, m)?)?;
     m.add_function(wrap_pyfunction!(compute_pareto_frontier_ranks, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_cvar_risk_advantages, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_test_time_scaling_metrics, m)?)?;
     m.add_function(wrap_pyfunction!(compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(batch_compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(normalize_rewards, m)?)?;

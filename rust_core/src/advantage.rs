@@ -1678,6 +1678,455 @@ pub fn compute_pareto_frontier_ranks_internal(
     }
 }
 
+/// Output of grouped CVaR (Conditional Value-at-Risk) risk-sensitive advantage computation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CvarRiskResult {
+    pub advantages: Vec<f64>,
+    pub group_means: Vec<f64>,
+    pub group_cvars: Vec<f64>,
+    pub group_blended_scores: Vec<f64>,
+    pub mean_reward: f64,
+    pub mean_cvar: f64,
+    pub tail_shortfall: f64,
+    pub num_groups: usize,
+    pub num_samples: usize,
+}
+
+/// Compute grouped CVaR tail-risk-sensitive zero-sum advantages and Rockafellar-Uryasev
+/// lower-tail CVaR diagnostics. When ``risk_weight == 0.0`` this reduces exactly to Dr. GRPO.
+pub fn compute_cvar_risk_advantages_internal(
+    rewards: &[f64],
+    group_sizes: &[usize],
+    alpha: f64,
+    risk_weight: f64,
+    normalize_std: bool,
+) -> CvarRiskResult {
+    let n = rewards.len();
+    if n == 0 {
+        return CvarRiskResult {
+            advantages: vec![],
+            group_means: vec![],
+            group_cvars: vec![],
+            group_blended_scores: vec![],
+            mean_reward: 0.0,
+            mean_cvar: 0.0,
+            tail_shortfall: 0.0,
+            num_groups: 0,
+            num_samples: 0,
+        };
+    }
+
+    let a = sanitize_f64(alpha).clamp(1e-6, 1.0);
+    let beta = sanitize_f64(risk_weight).clamp(0.0, 1.0);
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    if group_sizes.is_empty() {
+        ranges.push((0, n));
+    } else {
+        let mut cursor = 0usize;
+        for &sz in group_sizes {
+            if cursor >= n {
+                break;
+            }
+            if sz == 0 {
+                continue;
+            }
+            let end = (cursor + sz).min(n);
+            ranges.push((cursor, end));
+            cursor = end;
+        }
+        if cursor < n {
+            ranges.push((cursor, n));
+        }
+    }
+
+    let eval_group = |(start, end): (usize, usize)| -> (Vec<f64>, f64, f64, f64) {
+        let g = end - start;
+        let g_f = g as f64;
+        let mut vals = Vec::with_capacity(g);
+        let mut sum_r = 0.0_f64;
+        for i in 0..g {
+            let v = sanitize_f64(rewards[start + i]);
+            vals.push(v);
+            sum_r += v;
+        }
+        let mu = sum_r / g_f;
+
+        let mut order: Vec<(f64, usize)> = vals
+            .iter()
+            .enumerate()
+            .map(|(idx, &v)| (v, idx))
+            .collect();
+        order.sort_by(|x, y| {
+            x.0.partial_cmp(&y.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| x.1.cmp(&y.1))
+        });
+
+        let k = (a * g_f).clamp(1e-9, g_f);
+        let full_cnt = (k.floor() as usize).min(g);
+        let frac = (k - full_cnt as f64).max(0.0);
+
+        let cvar = if full_cnt == 0 {
+            order[0].0
+        } else {
+            let mut tail_sum = 0.0_f64;
+            for item in order.iter().take(full_cnt) {
+                tail_sum += item.0;
+            }
+            if full_cnt < g && frac > 0.0 {
+                tail_sum += frac * order[full_cnt].0;
+            }
+            tail_sum / k
+        };
+
+        let blended = (1.0 - beta) * mu + beta * cvar;
+        if g <= 1 {
+            return (vec![0.0; g], mu, cvar, blended);
+        }
+
+        let mut s_w = vec![0.0_f64; g];
+        if full_cnt == 0 {
+            s_w[0] = k;
+        } else {
+            for w in s_w.iter_mut().take(full_cnt) {
+                *w = 1.0;
+            }
+            if full_cnt < g && frac > 0.0 {
+                s_w[full_cnt] = frac;
+            }
+        }
+
+        // Tie-averaging for strict permutation invariance
+        let mut lo = 0usize;
+        while lo < g {
+            let mut hi = lo + 1;
+            while hi < g && (order[hi].0 - order[lo].0).abs() <= 1e-12 {
+                hi += 1;
+            }
+            if hi - lo > 1 {
+                let avg_w: f64 = s_w[lo..hi].iter().sum::<f64>() / ((hi - lo) as f64);
+                for w in &mut s_w[lo..hi] {
+                    *w = avg_w;
+                }
+            }
+            lo = hi;
+        }
+
+        let mut w_tail = vec![0.0_f64; g];
+        for (pos, &(_, orig_idx)) in order.iter().enumerate() {
+            w_tail[orig_idx] = s_w[pos];
+        }
+
+        let mut raw_adv = Vec::with_capacity(g);
+        let mut raw_sum = 0.0_f64;
+        for i in 0..g {
+            let m_i = (1.0 - beta) + beta * (w_tail[i] / a);
+            let ra = m_i * (vals[i] - mu);
+            raw_adv.push(ra);
+            raw_sum += ra;
+        }
+        let raw_mean = raw_sum / g_f;
+        let mut adv: Vec<f64> = raw_adv.into_iter().map(|v| v - raw_mean).collect();
+        if normalize_std {
+            let var = adv.iter().map(|v| v * v).sum::<f64>() / g_f;
+            let std = var.sqrt();
+            if std > 1e-8 {
+                let denom = std + 1e-8;
+                for v in &mut adv {
+                    *v /= denom;
+                }
+            } else {
+                adv.fill(0.0);
+            }
+        }
+
+        (adv, mu, cvar, blended)
+    };
+
+    let group_results: Vec<(Vec<f64>, f64, f64, f64)> = if ranges.len() >= 32 {
+        ranges.par_iter().copied().map(eval_group).collect()
+    } else {
+        ranges.iter().copied().map(eval_group).collect()
+    };
+
+    let num_groups = group_results.len();
+    let mut advantages = Vec::with_capacity(n);
+    let mut group_means = Vec::with_capacity(num_groups);
+    let mut group_cvars = Vec::with_capacity(num_groups);
+    let mut group_blended_scores = Vec::with_capacity(num_groups);
+    let mut total_r_sum = 0.0_f64;
+    let mut cvar_sum = 0.0_f64;
+
+    for (g_idx, (adv, mu, cv, bl)) in group_results.into_iter().enumerate() {
+        let (start, end) = ranges[g_idx];
+        let g_len = (end - start) as f64;
+        total_r_sum += mu * g_len;
+        cvar_sum += cv;
+        advantages.extend(adv);
+        group_means.push(mu);
+        group_cvars.push(cv);
+        group_blended_scores.push(bl);
+    }
+
+    let mean_reward = total_r_sum / (n as f64);
+    let mean_cvar = if num_groups > 0 {
+        cvar_sum / (num_groups as f64)
+    } else {
+        0.0
+    };
+    let tail_shortfall = mean_reward - mean_cvar;
+
+    CvarRiskResult {
+        advantages,
+        group_means,
+        group_cvars,
+        group_blended_scores,
+        mean_reward,
+        mean_cvar,
+        tail_shortfall,
+        num_groups,
+        num_samples: n,
+    }
+}
+
+/// Output of closed-form Best-of-N test-time compute scaling and verifier calibration analysis.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TestTimeScalingResult {
+    pub ns: Vec<usize>,
+    pub best_of_n_scores: Vec<f64>,
+    pub oracle_scores: Vec<f64>,
+    pub reranker_lifts: Vec<f64>,
+    pub eligible_counts: Vec<usize>,
+    pub mean_pass_at_1: f64,
+    pub ece: f64,
+    pub brier_score: f64,
+    pub aurc: f64,
+    pub num_tasks: usize,
+    pub num_candidates: usize,
+}
+
+/// Compute exact overflow-free without-replacement Best-of-N expected verified scores,
+/// oracle upper bounds, reranker lifts, Expected Calibration Error (ECE), Brier score,
+/// and selective-abstention Risk-Coverage AURC over ``[T, K]`` score/label grids.
+pub fn compute_test_time_scaling_metrics_internal(
+    candidate_scores: &[f64],
+    verifier_labels: &[f64],
+    ns: &[usize],
+    num_tasks: usize,
+    num_candidates: usize,
+    num_bins: usize,
+) -> TestTimeScalingResult {
+    let n_list: Vec<usize> = ns.to_vec();
+    let num_ns = n_list.len();
+    if num_tasks == 0 || num_candidates == 0 {
+        return TestTimeScalingResult {
+            ns: n_list,
+            best_of_n_scores: vec![0.0; num_ns],
+            oracle_scores: vec![0.0; num_ns],
+            reranker_lifts: vec![0.0; num_ns],
+            eligible_counts: vec![0; num_ns],
+            mean_pass_at_1: 0.0,
+            ece: 0.0,
+            brier_score: 0.0,
+            aurc: 0.0,
+            num_tasks,
+            num_candidates,
+        };
+    }
+
+    let k = num_candidates;
+    let bins = num_bins.max(1);
+
+    let mut log_fact = vec![0.0_f64; k + 1];
+    for j in 1..=k {
+        log_fact[j] = log_fact[j - 1] + (j as f64).ln();
+    }
+
+    // Precompute exact Hockey-Stick weights for each valid budget N
+    let mut weight_tables: Vec<Option<Vec<f64>>> = Vec::with_capacity(num_ns);
+    for &n_val in &n_list {
+        if n_val == 0 || n_val > k {
+            weight_tables.push(None);
+        } else {
+            let log_denom = log_fact[k] - log_fact[n_val] - log_fact[k - n_val];
+            let mut w = vec![0.0_f64; k];
+            for j in (n_val - 1)..k {
+                let log_num = log_fact[j] - log_fact[n_val - 1] - log_fact[j - (n_val - 1)];
+                w[j] = (log_num - log_denom).exp();
+            }
+            weight_tables.push(Some(w));
+        }
+    }
+
+    let eval_task = |t: usize| -> (Vec<f64>, Vec<f64>, f64) {
+        let base = t * k;
+        let mut pairs: Vec<(f64, f64, usize)> = Vec::with_capacity(k);
+        let mut y_only: Vec<f64> = Vec::with_capacity(k);
+        let mut y_sum = 0.0_f64;
+        for c in 0..k {
+            let s = sanitize_f64(*candidate_scores.get(base + c).unwrap_or(&0.0));
+            let y = sanitize_f64(*verifier_labels.get(base + c).unwrap_or(&0.0)).clamp(0.0, 1.0);
+            pairs.push((s, y, c));
+            y_only.push(y);
+            y_sum += y;
+        }
+        pairs.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.2.cmp(&b.2))
+        });
+
+        // Tie-average labels across equal candidate scores
+        let mut y_by_score: Vec<f64> = pairs.iter().map(|p| p.1).collect();
+        let mut lo = 0usize;
+        while lo < k {
+            let mut hi = lo + 1;
+            while hi < k && (pairs[hi].0 - pairs[lo].0).abs() <= 1e-12 {
+                hi += 1;
+            }
+            if hi - lo > 1 {
+                let avg_y: f64 = y_by_score[lo..hi].iter().sum::<f64>() / ((hi - lo) as f64);
+                for v in &mut y_by_score[lo..hi] {
+                    *v = avg_y;
+                }
+            }
+            lo = hi;
+        }
+
+        y_only.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+
+        let mut bon_vals = vec![0.0_f64; num_ns];
+        let mut oracle_vals = vec![0.0_f64; num_ns];
+        for (idx, w_opt) in weight_tables.iter().enumerate() {
+            if let Some(w) = w_opt {
+                let start_j = n_list[idx] - 1;
+                let mut b_acc = 0.0_f64;
+                let mut o_acc = 0.0_f64;
+                for j in start_j..k {
+                    b_acc += w[j] * y_by_score[j];
+                    o_acc += w[j] * y_only[j];
+                }
+                bon_vals[idx] = b_acc;
+                oracle_vals[idx] = o_acc;
+            }
+        }
+        (bon_vals, oracle_vals, y_sum / (k as f64))
+    };
+
+    let task_res: Vec<(Vec<f64>, Vec<f64>, f64)> = if num_tasks >= 32 {
+        (0..num_tasks).into_par_iter().map(eval_task).collect()
+    } else {
+        (0..num_tasks).map(eval_task).collect()
+    };
+
+    let mut bon_sums = vec![0.0_f64; num_ns];
+    let mut oracle_sums = vec![0.0_f64; num_ns];
+    let mut pass1_sum = 0.0_f64;
+    for (bv, ov, p1) in task_res {
+        for idx in 0..num_ns {
+            bon_sums[idx] += bv[idx];
+            oracle_sums[idx] += ov[idx];
+        }
+        pass1_sum += p1;
+    }
+
+    let t_f = num_tasks as f64;
+    let mean_pass_at_1 = pass1_sum / t_f;
+    let mut best_of_n_scores = vec![0.0_f64; num_ns];
+    let mut oracle_scores = vec![0.0_f64; num_ns];
+    let mut reranker_lifts = vec![0.0_f64; num_ns];
+    let mut eligible_counts = vec![0usize; num_ns];
+
+    for idx in 0..num_ns {
+        if weight_tables[idx].is_some() {
+            let b = bon_sums[idx] / t_f;
+            let o = oracle_sums[idx] / t_f;
+            best_of_n_scores[idx] = b;
+            oracle_scores[idx] = o;
+            reranker_lifts[idx] = b - mean_pass_at_1;
+            eligible_counts[idx] = num_tasks;
+        }
+    }
+
+    // Calibration metrics (Brier, ECE) and Selective Risk-Coverage AURC
+    let total_m = num_tasks * k;
+    let m_f = total_m as f64;
+    let mut bin_counts = vec![0usize; bins];
+    let mut bin_p_sum = vec![0.0_f64; bins];
+    let mut bin_y_sum = vec![0.0_f64; bins];
+    let mut brier_sum = 0.0_f64;
+    let mut cal_pairs: Vec<(f64, f64, usize)> = Vec::with_capacity(total_m);
+
+    for i in 0..total_m {
+        let p = sanitize_f64(*candidate_scores.get(i).unwrap_or(&0.0)).clamp(0.0, 1.0);
+        let y = sanitize_f64(*verifier_labels.get(i).unwrap_or(&0.0)).clamp(0.0, 1.0);
+        let diff = p - y;
+        brier_sum += diff * diff;
+        let b_idx = ((p * (bins as f64)).floor() as usize).min(bins - 1);
+        bin_counts[b_idx] += 1;
+        bin_p_sum[b_idx] += p;
+        bin_y_sum[b_idx] += y;
+        cal_pairs.push((p, y, i));
+    }
+
+    let brier_score = brier_sum / m_f;
+    let mut ece = 0.0_f64;
+    for b in 0..bins {
+        let cnt = bin_counts[b];
+        if cnt > 0 {
+            let cf = cnt as f64;
+            let avg_p = bin_p_sum[b] / cf;
+            let avg_y = bin_y_sum[b] / cf;
+            ece += (cf / m_f) * (avg_p - avg_y).abs();
+        }
+    }
+
+    // Descending by score p, tie-averaging y across exact equal p values
+    cal_pairs.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let mut y_desc: Vec<f64> = cal_pairs.iter().map(|x| x.1).collect();
+    let mut lo = 0usize;
+    while lo < total_m {
+        let mut hi = lo + 1;
+        while hi < total_m && (cal_pairs[hi].0 - cal_pairs[lo].0).abs() <= 1e-12 {
+            hi += 1;
+        }
+        if hi - lo > 1 {
+            let avg_y: f64 = y_desc[lo..hi].iter().sum::<f64>() / ((hi - lo) as f64);
+            for v in &mut y_desc[lo..hi] {
+                *v = avg_y;
+            }
+        }
+        lo = hi;
+    }
+
+    let mut cum_err = 0.0_f64;
+    let mut risk_sum = 0.0_f64;
+    for (idx, &y_val) in y_desc.iter().enumerate() {
+        cum_err += 1.0 - y_val;
+        risk_sum += cum_err / ((idx + 1) as f64);
+    }
+    let aurc = risk_sum / m_f;
+
+    TestTimeScalingResult {
+        ns: n_list,
+        best_of_n_scores,
+        oracle_scores,
+        reranker_lifts,
+        eligible_counts,
+        mean_pass_at_1,
+        ece,
+        brier_score,
+        aurc,
+        num_tasks,
+        num_candidates,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2111,5 +2560,49 @@ mod tests {
         assert!((res.pareto_fraction - 0.75).abs() < 1e-12);
         assert_eq!(res.crowding_distances[3], 0.0);
         assert!(res.crowding_distances[2] > 0.0);
+    }
+
+    #[test]
+    fn test_cvar_risk_advantages_tail_safety_and_dr_grpo_limit() {
+        // Group 0 (risky policy): [1.0, 1.0, 1.0, -1.0] -> mean=0.50, CVaR_0.25=-1.0
+        // Group 1 (tail-safe policy): [0.45, 0.45, 0.45, 0.45] -> mean=0.45, CVaR_0.25=0.45
+        let rewards = vec![1.0, 1.0, 1.0, -1.0, 0.45, 0.45, 0.45, 0.45];
+        let gs = vec![4, 4];
+
+        // Risk-neutral (beta=0.0) matches Dr. GRPO exactly and prefers risky group mean (0.50 > 0.45)
+        let neutral = compute_cvar_risk_advantages_internal(&rewards, &gs, 0.25, 0.0, false);
+        assert!((neutral.group_blended_scores[0] - 0.50).abs() < 1e-12);
+        assert!((neutral.group_blended_scores[1] - 0.45).abs() < 1e-12);
+        assert!((neutral.advantages[3] - (-1.50)).abs() < 1e-12);
+
+        // Risk-sensitive (beta=0.5) flips blended preference to tail-safe group (0.45 > -0.25)
+        let risk = compute_cvar_risk_advantages_internal(&rewards, &gs, 0.25, 0.5, false);
+        assert!((risk.group_cvars[0] - (-1.0)).abs() < 1e-12);
+        assert!((risk.group_cvars[1] - 0.45).abs() < 1e-12);
+        assert!(risk.group_blended_scores[1] > risk.group_blended_scores[0]);
+        // Exact zero-sum baseline in every group
+        let sum0: f64 = risk.advantages[0..4].iter().sum();
+        let sum1: f64 = risk.advantages[4..8].iter().sum();
+        assert!(sum0.abs() < 1e-12);
+        assert!(sum1.abs() < 1e-12);
+        // Catastrophic failure receives stronger negative advantage than risk-neutral
+        assert!(risk.advantages[3] < neutral.advantages[3]);
+    }
+
+    #[test]
+    fn test_test_time_scaling_metrics_best_of_n_and_calibration() {
+        // 2 tasks x 4 candidates; scores perfectly rank correct candidates above incorrect ones
+        let scores = vec![0.1, 0.2, 0.85, 0.95, 0.15, 0.25, 0.80, 0.90];
+        let labels = vec![0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0];
+        let res = compute_test_time_scaling_metrics_internal(&scores, &labels, &[1, 2, 4], 2, 4, 5);
+        assert!((res.mean_pass_at_1 - 0.50).abs() < 1e-12);
+        assert!((res.best_of_n_scores[0] - 0.50).abs() < 1e-12);
+        // Best-of-2 with 2 good out of 4: P(at least 1 good) = 1 - C(2,2)/C(4,2) = 5/6
+        assert!((res.best_of_n_scores[1] - (5.0 / 6.0)).abs() < 1e-12);
+        assert!((res.best_of_n_scores[2] - 1.0).abs() < 1e-12);
+        assert!((res.best_of_n_scores[2] - res.oracle_scores[2]).abs() < 1e-12);
+        assert!(res.reranker_lifts[2] > 0.49);
+        assert!(res.brier_score < 0.05);
+        assert!(res.aurc < 0.25);
     }
 }

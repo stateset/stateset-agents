@@ -525,6 +525,8 @@ class FrontierRLRoundSummary:
     constraint_feasible_fraction: float = 1.0
     max_dual_lambda: float = 0.0
     dual_lambdas: dict[str, float] = field(default_factory=dict)
+    cvar_tail_reward: float = 0.0
+    adaptive_kl_coef: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1739,6 +1741,11 @@ class FrontierRLRunner:
         entropy_floor: float = 0.08,
         entropy_ceiling: float = 2.5,
         constraint_specs: Sequence[Any] | None = None,
+        cvar_alpha: float = 0.25,
+        cvar_risk_weight: float = 0.0,
+        adaptive_kl_target: float | None = None,
+        adaptive_kl_min: float = 1e-4,
+        adaptive_kl_max: float = 1.0,
     ) -> FrontierRLResult:
         """Execute multi-round rank-64 RL over StateSet Client Matter Sandboxes."""
         if rounds < 1:
@@ -1915,6 +1922,25 @@ class FrontierRLRunner:
                 for s in constraint_specs
             ]
             constraint_controller = ConstrainedObjectiveController(resolved_specs)
+        kl_controller = None
+        if adaptive_kl_target is not None:
+            from stateset_agents.training.risk_and_tts import AdaptiveKLController
+
+            kl_controller = AdaptiveKLController(
+                init_kl_coef=(
+                    float(self.config.kl_coef)
+                    if float(self.config.kl_coef) > 0.0
+                    else 0.05
+                ),
+                target_kl=float(adaptive_kl_target),
+                min_kl_coef=float(adaptive_kl_min),
+                max_kl_coef=float(adaptive_kl_max),
+            )
+        cvar_enabled = float(cvar_risk_weight) > 0.0
+        if cvar_enabled:
+            from stateset_agents.training.risk_and_tts import CVaRConfig
+
+            CVaRConfig(alpha=float(cvar_alpha), risk_weight=float(cvar_risk_weight))
         curriculum = None
         task_registry: dict[str, ClientMatterTask] = {
             t.matter_id: t for t in active_tasks
@@ -1966,6 +1992,7 @@ class FrontierRLRunner:
             round_overlong_penalties: list[float] = []
             round_entropies: list[float] = []
             round_feasible_fracs: list[float] = []
+            round_cvar_tails: list[float] = []
             entropy_severity = {
                 "HEALTHY": 0,
                 "CLIP_SATURATED": 1,
@@ -2182,6 +2209,25 @@ class FrontierRLRunner:
                     credit_gamma=float(credit_gamma),
                 )
                 round_anchor_groups += grp_anchors
+                if cvar_enabled:
+                    from stateset_agents.training.risk_and_tts import (
+                        compute_cvar_advantages,
+                    )
+
+                    cvar_res = compute_cvar_advantages(
+                        group_rewards,
+                        [len(group_rewards)],
+                        alpha=float(cvar_alpha),
+                        risk_weight=float(cvar_risk_weight),
+                        normalize_std=(
+                            self.config.objective not in {"dr_cispo", "dr_grpo"}
+                        ),
+                    )
+                    round_cvar_tails.append(float(cvar_res.mean_cvar))
+                    if token_adv_2d is None:
+                        advantages = list(cvar_res.advantages)
+                        if any(abs(a) >= 1e-8 for a in advantages):
+                            has_signal = True
                 if resolved_credit_mode != "none":
                     round_shared_fracs.append(grp_shared_frac)
                 group_opd_active = float(opd_coef) > 0.0 and (
@@ -2303,6 +2349,9 @@ class FrontierRLRunner:
 
             n_ep = max(len(round_rewards), 1)
             n_opt = max(len(losses), 1)
+            round_kl_k3 = sum(kl_k3s) / len(kl_k3s) if kl_k3s else 0.0
+            if kl_controller is not None:
+                kl_controller.update(round_kl_k3)
             round_ckpt_path: str | None = None
             synced_adapter_name: str | None = None
             summary = FrontierRLRoundSummary(
@@ -2325,7 +2374,7 @@ class FrontierRLRunner:
                 kernel_backend=kernel_backend,
                 dropped_stale_samples=dropped_stale,
                 ess_ratio=sum(ess_ratios) / len(ess_ratios) if ess_ratios else 1.0,
-                kl_k3=sum(kl_k3s) / len(kl_k3s) if kl_k3s else 0.0,
+                kl_k3=round_kl_k3,
                 health_action=worst_health_action,
                 health_reasons=round_health_reasons,
                 skipped_unhealthy_steps=skipped_unhealthy,
@@ -2387,6 +2436,16 @@ class FrontierRLRunner:
                     {k: round(v, 6) for k, v in constraint_controller.lambdas.items()}
                     if constraint_controller is not None
                     else {}
+                ),
+                cvar_tail_reward=(
+                    round(sum(round_cvar_tails) / len(round_cvar_tails), 6)
+                    if round_cvar_tails
+                    else 0.0
+                ),
+                adaptive_kl_coef=(
+                    round(kl_controller.kl_coef, 6)
+                    if kl_controller is not None
+                    else round(float(self.config.kl_coef), 6)
                 ),
             )
             round_summaries.append(summary)

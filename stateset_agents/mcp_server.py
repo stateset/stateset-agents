@@ -1704,6 +1704,7 @@ def studio_rl_benchmark(
     include_sdpo_branching_proof: bool = True,
     include_dynamic_replay_proof: bool = True,
     include_constrained_pareto_proof: bool = True,
+    include_risk_tts_proof: bool = True,
 ) -> dict[str, Any]:
     """Run a controlled multi-algorithm RL benchmark scorecard (dr_cispo vs gspo vs dapo vs grpo)."""
     rt = None
@@ -1737,6 +1738,7 @@ def studio_rl_benchmark(
             include_sdpo_branching_proof=bool(include_sdpo_branching_proof),
             include_dynamic_replay_proof=bool(include_dynamic_replay_proof),
             include_constrained_pareto_proof=bool(include_constrained_pareto_proof),
+            include_risk_tts_proof=bool(include_risk_tts_proof),
         )
         scorecard = run_rl_benchmark(cfg)
         payload = scorecard.to_dict()
@@ -2074,6 +2076,64 @@ def studio_pareto_frontier(
             [str(k) for k in objective_keys],
             weights=w,
             id_key=str(id_key or "id"),
+        )
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
+def studio_cvar_advantages(
+    rewards: list[float],
+    group_sizes: list[int] | None = None,
+    alpha: float = 0.25,
+    risk_weight: float = 0.5,
+    normalize_std: bool = False,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Compute grouped CVaR tail-risk-sensitive zero-sum advantages via Rust v0.8.0."""
+    rt = None
+    try:
+        from stateset_agents.training.risk_and_tts import compute_cvar_advantages
+
+        rt = _get_mcp_studio_runtime(workspace)
+        if not isinstance(rewards, list) or not rewards:
+            raise ValueError("rewards must be a non-empty list of numbers")
+        gs = [int(x) for x in group_sizes] if isinstance(group_sizes, list) else None
+        return compute_cvar_advantages(
+            [float(r) for r in rewards],
+            gs,
+            alpha=float(alpha),
+            risk_weight=float(risk_weight),
+            normalize_std=bool(normalize_std),
+        ).to_dict()
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
+def studio_test_time_scaling(
+    candidate_scores: list[list[float]] | list[float],
+    verifier_labels: list[list[float]] | list[float],
+    ns: list[int] | None = None,
+    num_bins: int = 10,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Evaluate exact Best-of-N test-time compute scaling & ECE/Brier/AURC calibration via Rust v0.8.0."""
+    rt = None
+    try:
+        from stateset_agents.training.risk_and_tts import evaluate_test_time_scaling
+
+        rt = _get_mcp_studio_runtime(workspace)
+        if not isinstance(candidate_scores, list) or not isinstance(
+            verifier_labels, list
+        ):
+            raise ValueError(
+                "candidate_scores and verifier_labels must be non-empty arrays"
+            )
+        n_list = [int(v) for v in ns] if isinstance(ns, list) and ns else [1, 2, 4, 8]
+        return evaluate_test_time_scaling(
+            candidate_scores,  # type: ignore[arg-type]
+            verifier_labels,  # type: ignore[arg-type]
+            ns=n_list,
+            num_bins=int(num_bins),
         )
     except Exception as exc:
         return _studio_err(exc, rt)
@@ -2432,6 +2492,8 @@ def create_server(*, workspace: str | Path | None = None) -> Any:
     mcp.tool(annotations=ro)(studio_entropy_health)
     mcp.tool(annotations=ro)(studio_constrained_step)
     mcp.tool(annotations=ro)(studio_pareto_frontier)
+    mcp.tool(annotations=ro)(studio_cvar_advantages)
+    mcp.tool(annotations=ro)(studio_test_time_scaling)
 
     # Live MCP Resources (8)
     mcp.resource(

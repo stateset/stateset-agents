@@ -53,6 +53,7 @@ void client.studio.runRlBenchmark({
   group_size: 4,
   include_turn_credit_ablation: true,
   include_constrained_pareto_proof: true,
+  include_risk_tts_proof: true,
 });
 void client.studio.auditTurnCredit({
   episodes: [
@@ -119,6 +120,18 @@ void client.studio.rankParetoFrontier({
   ],
   objective_keys: ["reward", "safety"],
   weights: [0.5, 0.5],
+});
+void client.studio.computeCvarAdvantages({
+  rewards: [1.0, 1.0, 1.0, -1.0],
+  group_sizes: [4],
+  alpha: 0.25,
+  risk_weight: 0.5,
+});
+void client.studio.evaluateTestTimeScaling({
+  candidate_scores: [[0.1, 0.2, 0.85, 0.95]],
+  verifier_labels: [[0.0, 0.0, 1.0, 1.0]],
+  ns: [1, 2, 4],
+  num_bins: 5,
 });
 void client.mcp.listTools();
 void client.mcp.callTool("studio_list_models", {});

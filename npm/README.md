@@ -62,10 +62,11 @@ const pool = await studio.studio.runSandboxPool({
 // Compile production traces into binary rubrics + canary separation proofs
 const compiled = await studio.studio.compileSandbox({ demo: true });
 
-// Benchmark Rust stateset_rl_core v0.7.0 kernels (16 kernels), assess Kish ESS/KL rollout health,
-// run Primal-Dual Lagrangian SLA steps & Pareto frontier selection, shape DAPO overlong rewards,
-// run entropy-collapse watchdog, audit multi-turn GiGPO & TreeRPO credit, compute pass@k / pass^k,
-// select entropy fork points, preview OPD & compare RL objectives
+// Benchmark Rust stateset_rl_core v0.8.0 kernels (18 kernels), assess Kish ESS/KL rollout health,
+// run CVaR tail-safe advantages & Best-of-N test-time scaling + calibration, Primal-Dual Lagrangian
+// SLA steps & Pareto frontier selection, shape DAPO overlong rewards, run entropy-collapse watchdog,
+// audit multi-turn GiGPO & TreeRPO credit, compute pass@k / pass^k, select entropy fork points,
+// preview OPD & compare RL objectives
 const rustBench = await studio.studio.rustBench({ repeats: 2 });
 const health = await studio.studio.assessRolloutHealth({
   logp_cur: [[-1.05, -0.82, -1.21, -0.94]],
@@ -128,6 +129,17 @@ const pareto = await studio.studio.rankParetoFrontier({
   ],
   objective_keys: ["reward", "safety"],
 });
+const cvar = await studio.studio.computeCvarAdvantages({
+  rewards: [1.0, 1.0, 1.0, -1.0, 0.45, 0.45, 0.45, 0.45],
+  group_sizes: [4, 4],
+  alpha: 0.25,
+  risk_weight: 0.5,
+});
+const tts = await studio.studio.evaluateTestTimeScaling({
+  candidate_scores: [[0.1, 0.2, 0.85, 0.95]],
+  verifier_labels: [[0.0, 0.0, 1.0, 1.0]],
+  ns: [1, 2, 4],
+});
 const scorecard = await studio.studio.runRlBenchmark({
   objectives: ["dr_cispo", "gspo", "dapo", "grpo"],
   rounds: 2,
@@ -137,6 +149,7 @@ const scorecard = await studio.studio.runRlBenchmark({
   include_sdpo_branching_proof: true,
   include_dynamic_replay_proof: true,
   include_constrained_pareto_proof: true,
+  include_risk_tts_proof: true,
 });
 
 // Inspect RL telemetry, query SQLite WAL ledger, and send live Pause/Rollback controls
@@ -151,7 +164,7 @@ const calibration = await studio.studio.auditRewardCalibration();
 
 ## Streamable HTTP MCP Client
 
-Invoke any of StateSet's 45 canonical annotated Weight Studio MCP tools and 8 live `stateset://studio/*` resources over HTTP JSON-RPC via `stateset.mcp`:
+Invoke any of StateSet's 47 canonical annotated Weight Studio MCP tools and 8 live `stateset://studio/*` resources over HTTP JSON-RPC via `stateset.mcp`:
 
 ```js
 await studio.mcp.initialize();

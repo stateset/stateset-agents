@@ -291,8 +291,20 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
     objective_keys: ["reward", "safety"],
     weights: [0.5, 0.5],
   });
+  await client.studio.computeCvarAdvantages({
+    rewards: [1.0, 1.0, 1.0, -1.0],
+    group_sizes: [4],
+    alpha: 0.25,
+    risk_weight: 0.5,
+  });
+  await client.studio.evaluateTestTimeScaling({
+    candidate_scores: [[0.1, 0.2, 0.85, 0.95]],
+    verifier_labels: [[0.0, 0.0, 1.0, 1.0]],
+    ns: [1, 2, 4],
+    num_bins: 5,
+  });
 
-  assert.equal(calls.length, 22);
+  assert.equal(calls.length, 24);
   assert.equal(
     calls[0].url,
     "http://127.0.0.1:8765/api/weight-studio/rl/telemetry?limit=25&run_name=gspo-1",
@@ -348,4 +360,10 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
   assert.equal(calls[21].url, "http://127.0.0.1:8765/api/weight-studio/rl/pareto-frontier");
   assert.equal(calls[21].method, "POST");
   assert.deepEqual(calls[21].body.objective_keys, ["reward", "safety"]);
+  assert.equal(calls[22].url, "http://127.0.0.1:8765/api/weight-studio/rl/cvar-advantages");
+  assert.equal(calls[22].method, "POST");
+  assert.equal(calls[22].body.alpha, 0.25);
+  assert.equal(calls[23].url, "http://127.0.0.1:8765/api/weight-studio/rl/test-time-scaling");
+  assert.equal(calls[23].method, "POST");
+  assert.deepEqual(calls[23].body.ns, [1, 2, 4]);
 });

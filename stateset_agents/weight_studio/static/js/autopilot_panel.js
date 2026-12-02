@@ -734,6 +734,21 @@ export function initAutopilotAndMcpPanel({
         `(${cp.pareto_best_id ?? '-'}) · drift=${cp.hacking_drift_verdict ?? '-'}`;
       bodyEl.appendChild(cpCard);
     }
+
+    if (sc.risk_tts_proof) {
+      const rt = sc.risk_tts_proof;
+      const rtCard = document.createElement('div');
+      rtCard.style.cssText =
+        'padding:5px 6px;border-radius:5px;background:rgba(20,184,166,0.16);margin-top:4px;font-size:10px;';
+      rtCard.className = 'mono';
+      const rtBadge = rt.proof_passed ? '🎯 CVaR+BoN PASS' : '⚠️ CVaR+BoN CHECK';
+      rtCard.textContent =
+        `${rtBadge} · CVaR safe=${Number(rt.cvar_safe_blended ?? 0).toFixed(2)} vs ` +
+        `risky=${Number(rt.cvar_risky_blended ?? 0).toFixed(2)} · ` +
+        `BoN@8=${Number(rt.best_of_8_score ?? 0).toFixed(2)} (+${Number(rt.best_of_8_lift ?? 0).toFixed(2)}) · ` +
+        `ECE=${Number(rt.calibrated_ece ?? 0).toFixed(3)}`;
+      bodyEl.appendChild(rtCard);
+    }
   };
 
   const loadRlBenchmark = async () => {
