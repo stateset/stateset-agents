@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-01 — GiGPO Step-Level Credit, On-Policy Reverse-KL Distillation (OPD), TreeRPO, Rust Core v0.4.0 (10 Kernels) & Adaptive Curriculum
+
+### Added
+
+- **GiGPO Multi-Turn Step-Level Credit Assignment & Adaptive Frontier Curriculum** (`stateset_agents/training/turn_credit.py`, `stateset_agents/core/client_matter_sandbox.py`, `stateset_agents/training/frontier_rl.py`, `stateset_agents/cli_frontier.py`):
+  - Added order-invariant 64-bit `ClientMatterSandbox.state_fingerprint()` evidentiary milestone hashing and bounded anti-farming `score_tool_step(...)` process rewards.
+  - Wired keyword-only `turn_credit_mode` (`none` | `prm_discounted` | `gigpo` | `hybrid`) and 2D `[B, T-1]` token-level advantage masking into `FrontierRLRunner._rl_step` and `train_client_matters`, guaranteeing exact `0.0` credit on prompt/observation tokens and rescuing constant-terminal-reward rollout groups via shared-anchor micro step signals.
+  - Wired `use_adaptive_curriculum=True` (`AdaptiveDifficultyCurriculum`) into `FrontierRLRunner` to prioritize `20%–80%` frontier-band tasks and automatically synthesize harder self-play `ClientMatterTask` variants on mastery, plus `--turn-credit-mode`, `--step-credit-weight`, and `--adaptive-curriculum` CLI flags on `stateset-agents frontier-rl`.
+- **On-Policy Reverse-KL Policy Distillation (`OPD` + Hybrid Verifiable RL/OPD) & `TreeRPO` Branching Credit** (`stateset_agents/training/on_policy_distill.py`, `stateset_agents/training/frontier_rl.py`, `stateset_agents/cli_frontier.py`):
+  - Added zero-eager-`torch` `OPDConfig`, chunked memory-efficient local teacher scoring (`compute_teacher_logprobs_local`), SSRF-guarded vLLM/OpenAI echo-logprob remote frontier teacher scoring (`create_openai_teacher_logprob_fn`), `compute_hybrid_opd_advantages`, and `TreeRolloutNode` / `compute_tree_rpo_credits`.
+  - Wired `opd_coef`, `opd_rl_coef`, `opd_adv_clip`, `teacher_model`, and `FrontierRolloutSample.teacher_logprobs` into `FrontierRLRunner` and `stateset-agents frontier-rl --opd-coef`, breaking constant-zero sparse-reward plateaus without SFT exposure bias.
+- **Rust Core `stateset_rl_core` v0.4.0 — 10 Rayon-Parallel Native Kernels** (`rust_core/`, `stateset_agents/core/rust_accelerator.py`):
+  - Added `compute_gigpo_step_advantages` (up to **17.56x**, `6.66e-16` err), `batch_expand_turn_advantages` (up to **15.59x**, `0.00e+00` err), `compute_opd_reverse_kl_advantages` (**3.51x**, `2.33e-15` err), and `compute_tree_branch_advantages` (**21.10x** on a 1,365-node balanced rollout tree, `1.11e-16` err; fail-closed cycle rejection & exact zero-sum sibling baselines across Dr. GRPO / GRPO / RLOO) — **29/29** native Cargo tests passing and all **10** kernels benchmarked in `stateset-agents rl --rust-bench`.
+- **5-Section Tamper-Evident `benchmark-rl` Scorecard** (`stateset_agents/evaluation/rl_benchmark.py`, `benchmark_results/controlled_frontier_rl/v1_3_gigpo_scorecard/`):
+  - Added deterministic Section 3 (`TurnCreditAblationResult`: GiGPO **100%** step-credit accuracy vs. scalar **0%**, `0.0` prompt leakage) and Section 4 (`OPDDistillationProofResult`: **+96.9%** reverse-KL reduction `0.6807 -> 0.0209` in 4 steps on an all-zero sparse-reward plateau vs. `0` steps stalled for outcome-only RL).
+- **3D Weight Studio Live RL Cockpit v1.3, 46 Stdio / 39 HTTP MCP Tools & `@stateset/agents@1.3.0` Parity** (`stateset_agents/weight_studio/{router,mcp_bridge}.py`, `static/js/autopilot_panel.js`, `stateset_agents/mcp_server.py`, `npm/`):
+  - Added `POST /api/weight-studio/rl/turn-credit`, `POST /api/weight-studio/rl/opd-preview`, `POST /api/weight-studio/rl/tree-credit`, Live Cockpit GiGPO & OPD proof badges, read-only `studio_turn_credit_audit`, `studio_opd_preview`, and `studio_tree_credit_audit` across HTTP MCP (**39** canonical tools) & Stdio MCP (**46** annotated tools), and typed `auditTurnCredit`, `previewOpdDistillation`, and `auditTreeCredit` methods in `@stateset/agents@1.3.0`.
+  - Locked strict `mypy` allowlist coverage at **427/427** packaged Python modules (`ALLOWLIST_FLOOR = 427`).
+
 ## [1.2.0] - 2026-12-01 — Rust Core v0.3.0 KL/ESS Rollout Health Guard, Multi-Algorithm RL Benchmark Harness, Live Cockpit v1.2 & 77% Coverage Hardening
 
 ### Added
