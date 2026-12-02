@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-02 — CVaR Tail-Safe RL, Adaptive KL Trust-Region Control, Best-of-N Test-Time Scaling & Rust Core v0.8.0 (18 Kernels)
+
+### Added
+
+- **Risk-Sensitive CVaR Tail-Safe RL, Adaptive KL Trust-Region Control & Best-of-N Test-Time Scaling** (`stateset_agents/training/risk_and_tts.py`, `stateset_agents/training/frontier_rl.py`, `stateset_agents/cli_frontier.py`):
+  - Added zero-eager-`torch` `CVaRConfig`, `CVaRResult`, `compute_cvar_advantages` (Rockafellar-Uryasev lower-$\alpha$ tail CVaR blended advantages with exact zero-sum Dr. GRPO baseline), `AdaptiveKLController` (bounded multiplicative trust-region KL controller with `HOLD` / `INCREASE_KL_PENALTY` / `RELAX_KL_PENALTY` actions), `evaluate_test_time_scaling`, and `select_best_of_n_candidate` (`best_of_n` & reward-weighted majority voting).
+  - Wired per-round `cvar_tail_reward` and `adaptive_kl_coef` telemetry on `FrontierRLRoundSummary`, keyword-only `cvar_alpha`, `cvar_risk_weight`, `adaptive_kl_target`, `adaptive_kl_min`, and `adaptive_kl_max` in `FrontierRLRunner.train_client_matters`, and `--cvar-alpha`, `--cvar-risk-weight`, `--adaptive-kl-target`, and `--risk-tts-proof` CLI flags.
+- **Rust Core `stateset_rl_core` v0.8.0 — 18 Rayon-Parallel Native Kernels** (`rust_core/`, `stateset_agents/core/rust_accelerator.py`):
+  - Added zero-copy `compute_cvar_risk_advantages` (**16.98x** vs. NumPy fallback, `6.66e-16` max abs error) and `compute_test_time_scaling_metrics` (**18.41x** vs. NumPy fallback, `1.11e-16` max abs error; overflow-free closed-form without-replacement Best-of-$N$, oracle upper bounds, reranker lift, Expected Calibration Error ECE, Brier score, and selective Risk-Coverage AURC) — **37/37** native Cargo tests passing and all **18** kernels benchmarked in `stateset-agents rl --rust-bench`.
+- **9-Section Tamper-Evident `benchmark-rl` Scorecard** (`stateset_agents/evaluation/rl_benchmark.py`, `stateset_agents/cli_frontier.py`, `benchmark_results/controlled_frontier_rl/v1_7_risk_tts_scorecard/`):
+  - Added deterministic Section 8 (`RiskTTSProofResult`, `--risk-tts-proof`): CVaR tail-safe RL (`α=0.25, β=0.50`) flips preference from a high-mean/catastrophic-tail policy (`0.50` mean / `-0.25` CVaR-blended) to a tail-safe reliable policy (`+0.45`, Param Δ L2 `0.849629`), adapts `kl_coef` (`0.050 -> 0.100 -> 0.050`), lifts Best-of-8 test-time compute (`0.344 -> 1.000`, **+0.656** lift), and separates calibrated (`ECE = 0.167`, `Brier = 0.037`, `AURC = 0.299`) vs. overconfident-miscalibrated (`ECE = 0.606`) verifiers.
+- **3D Weight Studio Live RL Cockpit v1.7, 54 Stdio / 47 HTTP MCP Tools & `@stateset/agents@1.7.0` Parity** (`stateset_agents/weight_studio/{router,mcp_bridge}.py`, `static/js/autopilot_panel.js`, `stateset_agents/mcp_server.py`, `npm/`):
+  - Added `POST /api/weight-studio/rl/cvar-advantages`, `POST /api/weight-studio/rl/test-time-scaling`, Live Cockpit v1.7 CVaR+BoN proof badge card, read-only `studio_cvar_advantages` and `studio_test_time_scaling` across HTTP MCP (**47** canonical tools) & Stdio MCP (**54** annotated tools), and typed `computeCvarAdvantages` / `evaluateTestTimeScaling` methods plus `include_risk_tts_proof` support in `@stateset/agents@1.7.0`.
+  - Ratcheted strict `mypy` allowlist coverage to **430/430** packaged Python modules (`ALLOWLIST_FLOOR = 430`).
+
 ## [1.6.0] - 2026-12-02 — Primal-Dual Lagrangian Constrained RL, Multi-Objective Pareto Selection, Goodhart Drift & Rust Core v0.7.0 (16 Kernels)
 
 ### Added

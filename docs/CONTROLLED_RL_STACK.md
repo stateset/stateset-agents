@@ -6,7 +6,7 @@ This guide documents the complete fine-tuning & controlled closed-universe legal
 - **Optimization:** Rank-64 LoRA + **`dr_cispo`** (`CISPO` per-token clipped importance weights + `Dr. GRPO` unscaled group-mean advantage & constant-length token-sum loss normalization) in [objectives.py](../stateset_agents/training/objectives.py), [chunked_rl_loss.py](../stateset_agents/training/chunked_rl_loss.py), and [river_rl.py](../stateset_agents/remote/river_rl.py)
 - **5-Model Frontier Fine-Tuning (SFT + RL):** [frontier_rl.py](../stateset_agents/training/frontier_rl.py), [frontier_models.py](../stateset_agents/core/frontier_models.py), [muse_spark.py](../stateset_agents/training/muse_spark.py), [nemotron_vl.py](../stateset_agents/training/nemotron_vl.py), [tinker.py](../stateset_agents/remote/tinker.py), and [tinker_rl.py](../stateset_agents/remote/tinker_rl.py)
 - **Production Trace-to-Sandbox Compiler:** [trace_sandbox_compiler.py](../stateset_agents/core/trace_sandbox_compiler.py) (CLI, REST, stdio MCP, Streamable HTTP MCP, and `@stateset/agents` TypeScript SDK parity)
-- **Native Rust Accelerator (`stateset_rl_core` v0.7.0):** [rust_accelerator.py](../stateset_agents/core/rust_accelerator.py) and [rust_core/](../rust_core/) (16 Rayon-parallel kernels: Dr. GRPO, CISPO, hierarchical binary rubric scoring, VAPO GAE, Schulman k1/k2/k3 KL, Kish ESS ratio stats, GiGPO step-level credit, multi-turn token advantage expansion, OPD reverse-KL distillation, TreeRPO branching credit, entropy-guided fork-point selection, unbiased `pass@k` / τ-bench `pass^k`, DAPO soft overlong shaping, token-entropy collapse + clip-asymmetry diagnostics, Primal-Dual Lagrangian constrained rewards, and multi-objective Pareto frontier ranks + NSGA-II crowding distances)
+- **Native Rust Accelerator (`stateset_rl_core` v0.8.0):** [rust_accelerator.py](../stateset_agents/core/rust_accelerator.py) and [rust_core/](../rust_core/) (18 Rayon-parallel kernels: Dr. GRPO, CISPO, hierarchical binary rubric scoring, VAPO GAE, Schulman k1/k2/k3 KL, Kish ESS ratio stats, GiGPO step-level credit, multi-turn token advantage expansion, OPD reverse-KL distillation, TreeRPO branching credit, entropy-guided fork-point selection, unbiased `pass@k` / τ-bench `pass^k`, DAPO soft overlong shaping, token-entropy collapse + clip-asymmetry diagnostics, Primal-Dual Lagrangian constrained rewards, multi-objective Pareto frontier ranks + NSGA-II crowding distances, CVaR tail-risk advantages, and Best-of-N test-time scaling + ECE/Brier/AURC calibration)
 - **Controlled Study, Sweep & Appendix:** [controlled_study.py](../stateset_agents/training/controlled_study.py)
 - **Local Verification Evidence Pack:** [benchmark_results/controlled_frontier_rl/README.md](../benchmark_results/controlled_frontier_rl/README.md)
 
@@ -121,9 +121,9 @@ Convert real production OpenAI-chat or normalized agent logs into deterministic 
   - Stdio & Streamable HTTP MCP: `studio_compile_sandbox`
   - TypeScript SDK (`@stateset/agents`): `await client.studio.compileSandbox({ traces, output_subdir })`
 
-## 7. Native Rust Accelerator (`stateset_rl_core` v0.7.0)
+## 7. Native Rust Accelerator (`stateset_rl_core` v0.8.0)
 
-Build or install the optional `abi3-py310` PyO3 extension (`pip install "stateset-agents[rust]"` or `cd rust_core && maturin build --release`) for Rayon-parallel execution of all 16 kernels:
+Build or install the optional `abi3-py310` PyO3 extension (`pip install "stateset-agents[rust]"` or `cd rust_core && maturin build --release`) for Rayon-parallel execution of all 18 kernels:
 
 - `compute_dr_grpo_advantages` (unscaled group-mean centering)
 - `compute_cispo_surrogate` and `compute_dr_cispo_batch_loss` (detached upper-capped IS weights + constant-length normalization)
@@ -134,6 +134,7 @@ Build or install the optional `abi3-py310` PyO3 extension (`pip install "statese
 - `compute_opd_reverse_kl_advantages` and `compute_tree_branch_advantages` (OPD/SDPO reverse-KL & TreeRPO zero-sum sibling baselines)
 - `select_entropy_fork_points` (peak-uncertainty fork selection & KV-prefix reuse) and `compute_pass_at_k_batch` (unbiased `pass@k` & τ-bench `pass^k`)
 - `compute_dapo_overlong_shaping` (zero-copy DAPO soft overlong punishment) and `compute_entropy_health_stats` (token-entropy collapse & asymmetric clip-higher watchdog)
-- `compute_lagrangian_constrained_rewards` (22.4x zero-copy Primal-Dual Lagrangian SLA reward shaping + projected dual ascent) and `compute_pareto_frontier_ranks` (63.1x exact multi-objective Pareto dominance & NSGA-II crowding distances)
+- `compute_lagrangian_constrained_rewards` (zero-copy Primal-Dual Lagrangian SLA reward shaping + projected dual ascent) and `compute_pareto_frontier_ranks` (exact multi-objective Pareto dominance & NSGA-II crowding distances)
+- `compute_cvar_risk_advantages` (17.0x zero-copy Rockafellar-Uryasev lower-tail CVaR advantages with exact zero-sum baseline) and `compute_test_time_scaling_metrics` (18.4x exact without-replacement Best-of-N scaling, oracle bounds, ECE, Brier & selective Risk-Coverage AURC)
 
 All functions automatically fall back to bit-exact NumPy/Python implementations when the Rust wheel is not installed.

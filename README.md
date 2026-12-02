@@ -146,7 +146,7 @@ and retained evidence lives in the [proof ledger](docs/PROOFS.md).
   CoreWeave, and Nebius reports now carry the exact clean harness commit and
   framework version. Historical schema-v1 or unrelated fresh canaries cannot
   satisfy the A+ gate.
-- **Current Python release:** `stateset-agents==1.6.0`, published from the
+- **Current Python release:** `stateset-agents==1.7.0`, published from the
   annotated release tag with build attestation and an isolated wheel smoke test.
 - **Node client:** the typed, zero-runtime-dependency `@stateset/agents`
   package is tested and release-wired in [`npm/`](npm/). Its first registry
@@ -402,7 +402,14 @@ coverage, live hardware attempts, and successful inference by provider.
 
 ## What's new
 
-**v1.6.0 (latest release; publication triggered by tag):**
+**v1.7.0 (latest release; publication triggered by tag):**
+
+- **Risk-Sensitive CVaR Tail-Safe RL, Adaptive KL Trust-Region Control & Best-of-N Test-Time Scaling:** zero-eager-`torch` `stateset_agents/training/risk_and_tts.py` (`CVaRConfig`, `compute_cvar_advantages`, `AdaptiveKLController`, `evaluate_test_time_scaling`, `select_best_of_n_candidate`) wired into `FrontierRLRunner` (`cvar_alpha`, `cvar_risk_weight`, `adaptive_kl_target`, per-round `cvar_tail_reward` / `adaptive_kl_coef`) and `stateset-agents frontier-rl` (`--cvar-alpha`, `--cvar-risk-weight`, `--adaptive-kl-target`).
+- **Rust Core `stateset_rl_core` v0.8.0 (18 Rayon-Parallel Native Kernels):** zero-copy `compute_cvar_risk_advantages` (**16.98x** vs. NumPy, `6.66e-16` err) and `compute_test_time_scaling_metrics` (**18.41x** vs. NumPy, `1.11e-16` err; closed-form without-replacement Best-of-N, oracle bounds, ECE, Brier, AURC) with bit-exact NumPy fallbacks (**37/37** Cargo tests passing).
+- **9-Section `benchmark-rl` Scorecard (Section 8 Proof):** `--risk-tts-proof` flips policy preference from a high-mean/catastrophic-tail policy to a tail-safe reliable policy (`+0.45` vs. `-0.25`, `Param Δ L2 = 0.849629`), adapts `kl_coef` (`0.050 -> 0.100 -> 0.050`), lifts Best-of-8 test-time compute (`0.344 -> 1.000`, **+0.656** lift), and separates calibrated (`ECE = 0.167`, `Brier = 0.037`) vs. miscalibrated (`ECE = 0.606`) verifiers.
+- **3D Weight Studio Live RL Cockpit v1.7, 54 Stdio / 47 HTTP MCP Tools & `@stateset/agents@1.7.0` Parity:** `POST /api/weight-studio/rl/{cvar-advantages,test-time-scaling}`, Live Cockpit Section 8 badge card, read-only `studio_cvar_advantages` / `studio_test_time_scaling` across HTTP (**47**) & Stdio (**54**) MCP, typed `computeCvarAdvantages` / `evaluateTestTimeScaling` in `@stateset/agents@1.7.0`, and **430/430** strict `mypy` allowlist ratchet.
+
+**v1.6.0:**
 
 - **Primal-Dual Lagrangian Constrained RL, Multi-Objective Pareto Selection & Goodhart Drift Detection:** zero-eager-`torch` `stateset_agents/training/constrained_rl.py` (`ConstraintSpec`, `ConstrainedObjectiveController`, `select_pareto_candidates`, `detect_reward_hacking_drift`) wired into `FrontierRLRunner` (`constraint_specs`, per-round `max_dual_lambda` / `constraint_feasible_fraction` / `dual_lambdas`) and `stateset-agents frontier-rl` (`--constraint-cost-limit`, `--constraint-dual-lr`).
 - **Rust Core `stateset_rl_core` v0.7.0 (16 Rayon-Parallel Native Kernels):** zero-copy `compute_lagrangian_constrained_rewards` (**22.37x** vs. NumPy, `3.89e-16` err) and `compute_pareto_frontier_ranks` (**63.12x** vs. NumPy, `0.00e+00` err) with bit-exact NumPy fallbacks (**35/35** Cargo tests passing).
@@ -1521,8 +1528,8 @@ asyncio.run(main())
 ### Core (lightweight, stub‑ready)
 
 ```bash
-pip install "stateset-agents==1.6.0" # current stable release
-pip install "stateset-agents @ git+https://github.com/stateset/stateset-agents.git@v1.6.0"
+pip install "stateset-agents==1.7.0" # current stable release
+pip install "stateset-agents @ git+https://github.com/stateset/stateset-agents.git@v1.7.0"
 ```
 
 That's enough for the [five-minute demo](#the-improvement-loop), the stub
@@ -2373,7 +2380,7 @@ For complex runs prefer the Python API and the examples folder.
 - [`docs/COOKBOOK.md`](docs/COOKBOOK.md) — copy-paste recipes for 8 common workflows (look up what you need).
 - [`notebooks/README.md`](notebooks/README.md) — a map of the **ten bundled Colab notebooks**: which to open when.
 - [`benchmark_results/whitepaper_v1/`](benchmark_results/whitepaper_v1/) — first-party result artifacts including the §11.7 canonical positive result.
-- [`CHANGELOG.md`](CHANGELOG.md) — what changed in each release (latest release `v1.6.0`).
+- [`CHANGELOG.md`](CHANGELOG.md) — what changed in each release (latest release `v1.7.0`).
 - [`docs/RELEASE_EVIDENCE.md`](docs/RELEASE_EVIDENCE.md) — exact test,
   provider, GPU, cleanup, and publication claims for the current release.
 
