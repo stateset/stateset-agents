@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-02 — Primal-Dual Lagrangian Constrained RL, Multi-Objective Pareto Selection, Goodhart Drift & Rust Core v0.7.0 (16 Kernels)
+
+### Added
+
+- **Primal-Dual Lagrangian Constrained RL, Multi-Objective Pareto Selection & Goodhart Reward-Hacking Drift Detection** (`stateset_agents/training/constrained_rl.py`, `stateset_agents/training/frontier_rl.py`, `stateset_agents/cli_frontier.py`):
+  - Added zero-eager-`torch` `ConstraintSpec`, `ConstrainedStepResult`, `ConstrainedObjectiveController` (multi-constraint SLA reward shaping `R_lag = R_task - sum_m lambda_m * C_m` with projected dual ascent), `select_pareto_candidates` (non-dominated frontier ranking + NSGA-II crowding distances), and `detect_reward_hacking_drift` (`ALIGNED` / `CALIBRATION_DRIFT` / `REWARD_HACKING`).
+  - Wired `FrontierRolloutSample.constraint_costs`, per-round `constraint_feasible_fraction` / `max_dual_lambda` / `dual_lambdas` telemetry on `FrontierRLRoundSummary`, keyword-only `constraint_specs` in `FrontierRLRunner.train_client_matters`, and `--constraint-cost-limit` / `--constraint-dual-lr` flags on `stateset-agents frontier-rl`.
+- **Rust Core `stateset_rl_core` v0.7.0 — 16 Rayon-Parallel Native Kernels** (`rust_core/`, `stateset_agents/core/rust_accelerator.py`):
+  - Added zero-copy `compute_lagrangian_constrained_rewards` (**22.37x** vs. NumPy fallback, `3.89e-16` max abs error) and `compute_pareto_frontier_ranks` (**63.12x** vs. NumPy fallback, `0.00e+00` max abs error) with bit-exact Python/NumPy fallbacks — **35/35** native Cargo tests passing and all **16** kernels benchmarked in `stateset-agents rl --rust-bench`.
+- **8-Section Tamper-Evident `benchmark-rl` Scorecard** (`stateset_agents/evaluation/rl_benchmark.py`, `stateset_agents/cli_frontier.py`, `benchmark_results/controlled_frontier_rl/v1_6_constrained_pareto_scorecard/`):
+  - Added deterministic Section 7 (`ConstrainedParetoProofResult`, `--constrained-pareto-proof`): Primal-Dual Lagrangian SLA enforcement escalates dual `λ` from `0.000 -> 0.720`, flipping rollout preference from an unsafe shortcut (`0.95` raw -> `0.424` penalized) to safe compliance (`0.800`, Param Δ L2 `0.785080`), while ranking the `3/4` non-dominated Pareto front (`best = ckpt_balanced_champ`) and separating `ALIGNED` vs. `REWARD_HACKING` drift.
+- **3D Weight Studio Live RL Cockpit v1.6, 52 Stdio / 45 HTTP MCP Tools & `@stateset/agents@1.6.0` Parity** (`stateset_agents/weight_studio/{router,mcp_bridge}.py`, `static/js/autopilot_panel.js`, `stateset_agents/mcp_server.py`, `npm/`):
+  - Added `POST /api/weight-studio/rl/constrained-step`, `POST /api/weight-studio/rl/pareto-frontier`, Live Cockpit v1.6 Constrained+Pareto proof card, read-only `studio_constrained_step` and `studio_pareto_frontier` across HTTP MCP (**45** canonical tools) & Stdio MCP (**52** annotated tools), and typed `evaluateConstrainedStep` / `rankParetoFrontier` methods plus `include_constrained_pareto_proof` support in `@stateset/agents@1.6.0`.
+  - Ratcheted strict `mypy` allowlist coverage to **429/429** packaged Python modules (`ALLOWLIST_FLOOR = 429`).
+
 ## [1.5.0] - 2026-12-02 — DAPO Dynamic Sampling, Verified Replay Rescue, Soft Overlong Shaping, Entropy Watchdog & Rust Core v0.6.0 (14 Kernels)
 
 ### Added

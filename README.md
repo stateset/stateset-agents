@@ -146,7 +146,7 @@ and retained evidence lives in the [proof ledger](docs/PROOFS.md).
   CoreWeave, and Nebius reports now carry the exact clean harness commit and
   framework version. Historical schema-v1 or unrelated fresh canaries cannot
   satisfy the A+ gate.
-- **Current Python release:** `stateset-agents==1.5.0`, published from the
+- **Current Python release:** `stateset-agents==1.6.0`, published from the
   annotated release tag with build attestation and an isolated wheel smoke test.
 - **Node client:** the typed, zero-runtime-dependency `@stateset/agents`
   package is tested and release-wired in [`npm/`](npm/). Its first registry
@@ -402,7 +402,14 @@ coverage, live hardware attempts, and successful inference by provider.
 
 ## What's new
 
-**v1.5.0 (latest release; publication triggered by tag):**
+**v1.6.0 (latest release; publication triggered by tag):**
+
+- **Primal-Dual Lagrangian Constrained RL, Multi-Objective Pareto Selection & Goodhart Drift Detection:** zero-eager-`torch` `stateset_agents/training/constrained_rl.py` (`ConstraintSpec`, `ConstrainedObjectiveController`, `select_pareto_candidates`, `detect_reward_hacking_drift`) wired into `FrontierRLRunner` (`constraint_specs`, per-round `max_dual_lambda` / `constraint_feasible_fraction` / `dual_lambdas`) and `stateset-agents frontier-rl` (`--constraint-cost-limit`, `--constraint-dual-lr`).
+- **Rust Core `stateset_rl_core` v0.7.0 (16 Rayon-Parallel Native Kernels):** zero-copy `compute_lagrangian_constrained_rewards` (**22.37x** vs. NumPy, `3.89e-16` err) and `compute_pareto_frontier_ranks` (**63.12x** vs. NumPy, `0.00e+00` err) with bit-exact NumPy fallbacks (**35/35** Cargo tests passing).
+- **8-Section `benchmark-rl` Scorecard (Section 7 Proof):** `--constrained-pareto-proof` escalates dual `λ` from `0.000 -> 0.720`, flipping rollout preference from an unsafe shortcut to safe compliance (`Param Δ L2 = 0.785080`), ranks the `3/4` non-dominated Pareto front (`best = ckpt_balanced_champ`), and separates `ALIGNED` vs. `REWARD_HACKING` drift.
+- **3D Weight Studio Live RL Cockpit v1.6, 52 Stdio / 45 HTTP MCP Tools & `@stateset/agents@1.6.0` Parity:** `POST /api/weight-studio/rl/{constrained-step,pareto-frontier}`, Live Cockpit Section 7 badge card, read-only `studio_constrained_step` / `studio_pareto_frontier` across HTTP (**45**) & Stdio (**52**) MCP, typed `evaluateConstrainedStep` / `rankParetoFrontier` in `@stateset/agents@1.6.0`, and **429/429** strict `mypy` allowlist ratchet.
+
+**v1.5.0:**
 
 - **DAPO Dynamic Sampling & Verified Positive-Trajectory Replay Rescue (`dynamic_sampling.py`):** Adds zero-eager-`torch` `VerifiedReplayBuffer` (bounded ring buffer with SHA-256 deduplication and staleness pruning), `DynamicSamplingConfig`, and `rescue_zero_variance_group()` wired into `FrontierRLRunner` (`enable_dynamic_sampling`, `enable_verified_replay`, `--dynamic-sampling`, `--verified-replay`) — rescuing zero-variance all-failure groups (**3x** update utilization vs. stalled unrescued RL) under CISPO + Rust health guard bounds.
 - **DAPO Soft Overlong Shaping & Entropy-Collapse Watchdog:** Adds `OverlongShapingConfig`, `apply_dapo_overlong_shaping()`, and adaptive `EntropyCollapseWatchdog` (`--overlong-max-len`, `--overlong-cache-len`, `--overlong-penalty`) tracking per-round `mean_overlong_penalty`, `mean_policy_entropy`, and `entropy_health` on `FrontierRLRoundSummary`.
@@ -1514,8 +1521,8 @@ asyncio.run(main())
 ### Core (lightweight, stub‑ready)
 
 ```bash
-pip install "stateset-agents==1.5.0" # current stable release
-pip install "stateset-agents @ git+https://github.com/stateset/stateset-agents.git@v1.5.0"
+pip install "stateset-agents==1.6.0" # current stable release
+pip install "stateset-agents @ git+https://github.com/stateset/stateset-agents.git@v1.6.0"
 ```
 
 That's enough for the [five-minute demo](#the-improvement-loop), the stub
@@ -2366,7 +2373,7 @@ For complex runs prefer the Python API and the examples folder.
 - [`docs/COOKBOOK.md`](docs/COOKBOOK.md) — copy-paste recipes for 8 common workflows (look up what you need).
 - [`notebooks/README.md`](notebooks/README.md) — a map of the **ten bundled Colab notebooks**: which to open when.
 - [`benchmark_results/whitepaper_v1/`](benchmark_results/whitepaper_v1/) — first-party result artifacts including the §11.7 canonical positive result.
-- [`CHANGELOG.md`](CHANGELOG.md) — what changed in each release (latest release `v1.5.0`).
+- [`CHANGELOG.md`](CHANGELOG.md) — what changed in each release (latest release `v1.6.0`).
 - [`docs/RELEASE_EVIDENCE.md`](docs/RELEASE_EVIDENCE.md) — exact test,
   provider, GPU, cleanup, and publication claims for the current release.
 
