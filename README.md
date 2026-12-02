@@ -146,7 +146,7 @@ and retained evidence lives in the [proof ledger](docs/PROOFS.md).
   CoreWeave, and Nebius reports now carry the exact clean harness commit and
   framework version. Historical schema-v1 or unrelated fresh canaries cannot
   satisfy the A+ gate.
-- **Current Python release:** `stateset-agents==1.7.0`, published from the
+- **Current Python release:** `stateset-agents==1.8.0`, published from the
   annotated release tag with build attestation and an isolated wheel smoke test.
 - **Node client:** the typed, zero-runtime-dependency `@stateset/agents`
   package is tested and release-wired in [`npm/`](npm/). Its first registry
@@ -402,7 +402,14 @@ coverage, live hardware attempts, and successful inference by provider.
 
 ## What's new
 
-**v1.7.0 (latest release; publication triggered by tag):**
+**v1.8.0 (latest release; publication triggered by tag):**
+
+- **Bradley-Terry Elo Arena Ratings, Paired SplitMix64 Bootstrap Promotion Gate & Online Domain-Mix Balancing** (`stateset_agents/training/arena_promotion.py`, `stateset_agents/training/frontier_rl.py`, `stateset_agents/cli_frontier.py`): Zero-eager-`torch` Hunter MM Bradley-Terry MLE Elo leaderboard with analytical Fisher-information 95% CIs (`compute_arena_ratings`), deterministic paired bootstrap checkpoint promotion gating (`PROMOTE` / `HOLD` / `ROLLBACK`, `evaluate_promotion_gate`), and multiplicative-weights `OnlineDomainMixController` with strict `min_weight` diversity floor wired into `FrontierRLRunner` (`--domain-mix`, `--domain-mix-eta`, `--arena-promotion-proof`).
+- **Rust Core `stateset_rl_core` v0.9.0 — 20 Rayon-Parallel Native Kernels (Milestone)**: Zero-copy `compute_bradley_terry_ratings` (**43.74x** vs. NumPy fallback, `0.00e+00` max abs error) and Rayon-parallel SplitMix64 `compute_paired_bootstrap_promotion` (**401.39x** vs. NumPy fallback, `0.00e+00` max abs error) with **39/39** native Cargo tests passing and all **20** kernels benchmarked in `stateset-agents rl --rust-bench`.
+- **10-Section Tamper-Evident `benchmark-rl` Scorecard**: Section 9 proves Bradley-Terry Elo arena ranking (`ckpt_rl_champ` `1756.1` Elo vs. `1479.5` runner-up with separated 95% Fisher CIs), SplitMix64 paired bootstrap promotion (`PROMOTE` at `+0.254` lift, `p = 0.0005` vs. `ROLLBACK` at `100%` severe regression), and online domain-mix curriculum adaptation (`legal_matter` `0.400`, floor preserved), alongside all 20 Rust kernels in Section 10 (`benchmark_results/controlled_frontier_rl/v1_8_arena_promotion_scorecard/`).
+- **3D Weight Studio Live RL Cockpit v1.8, 56 Stdio / 49 HTTP MCP Tools & `@stateset/agents@1.8.0` Parity**: Added `POST /api/weight-studio/rl/{arena-ratings,promotion-gate}`, Live Cockpit v1.8 Arena+Gate proof card, read-only `studio_arena_ratings` and `studio_promotion_gate` across HTTP (**49**) & Stdio (**56**) MCP servers, `computeArenaRatings` / `evaluatePromotionGate` in `@stateset/agents@1.8.0`, and strict `mypy` coverage ratcheted to **431/431** packaged modules.
+
+**v1.7.0:**
 
 - **Risk-Sensitive CVaR Tail-Safe RL, Adaptive KL Trust-Region Control & Best-of-N Test-Time Scaling:** zero-eager-`torch` `stateset_agents/training/risk_and_tts.py` (`CVaRConfig`, `compute_cvar_advantages`, `AdaptiveKLController`, `evaluate_test_time_scaling`, `select_best_of_n_candidate`) wired into `FrontierRLRunner` (`cvar_alpha`, `cvar_risk_weight`, `adaptive_kl_target`, per-round `cvar_tail_reward` / `adaptive_kl_coef`) and `stateset-agents frontier-rl` (`--cvar-alpha`, `--cvar-risk-weight`, `--adaptive-kl-target`).
 - **Rust Core `stateset_rl_core` v0.8.0 (18 Rayon-Parallel Native Kernels):** zero-copy `compute_cvar_risk_advantages` (**16.98x** vs. NumPy, `6.66e-16` err) and `compute_test_time_scaling_metrics` (**18.41x** vs. NumPy, `1.11e-16` err; closed-form without-replacement Best-of-N, oracle bounds, ECE, Brier, AURC) with bit-exact NumPy fallbacks (**37/37** Cargo tests passing).
@@ -1528,8 +1535,8 @@ asyncio.run(main())
 ### Core (lightweight, stub‑ready)
 
 ```bash
-pip install "stateset-agents==1.7.0" # current stable release
-pip install "stateset-agents @ git+https://github.com/stateset/stateset-agents.git@v1.7.0"
+pip install "stateset-agents==1.8.0" # current stable release
+pip install "stateset-agents @ git+https://github.com/stateset/stateset-agents.git@v1.8.0"
 ```
 
 That's enough for the [five-minute demo](#the-improvement-loop), the stub
@@ -2380,7 +2387,7 @@ For complex runs prefer the Python API and the examples folder.
 - [`docs/COOKBOOK.md`](docs/COOKBOOK.md) — copy-paste recipes for 8 common workflows (look up what you need).
 - [`notebooks/README.md`](notebooks/README.md) — a map of the **ten bundled Colab notebooks**: which to open when.
 - [`benchmark_results/whitepaper_v1/`](benchmark_results/whitepaper_v1/) — first-party result artifacts including the §11.7 canonical positive result.
-- [`CHANGELOG.md`](CHANGELOG.md) — what changed in each release (latest release `v1.7.0`).
+- [`CHANGELOG.md`](CHANGELOG.md) — what changed in each release (latest release `v1.8.0`).
 - [`docs/RELEASE_EVIDENCE.md`](docs/RELEASE_EVIDENCE.md) — exact test,
   provider, GPU, cleanup, and publication claims for the current release.
 

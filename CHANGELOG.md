@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-02 — Bradley-Terry Elo Arena, Paired Bootstrap Promotion Gate, Online Domain-Mix & Rust Core v0.9.0 (20 Kernels)
+
+### Added
+
+- **Bradley-Terry Elo Arena Ratings, Paired SplitMix64 Bootstrap Promotion Gate & Online Domain-Mix Balancing** (`stateset_agents/training/arena_promotion.py`, `stateset_agents/training/frontier_rl.py`, `stateset_agents/cli_frontier.py`):
+  - Added zero-eager-`torch` `ArenaMatch`, `ArenaLeaderboard`, `compute_arena_ratings` (Hunter 2004 MM Bradley-Terry MLE strengths, Elo ratings, win-probability matrix, and analytical Fisher-information 95% CIs), `PromotionGateConfig`, `PromotionGateDecision`, `evaluate_promotion_gate` (`PROMOTE` / `HOLD` / `ROLLBACK` via deterministic paired bootstrap with severe-regression safety caps), and `OnlineDomainMixController` (multiplicative-weights curriculum rebalancing with strict `min_weight` diversity floor).
+  - Wired per-round `promotion_verdict` and `domain_mix_weights` telemetry on `FrontierRLRoundSummary`, keyword-only `enable_domain_mix`, `domain_mix_eta`, `domain_mix_min_weight`, and `promotion_baseline_scores` in `FrontierRLRunner.train_client_matters`, and `--domain-mix`, `--domain-mix-eta`, and `--arena-promotion-proof` CLI flags.
+- **Rust Core `stateset_rl_core` v0.9.0 — 20 Rayon-Parallel Native Kernels (Milestone)** (`rust_core/`, `stateset_agents/core/rust_accelerator.py`):
+  - Added zero-copy `compute_bradley_terry_ratings` (**43.74x** vs. NumPy fallback, `0.00e+00` max abs error; zero-allocation Hunter MM loop + analytical Fisher CIs) and `compute_paired_bootstrap_promotion` (**401.39x** vs. NumPy fallback, `0.00e+00` max abs error; deterministic Rayon-parallel per-resample SplitMix64 paired bootstrap) — **39/39** native Cargo tests passing and all **20** kernels benchmarked in `stateset-agents rl --rust-bench`.
+- **10-Section Tamper-Evident `benchmark-rl` Scorecard** (`stateset_agents/evaluation/rl_benchmark.py`, `stateset_agents/cli_frontier.py`, `benchmark_results/controlled_frontier_rl/v1_8_arena_promotion_scorecard/`):
+  - Added deterministic Section 9 (`ArenaPromotionProofResult`, `--arena-promotion-proof`), shifting the 20-kernel Rust micro-benchmark to Section 10: Bradley-Terry Elo arena separates `ckpt_rl_champ` (`1756.1` Elo) from runner-up (`1479.5`) and last (`1264.4`) with non-overlapping 95% Fisher CIs, paired SplitMix64 bootstrap returns **`PROMOTE`** (lift `+0.254`, 95% CI lo `+0.248`, `p = 0.0005`) vs. **`ROLLBACK`** (`100%` severe regression rate), and `OnlineDomainMixController` shifts sampling toward `legal_matter` (`0.400`) while preserving `min_weight`.
+- **3D Weight Studio Live RL Cockpit v1.8, 56 Stdio / 49 HTTP MCP Tools & `@stateset/agents@1.8.0` Parity** (`stateset_agents/weight_studio/{router,mcp_bridge}.py`, `static/js/autopilot_panel.js`, `stateset_agents/mcp_server.py`, `npm/`):
+  - Added `POST /api/weight-studio/rl/arena-ratings`, `POST /api/weight-studio/rl/promotion-gate`, Live Cockpit v1.8 Arena+Gate proof badge card, read-only `studio_arena_ratings` and `studio_promotion_gate` across HTTP MCP (**49** canonical tools) & Stdio MCP (**56** annotated tools), and typed `computeArenaRatings` / `evaluatePromotionGate` methods plus `include_arena_promotion_proof` support in `@stateset/agents@1.8.0`.
+  - Ratcheted strict `mypy` allowlist coverage to **431/431** packaged Python modules (`ALLOWLIST_FLOOR = 431`).
+
 ## [1.7.0] - 2026-12-02 — CVaR Tail-Safe RL, Adaptive KL Trust-Region Control, Best-of-N Test-Time Scaling & Rust Core v0.8.0 (18 Kernels)
 
 ### Added
