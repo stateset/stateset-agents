@@ -146,7 +146,7 @@ and retained evidence lives in the [proof ledger](docs/PROOFS.md).
   CoreWeave, and Nebius reports now carry the exact clean harness commit and
   framework version. Historical schema-v1 or unrelated fresh canaries cannot
   satisfy the A+ gate.
-- **Current Python release:** `stateset-agents==1.2.0`, published from the
+- **Current Python release:** `stateset-agents==1.3.0`, published from the
   annotated release tag with build attestation and an isolated wheel smoke test.
 - **Node client:** the typed, zero-runtime-dependency `@stateset/agents`
   package is tested and release-wired in [`npm/`](npm/). Its first registry
@@ -402,7 +402,11 @@ coverage, live hardware attempts, and successful inference by provider.
 
 ## What's new
 
-**v1.2.0 (latest release; publication triggered by tag):**
+**v1.3.0 (latest release; publication triggered by tag):**
+
+- TODO: describe this release.
+
+**v1.2.0:**
 
 - **Rust Core `stateset_rl_core` v0.3.0 & Sub-Millisecond Off-Policy Rollout Health Guard:** Rayon-parallel Schulman `k1`/`k2`/`k3` KL divergence and fused Kish ESS / PPO / DAPO / CISPO / GSPO ratio stats (1.53x–105.32x vs. NumPy across 6 native kernels), `stateset-agents rl --rust-bench --json`, and fail-closed `assess_rollout_health()` (`CONTINUE` / `THROTTLE_ROLLOUTS` / `SYNC_WEIGHTS_NOW` / `ROLLBACK`) wired into `FrontierRLRunner` to skip poisoned updates before `backward()`/`optimizer.step()`.
 - **Controlled Multi-Algorithm RL Benchmark Harness (`stateset-agents benchmark-rl`):** Compares `dr_cispo`, `gspo`, `dapo`, and `grpo` head-to-head from identical weights on compiled verifiable sandboxes with poisoned stale-batch rollback proof (`0.000000` guarded vs. `0.002833` unguarded parameter L2 drift) and tamper-evident SHA-256 JSON + Markdown scorecards (`benchmark_results/controlled_frontier_rl/v1_2_benchmark_scorecard/`).
@@ -1494,8 +1498,8 @@ asyncio.run(main())
 ### Core (lightweight, stub‑ready)
 
 ```bash
-pip install "stateset-agents==1.2.0" # current stable release
-pip install "stateset-agents @ git+https://github.com/stateset/stateset-agents.git@v1.2.0"
+pip install "stateset-agents==1.3.0" # current stable release
+pip install "stateset-agents @ git+https://github.com/stateset/stateset-agents.git@v1.3.0"
 ```
 
 That's enough for the [five-minute demo](#the-improvement-loop), the stub
@@ -2346,7 +2350,7 @@ For complex runs prefer the Python API and the examples folder.
 - [`docs/COOKBOOK.md`](docs/COOKBOOK.md) — copy-paste recipes for 8 common workflows (look up what you need).
 - [`notebooks/README.md`](notebooks/README.md) — a map of the **ten bundled Colab notebooks**: which to open when.
 - [`benchmark_results/whitepaper_v1/`](benchmark_results/whitepaper_v1/) — first-party result artifacts including the §11.7 canonical positive result.
-- [`CHANGELOG.md`](CHANGELOG.md) — what changed in each release (latest release `v1.2.0`).
+- [`CHANGELOG.md`](CHANGELOG.md) — what changed in each release (latest release `v1.3.0`).
 - [`docs/RELEASE_EVIDENCE.md`](docs/RELEASE_EVIDENCE.md) — exact test,
   provider, GPU, cleanup, and publication claims for the current release.
 

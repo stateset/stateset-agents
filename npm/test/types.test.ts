@@ -51,6 +51,34 @@ void client.studio.runRlBenchmark({
   objectives: ["dr_cispo", "gspo", "dapo", "grpo"],
   rounds: 2,
   group_size: 4,
+  include_turn_credit_ablation: true,
+});
+void client.studio.auditTurnCredit({
+  episodes: [
+    { terminal_reward: 0.25, turn_process_rewards: [0.3, -0.1], turn_state_hashes: [1001, 2001] },
+    { terminal_reward: 0.5, turn_process_rewards: [-0.25, 0.15], turn_state_hashes: [1001, 2002] },
+  ],
+  episode_weight: 0.5,
+  step_weight: 1.0,
+  gamma: 0.9,
+  turn_spans: [[[1, 3], [4, 6]], [[1, 3], [4, 6]]],
+  seq_len: 8,
+});
+void client.studio.previewOpdDistillation({
+  student_logprobs: [[-2.0, -1.0]],
+  teacher_logprobs: [[-1.0, -1.0]],
+  mask: [[1, 1]],
+  rl_advantages: [[0.5, -0.2]],
+  opd_coef: 0.5,
+});
+void client.studio.auditTreeCredit({
+  nodes: [
+    { parent_id: -1, reward: 0, is_leaf: false },
+    { parent_id: 0, reward: 1.0, is_leaf: true },
+    { parent_id: 0, reward: 0.2, is_leaf: true },
+  ],
+  gamma: 1.0,
+  leave_one_out: true,
 });
 void client.mcp.listTools();
 void client.mcp.callTool("studio_list_models", {});

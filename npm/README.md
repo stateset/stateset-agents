@@ -62,17 +62,40 @@ const pool = await studio.studio.runSandboxPool({
 // Compile production traces into binary rubrics + canary separation proofs
 const compiled = await studio.studio.compileSandbox({ demo: true });
 
-// Benchmark Rust stateset_rl_core v0.3.0 kernels, assess Kish ESS/KL rollout health & compare RL objectives
+// Benchmark Rust stateset_rl_core v0.4.0 kernels (10 kernels), assess Kish ESS/KL rollout health,
+// audit multi-turn GiGPO & TreeRPO credit, preview On-Policy Distillation & compare RL objectives
 const rustBench = await studio.studio.rustBench({ repeats: 2 });
 const health = await studio.studio.assessRolloutHealth({
   logp_cur: [[-1.05, -0.82, -1.21, -0.94]],
   logp_old: [[-1.0, -0.8, -1.15, -0.9]],
   kl_estimator: "k3",
 });
+const credit = await studio.studio.auditTurnCredit({
+  episodes: [
+    { terminal_reward: 0.25, turn_process_rewards: [0.3, -0.1], turn_state_hashes: [1001, 2001] },
+    { terminal_reward: 0.5, turn_process_rewards: [-0.25, 0.15], turn_state_hashes: [1001, 2002] },
+  ],
+  episode_weight: 0.5,
+  step_weight: 1.0,
+});
+const opd = await studio.studio.previewOpdDistillation({
+  student_logprobs: [[-2.0, -1.0]],
+  teacher_logprobs: [[-1.0, -1.0]],
+  opd_coef: 0.5,
+});
+const tree = await studio.studio.auditTreeCredit({
+  nodes: [
+    { parent_id: -1, reward: 0, is_leaf: false },
+    { parent_id: 0, reward: 1.0, is_leaf: true },
+    { parent_id: 0, reward: 0.2, is_leaf: true },
+  ],
+});
 const scorecard = await studio.studio.runRlBenchmark({
   objectives: ["dr_cispo", "gspo", "dapo", "grpo"],
   rounds: 2,
   group_size: 4,
+  include_turn_credit_ablation: true,
+  include_opd_proof: true,
 });
 
 // Inspect RL telemetry, query SQLite WAL ledger, and send live Pause/Rollback controls
@@ -87,7 +110,7 @@ const calibration = await studio.studio.auditRewardCalibration();
 
 ## Streamable HTTP MCP Client
 
-Invoke any of StateSet's 36 canonical annotated Weight Studio MCP tools and 8 live `stateset://studio/*` resources over HTTP JSON-RPC via `stateset.mcp`:
+Invoke any of StateSet's 39 canonical annotated Weight Studio MCP tools and 8 live `stateset://studio/*` resources over HTTP JSON-RPC via `stateset.mcp`:
 
 ```js
 await studio.mcp.initialize();

@@ -335,6 +335,493 @@ pub fn compute_sequence_ratio_stats_internal(
     }
 }
 
+/// Result of GiGPO (Group-in-Group Policy Optimization) macro + anchor-state step credit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GigpoStepResult {
+    pub episode_advantages: Vec<f64>,
+    pub step_returns: Vec<Vec<f64>>,
+    pub step_advantages: Vec<Vec<f64>>,
+    pub turn_advantages: Vec<Vec<f64>>,
+    pub anchor_group_count: usize,
+    pub shared_step_fraction: f64,
+}
+
+#[inline]
+fn sanitize_f64(v: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
+/// Compute GiGPO (Group-in-Group Policy Optimization) macro episode advantages
+/// combined with micro anchor-state step-group advantages.
+///
+/// For each episode ``i`` with terminal reward ``R_i``, per-turn process rewards
+/// ``r_{i,t}``, and canonical intermediate environment state hashes ``s_{i,t}``:
+/// 1. **Macro (Episode) Advantage:** ``A_ep[i] = R_i - mean(R)`` (optionally divided
+///    by population std when ``normalize_std == true``).
+/// 2. **Discounted Step Returns:** ``G_{i,t} = r_{i,t} + gamma * G_{i,t+1}`` backward.
+/// 3. **Micro (Anchor-State Step-Group) Advantage:** Turns sharing identical
+///    ``anchor_state_ids`` with ``|S| >= 2`` are centered within their anchor state
+///    group; singleton anchor states receive ``0.0`` micro advantage (zero spurious noise).
+/// 4. **Combined Turn Advantage:** ``A_{i,t} = episode_weight * A_ep[i] + step_weight * A_step[i,t]``.
+pub fn compute_gigpo_step_advantages_internal(
+    episode_rewards: &[f64],
+    step_rewards: &[Vec<f64>],
+    anchor_state_ids: &[Vec<u64>],
+    episode_weight: f64,
+    step_weight: f64,
+    gamma: f64,
+    normalize_std: bool,
+) -> GigpoStepResult {
+    let n = episode_rewards
+        .len()
+        .min(step_rewards.len())
+        .min(anchor_state_ids.len());
+    if n == 0 {
+        return GigpoStepResult {
+            episode_advantages: vec![],
+            step_returns: vec![],
+            step_advantages: vec![],
+            turn_advantages: vec![],
+            anchor_group_count: 0,
+            shared_step_fraction: 0.0,
+        };
+    }
+
+    let g = sanitize_f64(gamma).clamp(0.0, 1.0);
+    let w_ep = sanitize_f64(episode_weight);
+    let w_step = sanitize_f64(step_weight);
+
+    // 1. Macro episode advantages
+    let clean_ep: Vec<f64> = episode_rewards[..n].iter().map(|&r| sanitize_f64(r)).collect();
+    let episode_advantages = if n <= 1 {
+        vec![0.0; n]
+    } else {
+        let ep_mean = clean_ep.iter().sum::<f64>() / (n as f64);
+        let centered: Vec<f64> = clean_ep.iter().map(|&r| r - ep_mean).collect();
+        if normalize_std {
+            let var = centered.iter().map(|&c| c * c).sum::<f64>() / (n as f64);
+            let std = var.sqrt();
+            if std > 1e-8 {
+                centered.into_iter().map(|c| c / std).collect()
+            } else {
+                vec![0.0; n]
+            }
+        } else {
+            centered
+        }
+    };
+
+    // 2. Per-episode backward discounted step returns & anchor grouping
+    let mut step_returns: Vec<Vec<f64>> = Vec::with_capacity(n);
+    let mut step_advantages: Vec<Vec<f64>> = Vec::with_capacity(n);
+    let mut anchor_groups: std::collections::HashMap<u64, Vec<(usize, usize)>> =
+        std::collections::HashMap::new();
+    let mut total_steps = 0usize;
+
+    for i in 0..n {
+        let t_len = step_rewards[i].len().min(anchor_state_ids[i].len());
+        let mut rets = vec![0.0_f64; t_len];
+        let mut running = 0.0_f64;
+        for t in (0..t_len).rev() {
+            running = sanitize_f64(step_rewards[i][t]) + g * running;
+            rets[t] = running;
+        }
+        for t in 0..t_len {
+            anchor_groups
+                .entry(anchor_state_ids[i][t])
+                .or_default()
+                .push((i, t));
+        }
+        total_steps += t_len;
+        step_returns.push(rets);
+        step_advantages.push(vec![0.0_f64; t_len]);
+    }
+
+    // 3. Micro anchor-state step-group advantages
+    let mut anchor_group_count = 0usize;
+    let mut shared_steps = 0usize;
+
+    for members in anchor_groups.values() {
+        let m = members.len();
+        if m < 2 {
+            continue;
+        }
+        anchor_group_count += 1;
+        shared_steps += m;
+
+        let mean_g = members
+            .iter()
+            .map(|&(ep, t)| step_returns[ep][t])
+            .sum::<f64>()
+            / (m as f64);
+        if normalize_std {
+            let var = members
+                .iter()
+                .map(|&(ep, t)| {
+                    let d = step_returns[ep][t] - mean_g;
+                    d * d
+                })
+                .sum::<f64>()
+                / (m as f64);
+            let std = var.sqrt();
+            if std > 1e-8 {
+                for &(ep, t) in members {
+                    step_advantages[ep][t] = (step_returns[ep][t] - mean_g) / std;
+                }
+            }
+        } else {
+            for &(ep, t) in members {
+                step_advantages[ep][t] = step_returns[ep][t] - mean_g;
+            }
+        }
+    }
+
+    // 4. Combined per-turn advantages
+    let mut turn_advantages: Vec<Vec<f64>> = Vec::with_capacity(n);
+    for i in 0..n {
+        let ep_adv = episode_advantages[i];
+        let combined: Vec<f64> = step_advantages[i]
+            .iter()
+            .map(|&sa| w_ep * ep_adv + w_step * sa)
+            .collect();
+        turn_advantages.push(combined);
+    }
+
+    let shared_step_fraction = if total_steps > 0 {
+        (shared_steps as f64) / (total_steps as f64)
+    } else {
+        0.0
+    };
+
+    GigpoStepResult {
+        episode_advantages,
+        step_returns,
+        step_advantages,
+        turn_advantages,
+        anchor_group_count,
+        shared_step_fraction,
+    }
+}
+
+/// Expand ragged per-turn advantages onto a flat row-major ``[batch_size, seq_len]`` matrix.
+///
+/// Uncovered token positions (prompt tokens, tool observations, padding) remain exact ``0.0``.
+pub fn batch_expand_turn_advantages_internal(
+    turn_advantages: &[Vec<f64>],
+    turn_spans: &[Vec<(usize, usize)>],
+    seq_len: usize,
+) -> Vec<f64> {
+    let bsz = turn_advantages.len();
+    if bsz == 0 || seq_len == 0 {
+        return vec![];
+    }
+    let mut out = vec![0.0_f64; bsz * seq_len];
+    for b in 0..bsz {
+        let advs = &turn_advantages[b];
+        let spans = match turn_spans.get(b) {
+            Some(s) => s.as_slice(),
+            None => &[],
+        };
+        let row_base = b * seq_len;
+        for (&adv, &(s, e)) in advs.iter().zip(spans.iter()) {
+            let lo = s.min(seq_len);
+            let hi = e.min(seq_len);
+            if lo < hi {
+                let clean = sanitize_f64(adv);
+                out[row_base + lo..row_base + hi].fill(clean);
+            }
+        }
+    }
+    out
+}
+
+/// Summary of On-Policy Reverse-KL Policy Distillation (OPD) + optional RL blend.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpdAdvantageResult {
+    pub advantages: Vec<f64>,
+    pub reverse_kl_mean: f64,
+    pub mean_logprob_gap: f64,
+    pub clipped_fraction: f64,
+    pub active_tokens: usize,
+}
+
+/// Compute dense per-token On-Policy Reverse-KL Distillation (OPD) advantages
+/// over a flattened ``[batch_size, seq_len]`` batch, optionally blended with
+/// verifiable RL/GiGPO token advantages ``rl_advantages``.
+///
+/// For each active token (``mask > 0``):
+/// - ``gap = clamp(logp_teacher - logp_student, -adv_clip, adv_clip)``
+/// - ``k3_rev_kl = exp(d) - d - 1`` where ``d = clamp(logp_teacher - logp_student, -20, 20)``
+/// - ``adv = rl_coef * rl_adv + opd_coef * (gap - optional_mean)``
+/// Inactive tokens (prompt, observation, padding) always receive exact ``0.0``.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_opd_reverse_kl_advantages_internal(
+    student_logprobs: &[f64],
+    teacher_logprobs: &[f64],
+    mask: &[f64],
+    rl_advantages: Option<&[f64]>,
+    batch_size: usize,
+    seq_len: usize,
+    opd_coef: f64,
+    rl_coef: f64,
+    adv_clip: f64,
+    center_per_token: bool,
+) -> OpdAdvantageResult {
+    let total = batch_size.saturating_mul(seq_len);
+    if total == 0 {
+        return OpdAdvantageResult {
+            advantages: vec![],
+            reverse_kl_mean: 0.0,
+            mean_logprob_gap: 0.0,
+            clipped_fraction: 0.0,
+            active_tokens: 0,
+        };
+    }
+
+    let clip_bound = sanitize_f64(adv_clip).abs().max(1e-6);
+    let w_opd = sanitize_f64(opd_coef);
+    let w_rl = sanitize_f64(rl_coef);
+
+    let mut raw_opd = vec![0.0_f64; total];
+    let mut active_tokens = 0usize;
+    let mut mask_sum = 0.0_f64;
+    let mut kl_sum = 0.0_f64;
+    let mut gap_sum = 0.0_f64;
+    let mut clipped_sum = 0.0_f64;
+    let mut opd_sum = 0.0_f64;
+
+    for i in 0..total {
+        let w = sanitize_f64(mask[i]);
+        if w <= 0.0 {
+            continue;
+        }
+        let s_lp = sanitize_f64(student_logprobs[i]);
+        let t_lp = sanitize_f64(teacher_logprobs[i]);
+        let gap = t_lp - s_lp;
+        let d_kl = gap.clamp(-20.0, 20.0);
+        let k3 = d_kl.exp() - d_kl - 1.0;
+
+        if gap.abs() > clip_bound {
+            clipped_sum += w;
+        }
+        let clipped_gap = gap.clamp(-clip_bound, clip_bound);
+        raw_opd[i] = clipped_gap;
+        opd_sum += clipped_gap * w;
+        kl_sum += k3 * w;
+        gap_sum += gap * w;
+        mask_sum += w;
+        active_tokens += 1;
+    }
+
+    if active_tokens == 0 || mask_sum <= 0.0 {
+        return OpdAdvantageResult {
+            advantages: vec![0.0_f64; total],
+            reverse_kl_mean: 0.0,
+            mean_logprob_gap: 0.0,
+            clipped_fraction: 0.0,
+            active_tokens: 0,
+        };
+    }
+
+    let opd_mean = if center_per_token {
+        opd_sum / mask_sum
+    } else {
+        0.0
+    };
+
+    let mut advantages = vec![0.0_f64; total];
+    for i in 0..total {
+        if sanitize_f64(mask[i]) <= 0.0 {
+            continue;
+        }
+        let rl_term = match rl_advantages {
+            Some(rl) => w_rl * sanitize_f64(rl[i]),
+            None => 0.0,
+        };
+        advantages[i] = rl_term + w_opd * (raw_opd[i] - opd_mean);
+    }
+
+    OpdAdvantageResult {
+        advantages,
+        reverse_kl_mean: kl_sum / mask_sum,
+        mean_logprob_gap: gap_sum / mask_sum,
+        clipped_fraction: clipped_sum / mask_sum,
+        active_tokens,
+    }
+}
+
+/// Result of bottom-up TreeRPO / TreePO branching credit assignment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeBranchCreditResult {
+    pub node_values: Vec<f64>,
+    pub node_advantages: Vec<f64>,
+    pub branch_point_count: usize,
+    pub leaf_count: usize,
+    pub max_depth: usize,
+    pub prefix_sharing_savings: f64,
+}
+
+/// Compute bottom-up expected values and exact zero-sum sibling-relative branch
+/// advantages over an agentic rollout tree (TreeRPO / TreePO).
+///
+/// ``parent_ids[i] < 0`` marks a root node; ``0 <= parent_ids[i] < N`` links child
+/// ``i`` to its parent. Fails closed with an ``Err`` on out-of-range parents or cycles.
+pub fn compute_tree_branch_advantages_internal(
+    parent_ids: &[i64],
+    node_rewards: &[f64],
+    is_leaf: &[bool],
+    gamma: f64,
+    normalize_std: bool,
+    leave_one_out: bool,
+) -> Result<TreeBranchCreditResult, String> {
+    let n = parent_ids.len().min(node_rewards.len()).min(is_leaf.len());
+    if n == 0 {
+        return Ok(TreeBranchCreditResult {
+            node_values: vec![],
+            node_advantages: vec![],
+            branch_point_count: 0,
+            leaf_count: 0,
+            max_depth: 0,
+            prefix_sharing_savings: 0.0,
+        });
+    }
+
+    let g = sanitize_f64(gamma).clamp(0.0, 1.0);
+    let mut children: Vec<Vec<usize>> = vec![vec![]; n];
+    let mut roots: Vec<usize> = Vec::new();
+
+    for i in 0..n {
+        let p = parent_ids[i];
+        if p < 0 {
+            roots.push(i);
+        } else {
+            let pu = p as usize;
+            if pu >= n || pu == i {
+                return Err(format!("Invalid parent_id {p} for node {i} (n={n})"));
+            }
+            children[pu].push(i);
+        }
+    }
+
+    if roots.is_empty() {
+        return Err("Rollout tree must have at least one root node (parent_id < 0)".to_string());
+    }
+
+    // BFS from roots to compute depths, topological order, and verify acyclicity
+    let mut depths = vec![0usize; n];
+    let mut visited = vec![false; n];
+    let mut order: Vec<usize> = Vec::with_capacity(n);
+    let mut queue = std::collections::VecDeque::new();
+    for &r in &roots {
+        visited[r] = true;
+        depths[r] = 0;
+        queue.push_back(r);
+    }
+    while let Some(u) = queue.pop_front() {
+        order.push(u);
+        for &v in &children[u] {
+            if visited[v] {
+                return Err(format!("Cycle or multi-parent detected at node {v}"));
+            }
+            visited[v] = true;
+            depths[v] = depths[u] + 1;
+            queue.push_back(v);
+        }
+    }
+    if order.len() != n {
+        return Err(format!(
+            "Disconnected cycle detected: only {}/{} nodes reachable from roots",
+            order.len(),
+            n
+        ));
+    }
+
+    // Bottom-up value propagation (reverse BFS order ensures children precede parents)
+    let mut node_values = vec![0.0_f64; n];
+    let mut leaf_count = 0usize;
+    let mut max_depth = 0usize;
+    let mut sum_leaf_depths = 0usize;
+
+    for &u in order.iter().rev() {
+        let r = sanitize_f64(node_rewards[u]);
+        if depths[u] > max_depth {
+            max_depth = depths[u];
+        }
+        if children[u].is_empty() || is_leaf[u] {
+            node_values[u] = r;
+            leaf_count += 1;
+            sum_leaf_depths += depths[u];
+        } else {
+            let child_mean = children[u].iter().map(|&c| node_values[c]).sum::<f64>()
+                / (children[u].len() as f64);
+            node_values[u] = r + g * child_mean;
+        }
+    }
+
+    // Sibling-relative branch advantages at every parent node
+    let mut node_advantages = vec![0.0_f64; n];
+    let mut branch_point_count = 0usize;
+
+    for u in 0..n {
+        let kids = &children[u];
+        let m = kids.len();
+        if m < 2 {
+            continue;
+        }
+        branch_point_count += 1;
+        let total_v: f64 = kids.iter().map(|&c| node_values[c]).sum();
+        let mean_v = total_v / (m as f64);
+
+        if leave_one_out {
+            let denom = (m - 1) as f64;
+            for &c in kids {
+                let loo_mean = (total_v - node_values[c]) / denom;
+                node_advantages[c] = node_values[c] - loo_mean;
+            }
+        } else if normalize_std {
+            let var = kids
+                .iter()
+                .map(|&c| {
+                    let d = node_values[c] - mean_v;
+                    d * d
+                })
+                .sum::<f64>()
+                / (m as f64);
+            let std = var.sqrt();
+            if std > 1e-8 {
+                for &c in kids {
+                    node_advantages[c] = (node_values[c] - mean_v) / std;
+                }
+            }
+        } else {
+            for &c in kids {
+                node_advantages[c] = node_values[c] - mean_v;
+            }
+        }
+    }
+
+    // Prefix sharing savings: unique edges (n - roots) vs naive unshared leaf rollouts (sum_leaf_depths)
+    let unique_edges = n.saturating_sub(roots.len());
+    let prefix_sharing_savings = if sum_leaf_depths > 0 && sum_leaf_depths >= unique_edges {
+        1.0 - (unique_edges as f64) / (sum_leaf_depths as f64)
+    } else {
+        0.0
+    };
+
+    Ok(TreeBranchCreditResult {
+        node_values,
+        node_advantages,
+        branch_point_count,
+        leaf_count,
+        max_depth,
+        prefix_sharing_savings,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -475,5 +962,184 @@ mod tests {
         assert!((off.cispo_cap_fraction - (1.0 / 3.0)).abs() < 1e-12);
         assert!(off.effective_sample_size < 3.0 && off.effective_sample_size > 1.0);
         assert!(off.gspo_mean_seq_ratio > 1.0);
+    }
+
+    #[test]
+    fn test_gigpo_step_credit_rescues_good_early_tool_call() {
+        // Ep 0: good early tool call (+0.30) from shared anchor 100, late mistake -> terminal 0.25
+        // Ep 1: bad early tool call (-0.25) from shared anchor 100, lucky finish -> terminal 0.50
+        let ep_rewards = vec![0.25, 0.50];
+        let step_rewards = vec![vec![0.30, -0.10], vec![-0.25, 0.15]];
+        let anchors = vec![vec![100_u64, 201_u64], vec![100_u64, 202_u64]];
+
+        let res = compute_gigpo_step_advantages_internal(
+            &ep_rewards,
+            &step_rewards,
+            &anchors,
+            0.5,
+            1.0,
+            0.9,
+            false,
+        );
+        assert_eq!(res.anchor_group_count, 1);
+        assert!((res.shared_step_fraction - 0.5).abs() < 1e-12);
+        // Zero-sum within shared anchor group 100
+        assert!((res.step_advantages[0][0] + res.step_advantages[1][0]).abs() < 1e-12);
+        // Singleton anchors 201 & 202 get exact 0.0 micro advantage
+        assert_eq!(res.step_advantages[0][1], 0.0);
+        assert_eq!(res.step_advantages[1][1], 0.0);
+        // Good early step gets positive micro credit even though Ep 0 had lower terminal reward
+        assert!(res.step_advantages[0][0] > 0.0);
+        assert!(res.step_advantages[1][0] < 0.0);
+        // Combined turn advantage on turn 0 assigns right sign to both episodes
+        assert!(res.turn_advantages[0][0] > 0.0);
+        assert!(res.turn_advantages[1][0] < 0.0);
+    }
+
+    #[test]
+    fn test_gigpo_zero_step_weight_equals_dr_grpo() {
+        let ep_rewards = vec![0.2, 0.8, 1.0, 0.0];
+        let step_rewards = vec![vec![0.1, 0.2]; 4];
+        let anchors = vec![vec![1_u64, 2_u64]; 4];
+        let res = compute_gigpo_step_advantages_internal(
+            &ep_rewards,
+            &step_rewards,
+            &anchors,
+            1.0,
+            0.0,
+            0.98,
+            false,
+        );
+        let dr = compute_dr_grpo_advantages_for_group(&ep_rewards);
+        for (i, &expected) in dr.iter().enumerate() {
+            assert!((res.episode_advantages[i] - expected).abs() < 1e-12);
+            for &ta in &res.turn_advantages[i] {
+                assert!((ta - expected).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn test_gigpo_empty_and_singleton_and_nonfinite() {
+        let empty = compute_gigpo_step_advantages_internal(&[], &[], &[], 1.0, 0.5, 0.98, false);
+        assert!(empty.turn_advantages.is_empty());
+        assert_eq!(empty.anchor_group_count, 0);
+
+        let single = compute_gigpo_step_advantages_internal(
+            &[f64::NAN],
+            &[vec![f64::INFINITY]],
+            &[vec![42]],
+            1.0,
+            0.5,
+            0.98,
+            true,
+        );
+        assert_eq!(single.episode_advantages, vec![0.0]);
+        assert_eq!(single.turn_advantages, vec![vec![0.0]]);
+    }
+
+    #[test]
+    fn test_batch_expand_turn_advantages_masking_and_clamping() {
+        let turn_advs = vec![vec![1.5, -0.5], vec![0.25]];
+        let spans = vec![vec![(2, 4), (6, 12)], vec![(5, 3)]];
+        let flat = batch_expand_turn_advantages_internal(&turn_advs, &spans, 8);
+        assert_eq!(flat.len(), 16);
+        // Row 0: [0, 0, 1.5, 1.5, 0, 0, -0.5, -0.5]
+        assert_eq!(flat[0], 0.0);
+        assert_eq!(flat[1], 0.0);
+        assert_eq!(flat[2], 1.5);
+        assert_eq!(flat[3], 1.5);
+        assert_eq!(flat[4], 0.0);
+        assert_eq!(flat[6], -0.5);
+        assert_eq!(flat[7], -0.5);
+        // Row 1: inverted span (5, 3) ignored -> all zeros
+        assert!(flat[8..16].iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn test_opd_reverse_kl_advantages_and_hybrid_blend() {
+        let student = vec![-2.0, -1.0, -0.5, -3.0];
+        let teacher = vec![-1.0, -1.0, -2.5, -0.1];
+        let mask = vec![1.0, 1.0, 1.0, 0.0];
+        let rl_adv = vec![0.5, -0.2, 0.1, 9.0];
+
+        let res = compute_opd_reverse_kl_advantages_internal(
+            &student,
+            &teacher,
+            &mask,
+            Some(&rl_adv),
+            2,
+            2,
+            0.5,
+            1.0,
+            1.5,
+            false,
+        );
+        assert_eq!(res.active_tokens, 3);
+        // Token 0: gap = +1.0 (unclipped), adv = 1.0*0.5 + 0.5*1.0 = 1.0
+        assert!((res.advantages[0] - 1.0).abs() < 1e-12);
+        // Token 1: gap = 0.0, adv = -0.2
+        assert!((res.advantages[1] - (-0.2)).abs() < 1e-12);
+        // Token 2: gap = -2.0 -> clipped to -1.5, adv = 0.1 + 0.5*(-1.5) = -0.65
+        assert!((res.advantages[2] - (-0.65)).abs() < 1e-12);
+        // Token 3: masked out -> exact 0.0
+        assert_eq!(res.advantages[3], 0.0);
+        assert!((res.clipped_fraction - (1.0 / 3.0)).abs() < 1e-12);
+        assert!(res.reverse_kl_mean > 0.0);
+    }
+
+    #[test]
+    fn test_tree_rpo_star_matches_dr_grpo_and_branch_zero_sum() {
+        // Depth-1 star tree matches Dr. GRPO exactly
+        let star = compute_tree_branch_advantages_internal(
+            &[-1, 0, 0, 0, 0],
+            &[0.0, 0.2, 0.8, 1.0, 0.0],
+            &[false, true, true, true, true],
+            1.0,
+            false,
+            false,
+        )
+        .expect("valid star tree");
+        let dr = compute_dr_grpo_advantages_for_group(&[0.2, 0.8, 1.0, 0.0]);
+        assert_eq!(star.branch_point_count, 1);
+        assert_eq!(star.leaf_count, 4);
+        assert_eq!(star.node_advantages[0], 0.0);
+        for i in 0..4 {
+            assert!((star.node_advantages[i + 1] - dr[i]).abs() < 1e-12);
+        }
+
+        // Depth-2 branching tree: root 0 -> branches (1, 2); 1 -> leaves (3: 1.0, 4: 0.6); 2 -> leaves (5: 0.2, 6: 0.0)
+        // V(1)=0.8, V(2)=0.1, V(0)=0.45; A(1)=+0.35, A(2)=-0.35; A(3)=+0.2, A(4)=-0.2; A(5)=+0.1, A(6)=-0.1
+        let tree = compute_tree_branch_advantages_internal(
+            &[-1, 0, 0, 1, 1, 2, 2],
+            &[0.0, 0.0, 0.0, 1.0, 0.6, 0.2, 0.0],
+            &[false, false, false, true, true, true, true],
+            1.0,
+            false,
+            false,
+        )
+        .expect("valid depth-2 tree");
+        assert_eq!(tree.branch_point_count, 3);
+        assert_eq!(tree.leaf_count, 4);
+        assert_eq!(tree.max_depth, 2);
+        // Prefix sharing saves 2 out of 8 edge traversals (25%)
+        assert!((tree.prefix_sharing_savings - 0.25).abs() < 1e-12);
+        assert!((tree.node_values[1] - 0.8).abs() < 1e-12);
+        assert!((tree.node_values[2] - 0.1).abs() < 1e-12);
+        assert!((tree.node_advantages[1] - 0.35).abs() < 1e-12);
+        assert!((tree.node_advantages[2] - (-0.35)).abs() < 1e-12);
+        assert!((tree.node_advantages[3] + tree.node_advantages[4]).abs() < 1e-12);
+        assert!((tree.node_advantages[5] + tree.node_advantages[6]).abs() < 1e-12);
+
+        // Cycle rejected fail-closed
+        assert!(compute_tree_branch_advantages_internal(
+            &[1, 0],
+            &[0.0, 0.0],
+            &[false, false],
+            1.0,
+            false,
+            false,
+        )
+        .is_err());
     }
 }

@@ -661,6 +661,35 @@ export function initAutopilotAndMcpPanel({
         `unguarded Δ=${Number(ps.unguarded_parameter_l2_delta ?? 0).toFixed(4)}`;
       bodyEl.appendChild(stressCard);
     }
+
+    if (sc.turn_credit_ablation) {
+      const tc = sc.turn_credit_ablation;
+      const tcCard = document.createElement('div');
+      tcCard.style.cssText =
+        'padding:5px 6px;border-radius:5px;background:rgba(99,102,241,0.16);margin-top:4px;font-size:10px;';
+      tcCard.className = 'mono';
+      const tcBadge = tc.proof_passed ? '🧠 GiGPO PASS' : '⚠️ GiGPO CHECK';
+      tcCard.textContent =
+        `${tcBadge} · GiGPO ${Math.round(Number(tc.gigpo_step_credit_accuracy ?? 0) * 100)}% vs ` +
+        `Scalar ${Math.round(Number(tc.scalar_step_credit_accuracy ?? 0) * 100)}% · ` +
+        `anchors=${Number(tc.anchor_group_count ?? 0)} · ` +
+        `leak=${tc.zero_prompt_leakage ? '0.0' : 'WARN'}`;
+      bodyEl.appendChild(tcCard);
+    }
+
+    if (sc.opd_distillation_proof) {
+      const opd = sc.opd_distillation_proof;
+      const opdCard = document.createElement('div');
+      opdCard.style.cssText =
+        'padding:5px 6px;border-radius:5px;background:rgba(14,165,233,0.16);margin-top:4px;font-size:10px;';
+      opdCard.className = 'mono';
+      const opdBadge = opd.proof_passed ? '⚡ OPD PASS' : '⚠️ OPD CHECK';
+      opdCard.textContent =
+        `${opdBadge} · Rev-KL ${Number(opd.initial_reverse_kl_k3 ?? 0).toFixed(3)}→` +
+        `${Number(opd.final_reverse_kl_k3 ?? 0).toFixed(3)} (${Number(opd.kl_reduction_pct ?? 0).toFixed(1)}%) · ` +
+        `steps=${Number(opd.opd_optimizer_steps ?? 0)} vs raw=${Number(opd.outcome_only_optimizer_steps ?? 0)}`;
+      bodyEl.appendChild(opdCard);
+    }
   };
 
   const loadRlBenchmark = async () => {

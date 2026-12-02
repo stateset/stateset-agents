@@ -609,7 +609,7 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "studio_rl_benchmark",
-        "Run a controlled multi-algorithm RL benchmark scorecard comparing dr_cispo, gspo, dapo, grpo, cispo, and dr_grpo from identical initial weights on compiled verifiable sandboxes with Rust v0.3.0 ESS/KL stability scoring and poisoned stale-batch stress testing.",
+        "Run a controlled multi-algorithm RL benchmark scorecard comparing dr_cispo, gspo, dapo, grpo, cispo, and dr_grpo from identical initial weights on compiled verifiable sandboxes with Rust v0.4.0 ESS/KL stability scoring, poisoned stale-batch stress testing, and GiGPO multi-turn credit ablation.",
         {
             "objectives": {"type": "array", "items": {"type": "string"}},
             "rounds": {"type": "integer", "default": 2},
@@ -618,8 +618,78 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
             "rollout_health_guard": {"type": "boolean", "default": True},
             "include_poisoned_stress_test": {"type": "boolean", "default": True},
             "include_rust_kernel_bench": {"type": "boolean", "default": True},
+            "include_turn_credit_ablation": {"type": "boolean", "default": True},
         },
         [],
+        read_only=True,
+    ),
+    _tool_spec(
+        "studio_turn_credit_audit",
+        "Audit multi-turn agentic RL trajectories with Rust v0.4.0 GiGPO (Group-in-Group Policy Optimization) macro episode + micro anchor-state step credit assignment and optional [B, seq_len] token-span expansion.",
+        {
+            "episodes": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "terminal_reward": {"type": "number"},
+                        "turn_process_rewards": {
+                            "type": "array",
+                            "items": {"type": "number"},
+                        },
+                        "turn_state_hashes": {
+                            "type": "array",
+                            "items": {},
+                        },
+                    },
+                },
+            },
+            "episode_weight": {"type": "number", "default": 1.0},
+            "step_weight": {"type": "number", "default": 0.5},
+            "gamma": {"type": "number", "default": 0.98},
+            "normalize_std": {"type": "boolean", "default": False},
+            "turn_spans": {"type": "array"},
+            "seq_len": {"type": "integer"},
+        },
+        ["episodes"],
+        read_only=True,
+    ),
+    _tool_spec(
+        "studio_opd_preview",
+        "Compute dense per-token On-Policy Reverse-KL Policy Distillation (OPD) advantages and optional verifiable RL/GiGPO hybrid blending using Rust v0.4.0.",
+        {
+            "student_logprobs": {"type": "array"},
+            "teacher_logprobs": {"type": "array"},
+            "mask": {"type": "array"},
+            "rl_advantages": {"type": "array"},
+            "opd_coef": {"type": "number", "default": 1.0},
+            "rl_coef": {"type": "number", "default": 1.0},
+            "adv_clip": {"type": "number", "default": 5.0},
+            "center_per_token": {"type": "boolean", "default": False},
+        },
+        ["student_logprobs", "teacher_logprobs"],
+        read_only=True,
+    ),
+    _tool_spec(
+        "studio_tree_credit_audit",
+        "Compute bottom-up TreeRPO / TreePO branching credit assignment, zero-sum sibling advantages, and KV-prefix sharing savings over a rollout tree using Rust v0.4.0.",
+        {
+            "nodes": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "parent_id": {"type": "integer"},
+                        "reward": {"type": "number"},
+                        "is_leaf": {"type": "boolean"},
+                    },
+                },
+            },
+            "gamma": {"type": "number", "default": 1.0},
+            "normalize_std": {"type": "boolean", "default": False},
+            "leave_one_out": {"type": "boolean", "default": False},
+        },
+        ["nodes"],
         read_only=True,
     ),
 ]
@@ -1738,6 +1808,9 @@ def _dispatch_studio_tool(
             ),
             include_rust_kernel_bench=bool(args.get("include_rust_kernel_bench", True)),
             rust_bench_repeats=max(1, min(5, int(args.get("rust_bench_repeats", 2)))),
+            include_turn_credit_ablation=bool(
+                args.get("include_turn_credit_ablation", True)
+            ),
         )
         scorecard = run_rl_benchmark(bench_cfg)
         payload = scorecard.to_dict()
@@ -1748,6 +1821,111 @@ def _dispatch_studio_tool(
             False,
             "forward",
             f"RL Benchmark complete: top={scorecard.top_objective} ({len(scorecard.objectives)} objectives)",
+        )
+
+    if name == "studio_turn_credit_audit":
+        from ..core import rust_accelerator
+        from ..training.turn_credit import compute_gigpo_turn_advantages
+
+        raw_episodes = args.get("episodes")
+        if not isinstance(raw_episodes, list) or not raw_episodes:
+            raise ValueError("episodes must be a non-empty list of trajectory objects")
+        res = compute_gigpo_turn_advantages(
+            raw_episodes,
+            episode_weight=float(args.get("episode_weight", 1.0)),
+            step_weight=float(args.get("step_weight", 0.5)),
+            gamma=float(args.get("gamma", 0.98)),
+            normalize_std=bool(args.get("normalize_std", False)),
+        )
+        audit_payload: dict[str, Any] = {
+            "episodes": [
+                {
+                    "episode_index": ep.episode_index,
+                    "terminal_reward": ep.terminal_reward,
+                    "turn_returns": list(ep.turn_returns),
+                    "turn_advantages": list(ep.turn_advantages),
+                    "mean_advantage": ep.mean_advantage,
+                }
+                for ep in res.episodes
+            ],
+            "episode_advantages": list(res.episode_advantages),
+            "step_advantages": [list(row) for row in res.step_advantages],
+            "anchor_group_count": res.anchor_group_count,
+            "shared_step_fraction": res.shared_step_fraction,
+            "rust_accelerated": res.rust_accelerated,
+        }
+        raw_spans = args.get("turn_spans")
+        raw_seq_len = args.get("seq_len")
+        if isinstance(raw_spans, list) and raw_seq_len is not None:
+            seq_len = max(1, min(16384, int(raw_seq_len)))
+            turn_advs = [list(ep.turn_advantages) for ep in res.episodes]
+            spans = [
+                [(int(pair[0]), int(pair[1])) for pair in row]
+                for row in raw_spans
+                if isinstance(row, list)
+            ]
+            audit_payload["token_advantages"] = (
+                rust_accelerator.batch_expand_turn_advantages(
+                    turn_advs, spans, seq_len
+                ).tolist()
+            )
+        return (
+            audit_payload,
+            False,
+            "forward",
+            f"GiGPO Turn Credit audit: {len(res.episodes)} episodes (anchors={res.anchor_group_count})",
+        )
+
+    if name == "studio_opd_preview":
+        from ..training.on_policy_distill import compute_hybrid_opd_advantages
+
+        s_lp = args.get("student_logprobs")
+        t_lp = args.get("teacher_logprobs")
+        if s_lp is None or t_lp is None:
+            raise ValueError("student_logprobs and teacher_logprobs are required")
+        opd_res = compute_hybrid_opd_advantages(
+            s_lp,
+            t_lp,
+            args.get("mask"),
+            rl_advantages=args.get("rl_advantages"),
+            opd_coef=float(args.get("opd_coef", 1.0)),
+            rl_coef=float(args.get("rl_coef", 1.0)),
+            adv_clip=float(args.get("adv_clip", 5.0)),
+            center_per_token=bool(args.get("center_per_token", False)),
+        )
+        opd_payload = {
+            "advantages": opd_res["advantages"].tolist(),
+            "reverse_kl_mean": round(float(opd_res["reverse_kl_mean"]), 6),
+            "mean_logprob_gap": round(float(opd_res["mean_logprob_gap"]), 6),
+            "clipped_fraction": round(float(opd_res["clipped_fraction"]), 6),
+            "active_tokens": int(opd_res["active_tokens"]),
+            "rust_accelerated": bool(opd_res["rust_accelerated"]),
+        }
+        return (
+            opd_payload,
+            False,
+            "forward",
+            f"OPD Reverse-KL preview: KL={opd_payload['reverse_kl_mean']:.4f} (tokens={opd_payload['active_tokens']})",
+        )
+
+    if name == "studio_tree_credit_audit":
+        from ..training.on_policy_distill import compute_tree_rpo_credits
+
+        raw_nodes = args.get("nodes")
+        if not isinstance(raw_nodes, list) or not raw_nodes:
+            raise ValueError("nodes must be a non-empty list of rollout tree nodes")
+        tree_res = compute_tree_rpo_credits(
+            raw_nodes,
+            gamma=float(args.get("gamma", 1.0)),
+            normalize_std=bool(args.get("normalize_std", False)),
+            leave_one_out=bool(args.get("leave_one_out", False)),
+        )
+        tree_payload = tree_res.to_dict()
+        return (
+            tree_payload,
+            False,
+            "forward",
+            f"TreeRPO audit: {tree_res.leaf_count} leaves, {tree_res.branch_point_count} forks",
         )
 
     raise KeyError(f"Unknown MCP tool: {name}")

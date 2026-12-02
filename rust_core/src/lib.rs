@@ -33,8 +33,8 @@ pub use rewards::{
 mod python_bindings {
     use pyo3::prelude::*;
     use pyo3::types::PyDict;
-    use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, ToPyArray as _};
-    use ndarray::Array1;
+    use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, ToPyArray as _};
+    use ndarray::{Array1, Array2};
     use rayon::prelude::*;
     use std::collections::HashMap;
 
@@ -908,11 +908,214 @@ fn compute_sequence_ratio_stats<'py>(
     Ok(out)
 }
 
+/// Compute GiGPO (Group-in-Group Policy Optimization) macro episode + micro
+/// anchor-state step-group advantages across multi-turn agent trajectories.
+#[pyfunction]
+#[pyo3(signature = (episode_rewards, step_rewards, anchor_state_ids, episode_weight=1.0, step_weight=0.5, gamma=0.98, normalize_std=false))]
+#[allow(clippy::too_many_arguments)]
+fn compute_gigpo_step_advantages<'py>(
+    py: Python<'py>,
+    episode_rewards: Vec<f64>,
+    step_rewards: Vec<Vec<f64>>,
+    anchor_state_ids: Vec<Vec<u64>>,
+    episode_weight: f64,
+    step_weight: f64,
+    gamma: f64,
+    normalize_std: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let res = py.detach(|| {
+        advantage::compute_gigpo_step_advantages_internal(
+            &episode_rewards,
+            &step_rewards,
+            &anchor_state_ids,
+            episode_weight,
+            step_weight,
+            gamma,
+            normalize_std,
+        )
+    });
+    let out = PyDict::new(py);
+    out.set_item("episode_advantages", res.episode_advantages)?;
+    out.set_item("step_returns", res.step_returns)?;
+    out.set_item("step_advantages", res.step_advantages)?;
+    out.set_item("turn_advantages", res.turn_advantages)?;
+    out.set_item("anchor_group_count", res.anchor_group_count)?;
+    out.set_item("shared_step_fraction", res.shared_step_fraction)?;
+    Ok(out)
+}
+
+/// Rayon-parallel expansion of ragged per-turn advantages onto a ``[B, seq_len]``
+/// float64 NumPy matrix (prompt / observation / pad tokens remain exact ``0.0``).
+#[pyfunction]
+fn batch_expand_turn_advantages<'py>(
+    py: Python<'py>,
+    turn_advantages: Vec<Vec<f64>>,
+    turn_spans: Vec<Vec<(usize, usize)>>,
+    seq_len: usize,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let bsz = turn_advantages.len();
+    let flat: Vec<f64> = py.detach(|| {
+        if bsz == 0 || seq_len == 0 {
+            return vec![];
+        }
+        if bsz >= 32 {
+            let mut out = vec![0.0_f64; bsz * seq_len];
+            out.par_chunks_mut(seq_len)
+                .enumerate()
+                .for_each(|(b, row)| {
+                    let advs = &turn_advantages[b];
+                    if let Some(spans) = turn_spans.get(b) {
+                        for (&adv, &(s, e)) in advs.iter().zip(spans.iter()) {
+                            let lo = s.min(seq_len);
+                            let hi = e.min(seq_len);
+                            if lo < hi {
+                                let clean = if adv.is_finite() { adv } else { 0.0 };
+                                row[lo..hi].fill(clean);
+                            }
+                        }
+                    }
+                });
+            out
+        } else {
+            advantage::batch_expand_turn_advantages_internal(
+                &turn_advantages,
+                &turn_spans,
+                seq_len,
+            )
+        }
+    });
+    let arr = Array2::from_shape_vec((bsz, seq_len), flat)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("Shape error: {e}")))?;
+    Ok(arr.to_pyarray(py))
+}
+
+/// Compute dense per-token On-Policy Reverse-KL Distillation (OPD) advantages
+/// optionally blended with verifiable RL/GiGPO token advantages over ``[B, T]``.
+#[pyfunction]
+#[pyo3(signature = (student_logprobs, teacher_logprobs, mask, rl_advantages=None, opd_coef=1.0, rl_coef=1.0, adv_clip=5.0, center_per_token=false))]
+#[allow(clippy::too_many_arguments)]
+fn compute_opd_reverse_kl_advantages<'py>(
+    py: Python<'py>,
+    student_logprobs: PyReadonlyArray2<'py, f64>,
+    teacher_logprobs: PyReadonlyArray2<'py, f64>,
+    mask: PyReadonlyArray2<'py, f64>,
+    rl_advantages: Option<PyReadonlyArray2<'py, f64>>,
+    opd_coef: f64,
+    rl_coef: f64,
+    adv_clip: f64,
+    center_per_token: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let s = student_logprobs.as_array();
+    let t = teacher_logprobs.as_array();
+    let m = mask.as_array();
+    let (bsz, seq_len) = s.dim();
+    if t.dim() != (bsz, seq_len) || m.dim() != (bsz, seq_len) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "Shape mismatch between student_logprobs, teacher_logprobs, and mask",
+        ));
+    }
+    let rl_vec: Option<Vec<f64>> = match rl_advantages {
+        Some(ref r_arr) => {
+            let r = r_arr.as_array();
+            if r.dim() != (bsz, seq_len) {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "Shape mismatch between rl_advantages and student_logprobs",
+                ));
+            }
+            Some(if let Some(sl) = r.as_slice() {
+                sl.to_vec()
+            } else {
+                r.iter().copied().collect()
+            })
+        }
+        None => None,
+    };
+
+    let s_vec: Vec<f64> = if let Some(sl) = s.as_slice() {
+        sl.to_vec()
+    } else {
+        s.iter().copied().collect()
+    };
+    let t_vec: Vec<f64> = if let Some(sl) = t.as_slice() {
+        sl.to_vec()
+    } else {
+        t.iter().copied().collect()
+    };
+    let m_vec: Vec<f64> = if let Some(sl) = m.as_slice() {
+        sl.to_vec()
+    } else {
+        m.iter().copied().collect()
+    };
+
+    let res = py.detach(|| {
+        advantage::compute_opd_reverse_kl_advantages_internal(
+            &s_vec,
+            &t_vec,
+            &m_vec,
+            rl_vec.as_deref(),
+            bsz,
+            seq_len,
+            opd_coef,
+            rl_coef,
+            adv_clip,
+            center_per_token,
+        )
+    });
+
+    let arr = Array2::from_shape_vec((bsz, seq_len), res.advantages)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("Shape error: {e}")))?;
+    let out = PyDict::new(py);
+    out.set_item("advantages", arr.to_pyarray(py))?;
+    out.set_item("reverse_kl_mean", res.reverse_kl_mean)?;
+    out.set_item("mean_logprob_gap", res.mean_logprob_gap)?;
+    out.set_item("clipped_fraction", res.clipped_fraction)?;
+    out.set_item("active_tokens", res.active_tokens)?;
+    Ok(out)
+}
+
+/// Bottom-up TreeRPO / TreePO branching credit assignment over a rollout tree.
+#[pyfunction]
+#[pyo3(signature = (parent_ids, node_rewards, is_leaf, gamma=1.0, normalize_std=false, leave_one_out=false))]
+fn compute_tree_branch_advantages<'py>(
+    py: Python<'py>,
+    parent_ids: Vec<i64>,
+    node_rewards: Vec<f64>,
+    is_leaf: Vec<bool>,
+    gamma: f64,
+    normalize_std: bool,
+    leave_one_out: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let res = py
+        .detach(|| {
+            advantage::compute_tree_branch_advantages_internal(
+                &parent_ids,
+                &node_rewards,
+                &is_leaf,
+                gamma,
+                normalize_std,
+                leave_one_out,
+            )
+        })
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let out = PyDict::new(py);
+    out.set_item("node_values", res.node_values)?;
+    out.set_item("node_advantages", res.node_advantages)?;
+    out.set_item("branch_point_count", res.branch_point_count)?;
+    out.set_item("leaf_count", res.leaf_count)?;
+    out.set_item("max_depth", res.max_depth)?;
+    out.set_item("prefix_sharing_savings", res.prefix_sharing_savings)?;
+    Ok(out)
+}
+
 /// Python module definition
 #[pymodule]
 fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_group_advantages, m)?)?;
     m.add_function(wrap_pyfunction!(compute_dr_grpo_advantages, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_gigpo_step_advantages, m)?)?;
+    m.add_function(wrap_pyfunction!(batch_expand_turn_advantages, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_opd_reverse_kl_advantages, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_tree_branch_advantages, m)?)?;
     m.add_function(wrap_pyfunction!(compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(batch_compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(normalize_rewards, m)?)?;

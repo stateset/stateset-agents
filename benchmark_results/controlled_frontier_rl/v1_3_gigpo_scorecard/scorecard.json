@@ -1,0 +1,224 @@
+{
+  "schema_version": 1,
+  "config_sha256": "a8e0638299b1e4c523eb3ed7f60672c771cc6182c6bfae4400d29616c79929b7",
+  "metrics_sha256": "16e609a44b65069596475c24c95519d8567bf862b844fc62dc1d65b1472f82f6",
+  "created_at": "2026-12-01T23:48:25.250399+00:00",
+  "config": {
+    "objectives": [
+      "dr_cispo",
+      "gspo",
+      "dapo",
+      "grpo"
+    ],
+    "rounds": 3,
+    "group_size": 4,
+    "update_epochs": 1,
+    "learning_rate": 0.001,
+    "seed": 42,
+    "rollout_health_guard": true,
+    "health_max_kl": 0.15,
+    "health_min_ess_ratio": 0.25,
+    "include_poisoned_stress_test": true,
+    "include_rust_kernel_bench": true,
+    "rust_bench_repeats": 3,
+    "traces_path": null,
+    "include_turn_credit_ablation": true,
+    "include_opd_proof": true
+  },
+  "sandbox_summary": {
+    "compiled_count": 3,
+    "all_canaries_passed": true,
+    "mean_separation_margin": 0.8431,
+    "length_penalty": 0.0,
+    "manifest_sha256": "05a6fcb097b35e45669910f516038a8b5991d91b2434d2c194aa0ca8cda0ce40"
+  },
+  "objectives": [
+    {
+      "objective": "dr_cispo",
+      "rounds_completed": 3,
+      "total_episodes": 36,
+      "optimizer_steps": 9,
+      "skipped_unhealthy_steps": 0,
+      "initial_loss": -1.2e-05,
+      "final_loss": -3.7e-05,
+      "mean_reward": 0.6625,
+      "criteria_pass_rate": 0.7083,
+      "issue_group_pass_rate": 0.6667,
+      "mean_ess_ratio": 0.9648,
+      "mean_kl_k3": 0.02013,
+      "mean_clip_fraction": 0.0,
+      "max_ratio": 1.6708,
+      "worst_health_action": "THROTTLE_ROLLOUTS",
+      "parameter_l2_delta": 0.17764,
+      "elapsed_ms": 23939.59,
+      "stability_score": 83.02
+    },
+    {
+      "objective": "gspo",
+      "rounds_completed": 3,
+      "total_episodes": 36,
+      "optimizer_steps": 9,
+      "skipped_unhealthy_steps": 0,
+      "initial_loss": 0.003469,
+      "final_loss": 0.020685,
+      "mean_reward": 0.6625,
+      "criteria_pass_rate": 0.7083,
+      "issue_group_pass_rate": 0.6667,
+      "mean_ess_ratio": 0.9648,
+      "mean_kl_k3": 0.02013,
+      "mean_clip_fraction": 0.0,
+      "max_ratio": 1.6708,
+      "worst_health_action": "THROTTLE_ROLLOUTS",
+      "parameter_l2_delta": 0.176039,
+      "elapsed_ms": 109.5,
+      "stability_score": 83.02
+    },
+    {
+      "objective": "dapo",
+      "rounds_completed": 3,
+      "total_episodes": 36,
+      "optimizer_steps": 9,
+      "skipped_unhealthy_steps": 0,
+      "initial_loss": 0.015035,
+      "final_loss": 0.036747,
+      "mean_reward": 0.6625,
+      "criteria_pass_rate": 0.7083,
+      "issue_group_pass_rate": 0.6667,
+      "mean_ess_ratio": 0.9648,
+      "mean_kl_k3": 0.02013,
+      "mean_clip_fraction": 0.3287,
+      "max_ratio": 1.6708,
+      "worst_health_action": "THROTTLE_ROLLOUTS",
+      "parameter_l2_delta": 0.174886,
+      "elapsed_ms": 93.17,
+      "stability_score": 79.73
+    },
+    {
+      "objective": "grpo",
+      "rounds_completed": 3,
+      "total_episodes": 36,
+      "optimizer_steps": 9,
+      "skipped_unhealthy_steps": 0,
+      "initial_loss": 0.015035,
+      "final_loss": 0.036747,
+      "mean_reward": 0.6625,
+      "criteria_pass_rate": 0.7083,
+      "issue_group_pass_rate": 0.6667,
+      "mean_ess_ratio": 0.9648,
+      "mean_kl_k3": 0.02013,
+      "mean_clip_fraction": 0.3287,
+      "max_ratio": 1.6708,
+      "worst_health_action": "THROTTLE_ROLLOUTS",
+      "parameter_l2_delta": 0.174886,
+      "elapsed_ms": 179.52,
+      "stability_score": 79.73
+    }
+  ],
+  "top_objective": "dr_cispo",
+  "poisoned_guard_stress": {
+    "guarded_health_action": "ROLLBACK",
+    "guarded_skipped_steps": 1,
+    "guarded_parameter_l2_delta": 0.0,
+    "unguarded_parameter_l2_delta": 0.002833,
+    "weights_protected": true,
+    "reasons": [
+      "kl_k3_critical:10.2464>0.3000"
+    ]
+  },
+  "turn_credit_ablation": {
+    "scalar_good_early_turn_adv": -0.125,
+    "scalar_bad_early_turn_adv": 0.125,
+    "gigpo_good_early_turn_adv": 0.0375,
+    "gigpo_bad_early_turn_adv": -0.0375,
+    "scalar_step_credit_accuracy": 0.0,
+    "gigpo_step_credit_accuracy": 1.0,
+    "anchor_group_count": 1,
+    "shared_step_fraction": 0.5,
+    "zero_prompt_leakage": true,
+    "gigpo_parameter_l2_delta": 0.029567,
+    "scalar_parameter_l2_delta": 0.031274,
+    "rust_accelerated": true,
+    "proof_passed": true
+  },
+  "opd_distillation_proof": {
+    "initial_reverse_kl_k3": 0.68072,
+    "final_reverse_kl_k3": 0.020913,
+    "kl_reduction_pct": 96.93,
+    "opd_optimizer_steps": 4,
+    "outcome_only_optimizer_steps": 0,
+    "opd_parameter_l2_delta": 2.872361,
+    "outcome_only_parameter_l2_delta": 0.0,
+    "rust_accelerated": true,
+    "proof_passed": true
+  },
+  "rust_kernel_benchmark": {
+    "rust_available": true,
+    "rust_core_version": "0.4.0",
+    "repeats": 3,
+    "kernels": {
+      "compute_dr_grpo_advantages": {
+        "rust_ms": 0.064,
+        "python_ms": 0.232,
+        "speedup_x": 3.62,
+        "max_abs_err": 2.220446049250313e-16
+      },
+      "compute_dr_cispo_batch_loss": {
+        "rust_ms": 0.553,
+        "python_ms": 1.569,
+        "speedup_x": 2.84,
+        "max_abs_err": 2.220446049250313e-16
+      },
+      "batch_score_hierarchical_rubrics": {
+        "rust_ms": 0.5,
+        "python_ms": 32.968,
+        "speedup_x": 65.94,
+        "max_abs_err": 0.0
+      },
+      "batch_compute_gae": {
+        "rust_ms": 0.653,
+        "python_ms": 27.831,
+        "speedup_x": 42.62,
+        "max_abs_err": 0.0
+      },
+      "compute_token_kl_divergence": {
+        "rust_ms": 2.369,
+        "python_ms": 0.509,
+        "speedup_x": 0.21,
+        "max_abs_err": 5.551115123125783e-17
+      },
+      "compute_sequence_ratio_stats": {
+        "rust_ms": 0.575,
+        "python_ms": 1.163,
+        "speedup_x": 2.02,
+        "max_abs_err": 3.637978807091713e-12
+      },
+      "compute_gigpo_step_advantages": {
+        "rust_ms": 1.743,
+        "python_ms": 10.98,
+        "speedup_x": 6.3,
+        "max_abs_err": 6.661338147750939e-16
+      },
+      "batch_expand_turn_advantages": {
+        "rust_ms": 1.846,
+        "python_ms": 13.634,
+        "speedup_x": 7.39,
+        "max_abs_err": 0.0
+      },
+      "compute_opd_reverse_kl_advantages": {
+        "rust_ms": 0.7,
+        "python_ms": 0.915,
+        "speedup_x": 1.31,
+        "max_abs_err": 2.3314683517128287e-15
+      },
+      "compute_tree_branch_advantages": {
+        "rust_ms": 0.181,
+        "python_ms": 3.656,
+        "speedup_x": 20.2,
+        "max_abs_err": 1.1102230246251565e-16
+      }
+    }
+  },
+  "output_dir": "benchmark_results/controlled_frontier_rl/v1_3_gigpo_scorecard",
+  "json_path": "benchmark_results/controlled_frontier_rl/v1_3_gigpo_scorecard/scorecard.json",
+  "markdown_path": "benchmark_results/controlled_frontier_rl/v1_3_gigpo_scorecard/scorecard.md"
+}

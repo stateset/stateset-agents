@@ -23,6 +23,7 @@ Zero eager ``torch`` imports.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Sequence
@@ -651,6 +652,69 @@ class ClientMatterSandbox:
         self._steps_taken: int = 0
         self._files_read: list[str] = []
         self._queries: list[str] = []
+        self._listed_files: bool = False
+        self._seen_files_for_scoring: set[str] = set()
+        self._seen_queries_for_scoring: set[str] = set()
+
+    def state_fingerprint(self) -> int:
+        """Return a deterministic 64-bit canonical anchor-state ID for GiGPO grouping.
+
+        Episodes at the same evidentiary milestone (same matter, same set of
+        read documents, draft presence, and completion flag) hash to the exact
+        same 64-bit integer regardless of document read ordering.
+        """
+        payload = json.dumps(
+            {
+                "matter_id": self.task.matter_id,
+                "files_read": sorted(self._files_read),
+                "has_draft": bool(self._draft_content),
+                "draft_rev_bucket": min(self._draft_revisions, 3),
+                "completed": self._completed,
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+        digest = hashlib.blake2b(payload, digest_size=8).digest()
+        return int.from_bytes(digest, byteorder="little", signed=False)
+
+    def score_tool_step(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        result: dict[str, Any],
+    ) -> float:
+        """Return a bounded, anti-farming deterministic process reward for one tool call."""
+        if bool(result.get("isError")):
+            return -0.25
+        if name == "list_matter_files":
+            if not self._listed_files:
+                self._listed_files = True
+                return 0.08
+            return 0.0
+        if name == "search_matter":
+            query_norm = str(arguments.get("query") or "").strip().lower()
+            if not query_norm or query_norm in self._seen_queries_for_scoring:
+                return 0.0
+            self._seen_queries_for_scoring.add(query_norm)
+            return 0.12 if int(result.get("match_count") or 0) > 0 else -0.05
+        if name == "read_document":
+            fname = str(result.get("filename") or "")
+            if not fname or fname in self._seen_files_for_scoring:
+                return 0.0
+            self._seen_files_for_scoring.add(fname)
+            doc = self._docs.get(fname)
+            if doc is not None and doc.is_key:
+                return 0.25
+            return -0.05
+        if name == "draft_work_product":
+            chars = int(result.get("characters") or 0)
+            return 0.20 if chars >= 60 else 0.05
+        if name == "signal_complete":
+            key_set = set(self.task.key_filenames)
+            read_key = bool(set(self._files_read) & key_set)
+            if self._draft_content and read_key:
+                return 0.10
+            return -0.10
+        return 0.0
 
     @property
     def completed(self) -> bool:

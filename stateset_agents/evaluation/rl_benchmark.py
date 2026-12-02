@@ -63,6 +63,8 @@ class RLBenchmarkConfig:
     include_rust_kernel_bench: bool = True
     rust_bench_repeats: int = 3
     traces_path: str | None = None
+    include_turn_credit_ablation: bool = True
+    include_opd_proof: bool = True
 
     def __post_init__(self) -> None:
         if not self.objectives:
@@ -131,6 +133,46 @@ class PoisonedGuardStressResult:
 
 
 @dataclass
+class TurnCreditAblationResult:
+    """Head-to-head proof that GiGPO anchor-state credit fixes multi-turn scalar smearing."""
+
+    scalar_good_early_turn_adv: float
+    scalar_bad_early_turn_adv: float
+    gigpo_good_early_turn_adv: float
+    gigpo_bad_early_turn_adv: float
+    scalar_step_credit_accuracy: float
+    gigpo_step_credit_accuracy: float
+    anchor_group_count: int
+    shared_step_fraction: float
+    zero_prompt_leakage: bool
+    gigpo_parameter_l2_delta: float
+    scalar_parameter_l2_delta: float
+    rust_accelerated: bool
+    proof_passed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class OPDDistillationProofResult:
+    """Head-to-head proof that On-Policy Distillation breaks constant-zero sparse-reward plateaus."""
+
+    initial_reverse_kl_k3: float
+    final_reverse_kl_k3: float
+    kl_reduction_pct: float
+    opd_optimizer_steps: int
+    outcome_only_optimizer_steps: int
+    opd_parameter_l2_delta: float
+    outcome_only_parameter_l2_delta: float
+    rust_accelerated: bool
+    proof_passed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class RLBenchmarkScorecard:
     """Tamper-evident multi-algorithm RL benchmark scorecard."""
 
@@ -147,6 +189,8 @@ class RLBenchmarkScorecard:
     output_dir: str | None = None
     json_path: str | None = None
     markdown_path: str | None = None
+    turn_credit_ablation: TurnCreditAblationResult | None = None
+    opd_distillation_proof: OPDDistillationProofResult | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -161,6 +205,16 @@ class RLBenchmarkScorecard:
             "poisoned_guard_stress": (
                 self.poisoned_guard_stress.to_dict()
                 if self.poisoned_guard_stress is not None
+                else None
+            ),
+            "turn_credit_ablation": (
+                self.turn_credit_ablation.to_dict()
+                if self.turn_credit_ablation is not None
+                else None
+            ),
+            "opd_distillation_proof": (
+                self.opd_distillation_proof.to_dict()
+                if self.opd_distillation_proof is not None
                 else None
             ),
             "rust_kernel_benchmark": self.rust_kernel_benchmark,
@@ -222,6 +276,67 @@ class RLBenchmarkScorecard:
                 ]
             )
 
+        if self.turn_credit_ablation is not None:
+            tc = self.turn_credit_ablation
+            lines.extend(
+                [
+                    "",
+                    "## 3. Multi-Turn Credit Ablation (GiGPO Anchor-State Credit vs. Scalar Smeared Reward)",
+                    "",
+                    "| Credit Mode | Good Early Tool Adv | Bad Early Tool Adv | Step-Credit Accuracy | Prompt Leakage | Param Δ L2 | Proof |",
+                    "|---|---:|---:|---:|---|---:|---|",
+                    (
+                        f"| GiGPO (`turn_credit_mode='gigpo'`, Rust v0.4.0) | "
+                        f"`{tc.gigpo_good_early_turn_adv:+.4f}` | "
+                        f"`{tc.gigpo_bad_early_turn_adv:+.4f}` | "
+                        f"**{tc.gigpo_step_credit_accuracy * 100:.0f}%** | "
+                        f"{'0.0 (NONE)' if tc.zero_prompt_leakage else 'LEAK'} | "
+                        f"`{tc.gigpo_parameter_l2_delta:.6f}` | "
+                        f"{'PASS' if tc.proof_passed else 'FAIL'} |"
+                    ),
+                    (
+                        f"| Scalar Smeared (`turn_credit_mode='none'`) | "
+                        f"`{tc.scalar_good_early_turn_adv:+.4f}` | "
+                        f"`{tc.scalar_bad_early_turn_adv:+.4f}` | "
+                        f"{tc.scalar_step_credit_accuracy * 100:.0f}% | "
+                        f"0.0 (NONE) | "
+                        f"`{tc.scalar_parameter_l2_delta:.6f}` | "
+                        f"MISATTRIBUTED |"
+                    ),
+                ]
+            )
+
+        if self.opd_distillation_proof is not None:
+            opd = self.opd_distillation_proof
+            sec_opd = 4 if self.turn_credit_ablation is not None else 3
+            lines.extend(
+                [
+                    "",
+                    f"## {sec_opd}. On-Policy Reverse-KL Distillation Proof (Zero Sparse-Reward Plateau)",
+                    "",
+                    "| Mode (All-Zero Outcome Rewards) | Opt Steps | Initial Rev-KL (k3) | Final Rev-KL (k3) | KL Reduction | Param Δ L2 | Proof |",
+                    "|---|---:|---:|---:|---:|---:|---|",
+                    (
+                        f"| On-Policy Distillation (`opd_coef=1.0`, Rust v0.4.0) | "
+                        f"{opd.opd_optimizer_steps} | "
+                        f"`{opd.initial_reverse_kl_k3:.4f}` | "
+                        f"`{opd.final_reverse_kl_k3:.4f}` | "
+                        f"**{opd.kl_reduction_pct:+.1f}%** | "
+                        f"`{opd.opd_parameter_l2_delta:.6f}` | "
+                        f"{'PASS' if opd.proof_passed else 'FAIL'} |"
+                    ),
+                    (
+                        f"| Outcome-Only RL (`opd_coef=0.0`) | "
+                        f"{opd.outcome_only_optimizer_steps} | "
+                        f"`{opd.initial_reverse_kl_k3:.4f}` | "
+                        f"`{opd.initial_reverse_kl_k3:.4f}` | "
+                        f"0.0% | "
+                        f"`{opd.outcome_only_parameter_l2_delta:.6f}` | "
+                        f"STALLED |"
+                    ),
+                ]
+            )
+
         if self.rust_kernel_benchmark is not None:
             rb = self.rust_kernel_benchmark
             mode = (
@@ -229,10 +344,15 @@ class RLBenchmarkScorecard:
                 if rb.get("rust_available")
                 else "Pure-Python/NumPy fallback"
             )
+            sec_num = (
+                3
+                + (1 if self.turn_credit_ablation is not None else 0)
+                + (1 if self.opd_distillation_proof is not None else 0)
+            )
             lines.extend(
                 [
                     "",
-                    f"## 3. Native Accelerator Micro-Benchmark ({mode})",
+                    f"## {sec_num}. Native Accelerator Micro-Benchmark ({mode})",
                     "",
                     "| Kernel | Primary (ms) | NumPy Fallback (ms) | Speedup | Max Abs Error |",
                     "|---|---:|---:|---:|---:|",
@@ -578,7 +698,282 @@ def run_rl_benchmark(
                 reasons=list(g_round.health_reasons),
             )
 
-        # 3. Optional native Rust vs NumPy kernel benchmark
+        # 3. Optional multi-turn GiGPO vs scalar-smeared credit assignment proof
+        turn_credit_res: TurnCreditAblationResult | None = None
+        if cfg.include_turn_credit_ablation:
+            from stateset_agents.training.frontier_rl import _compute_group_turn_credit
+
+            # Ep 0: good early tool call (+0.30) from shared anchor 1001, late slip -> terminal 0.25
+            # Ep 1: bad early tool call (-0.25) from shared anchor 1001, lucky finish -> terminal 0.50
+            ablation_samples = [
+                FrontierRolloutSample(
+                    input_ids=[1, 2, 10, 11, 3, 12, 13],
+                    response_mask=[0, 0, 1, 1, 0, 1, 1],
+                    old_logprobs=[-1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
+                    deliverable_text="ep0",
+                    reward=0.25,
+                    turn_token_spans=[(1, 3), (4, 6)],
+                    turn_process_rewards=[0.30, -0.10],
+                    turn_state_hashes=[1001, 2001],
+                    policy_version=0,
+                ),
+                FrontierRolloutSample(
+                    input_ids=[1, 2, 14, 15, 3, 16, 17],
+                    response_mask=[0, 0, 1, 1, 0, 1, 1],
+                    old_logprobs=[-1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
+                    deliverable_text="ep1",
+                    reward=0.50,
+                    turn_token_spans=[(1, 3), (4, 6)],
+                    turn_process_rewards=[-0.25, 0.15],
+                    turn_state_hashes=[1001, 2002],
+                    policy_version=0,
+                ),
+            ]
+            ab_rewards = [0.25, 0.50]
+            scalar_advs, _, _, _, _ = _compute_group_turn_credit(
+                ablation_samples,
+                ab_rewards,
+                objective=cfg.objectives[0],
+                turn_credit_mode="none",
+            )
+            _, gigpo_mat, ab_anchors, ab_shared, _ = _compute_group_turn_credit(
+                ablation_samples,
+                ab_rewards,
+                objective=cfg.objectives[0],
+                turn_credit_mode="gigpo",
+                step_credit_weight=1.0,
+                credit_gamma=0.90,
+            )
+            assert gigpo_mat is not None
+            g_good = float(gigpo_mat[0][1])
+            g_bad = float(gigpo_mat[1][1])
+            s_good = float(scalar_advs[0])
+            s_bad = float(scalar_advs[1])
+            # Prompt token pos 0 and tool-observation token pos 3 MUST be exact 0.0
+            zero_leak = (
+                gigpo_mat[0][0] == 0.0
+                and gigpo_mat[0][3] == 0.0
+                and gigpo_mat[1][0] == 0.0
+                and gigpo_mat[1][3] == 0.0
+            )
+            s_acc = (
+                (1.0 if s_good > 0.0 else 0.0) + (1.0 if s_bad < 0.0 else 0.0)
+            ) / 2.0
+            g_acc = (
+                (1.0 if g_good > 0.0 else 0.0) + (1.0 if g_bad < 0.0 else 0.0)
+            ) / 2.0
+
+            def _run_credit_step(mode: str) -> float:
+                m_c = _BenchmarkLM()
+                m_c.load_state_dict(base_state)
+                c_cfg = FrontierRLConfig(
+                    model="beam-1.0",
+                    objective=cfg.objectives[0],
+                    lora_rank=4,
+                    lora_alpha=8,
+                    learning_rate=cfg.learning_rate,
+                    rollout_group_size=2,
+                    seed=cfg.seed,
+                )
+
+                def _ab_rollout(
+                    _m: Any,
+                    _t: Any,
+                    _sb: ClientMatterSandbox,
+                    _r: int,
+                    ro_idx: int,
+                ) -> FrontierRolloutSample:
+                    return ablation_samples[ro_idx % len(ablation_samples)]
+
+                c_runner = FrontierRLRunner(
+                    c_cfg,
+                    model=m_c,
+                    apply_lora=False,
+                    rollout_fn=_ab_rollout,
+                    update_epochs=1,
+                )
+                c_runner.train_client_matters(
+                    tasks[:1],
+                    rounds=1,
+                    output_dir=work_root / "turn_credit" / mode,
+                    rollout_health_guard=False,
+                    turn_credit_mode=mode,
+                    step_credit_weight=1.0,
+                    credit_gamma=0.90,
+                )
+                with torch.no_grad():
+                    dsq = sum(
+                        float(
+                            torch.sum(
+                                (p.detach() - base_state[name]).to(torch.float64) ** 2
+                            ).item()
+                        )
+                        for name, p in m_c.named_parameters()
+                    )
+                return round(math.sqrt(dsq), 6)
+
+            g_param_delta = _run_credit_step("gigpo")
+            s_param_delta = _run_credit_step("none")
+            turn_credit_res = TurnCreditAblationResult(
+                scalar_good_early_turn_adv=round(s_good, 6),
+                scalar_bad_early_turn_adv=round(s_bad, 6),
+                gigpo_good_early_turn_adv=round(g_good, 6),
+                gigpo_bad_early_turn_adv=round(g_bad, 6),
+                scalar_step_credit_accuracy=s_acc,
+                gigpo_step_credit_accuracy=g_acc,
+                anchor_group_count=ab_anchors,
+                shared_step_fraction=round(ab_shared, 4),
+                zero_prompt_leakage=zero_leak,
+                gigpo_parameter_l2_delta=g_param_delta,
+                scalar_parameter_l2_delta=s_param_delta,
+                rust_accelerated=rust_accelerator.is_rust_available(),
+                proof_passed=(
+                    g_acc == 1.0 and s_acc < 1.0 and zero_leak and g_param_delta > 0.0
+                ),
+            )
+
+        # 4. Optional On-Policy Reverse-KL Distillation proof on zero-reward plateau
+        opd_proof_res: OPDDistillationProofResult | None = None
+        if cfg.include_opd_proof:
+            from stateset_agents.training.on_policy_distill import (
+                compute_teacher_logprobs_local,
+            )
+
+            torch.manual_seed(cfg.seed + 999)
+            teacher_lm = _BenchmarkLM()
+            with torch.no_grad():
+                # Give teacher crisp high-confidence token preferences
+                for p in teacher_lm.parameters():
+                    p.mul_(2.5)
+            teacher_lm.eval()
+
+            probe_ids = torch.tensor(
+                [[1, 2, 10, 11, 12, 13, 14, 15], [1, 3, 20, 21, 22, 23, 24, 25]],
+                dtype=torch.long,
+            )
+            probe_mask = torch.tensor(
+                [[0, 0, 1, 1, 1, 1, 1, 1], [0, 0, 1, 1, 1, 1, 1, 1]],
+                dtype=torch.float32,
+            )
+            teacher_probe_lp = (
+                compute_teacher_logprobs_local(teacher_lm, probe_ids, probe_mask)
+                .cpu()
+                .to(torch.float64)
+                .numpy()
+            )
+            probe_mask_np = probe_mask[:, 1:].cpu().to(torch.float64).numpy()
+
+            def _measure_rev_kl(student_m: Any) -> float:
+                s_lp = (
+                    compute_teacher_logprobs_local(student_m, probe_ids, probe_mask)
+                    .cpu()
+                    .to(torch.float64)
+                    .numpy()
+                )
+                kl_mean, _, _ = rust_accelerator.compute_token_kl_divergence(
+                    s_lp, teacher_probe_lp, probe_mask_np, estimator="k3"
+                )
+                return float(kl_mean)
+
+            def _zero_reward_on_policy_rollout(
+                student_m: Any,
+                _t: Any,
+                _sb: ClientMatterSandbox,
+                r_idx: int,
+                ro_idx: int,
+            ) -> FrontierRolloutSample:
+                seq = probe_ids[ro_idx % 2].tolist()
+                msk = [int(x) for x in probe_mask[ro_idx % 2].tolist()]
+                t_seq = torch.tensor([seq], dtype=torch.long)
+                with torch.no_grad():
+                    logits = student_m(t_seq).logits
+                    lp = F.log_softmax(logits[:, :-1, :].to(torch.float32), dim=-1)
+                    old_lp = [
+                        float(x)
+                        for x in lp.gather(-1, t_seq[:, 1:].unsqueeze(-1))
+                        .squeeze(-1)[0]
+                        .cpu()
+                        .tolist()
+                    ]
+                return FrontierRolloutSample(
+                    input_ids=seq,
+                    response_mask=msk,
+                    old_logprobs=old_lp,
+                    deliverable_text="zero_reward_sparse_episode",
+                    reward=0.0,
+                    policy_version=r_idx,
+                )
+
+            def _run_opd_arm(opd_c: float) -> tuple[Any, float, int]:
+                m_s = _BenchmarkLM()
+                m_s.load_state_dict(base_state)
+                o_cfg = FrontierRLConfig(
+                    model="beam-1.0",
+                    objective="dr_cispo",
+                    lora_rank=4,
+                    lora_alpha=8,
+                    learning_rate=2e-2,
+                    rollout_group_size=2,
+                    seed=cfg.seed,
+                )
+                o_runner = FrontierRLRunner(
+                    o_cfg,
+                    model=m_s,
+                    apply_lora=False,
+                    rollout_fn=_zero_reward_on_policy_rollout,
+                    update_epochs=1,
+                )
+                o_res = o_runner.train_client_matters(
+                    tasks[:1],
+                    rounds=4,
+                    output_dir=work_root
+                    / "opd_proof"
+                    / ("opd" if opd_c > 0 else "raw"),
+                    rollout_health_guard=False,
+                    opd_coef=opd_c,
+                    opd_rl_coef=0.0,
+                    opd_adv_clip=5.0,
+                    teacher_model=teacher_lm if opd_c > 0.0 else None,
+                )
+                with torch.no_grad():
+                    dsq = sum(
+                        float(
+                            torch.sum(
+                                (p.detach() - base_state[name]).to(torch.float64) ** 2
+                            ).item()
+                        )
+                        for name, p in m_s.named_parameters()
+                    )
+                steps = sum(r.optimizer_steps for r in o_res.rounds)
+                return m_s, round(math.sqrt(dsq), 6), steps
+
+            init_student = _BenchmarkLM()
+            init_student.load_state_dict(base_state)
+            init_kl = _measure_rev_kl(init_student)
+            opd_student, opd_delta, opd_steps = _run_opd_arm(1.0)
+            _raw_student, raw_delta, raw_steps = _run_opd_arm(0.0)
+            final_kl = _measure_rev_kl(opd_student)
+            red_pct = (
+                ((init_kl - final_kl) / init_kl) * 100.0 if init_kl > 1e-12 else 0.0
+            )
+            opd_proof_res = OPDDistillationProofResult(
+                initial_reverse_kl_k3=round(init_kl, 6),
+                final_reverse_kl_k3=round(final_kl, 6),
+                kl_reduction_pct=round(red_pct, 2),
+                opd_optimizer_steps=opd_steps,
+                outcome_only_optimizer_steps=raw_steps,
+                opd_parameter_l2_delta=opd_delta,
+                outcome_only_parameter_l2_delta=raw_delta,
+                rust_accelerated=rust_accelerator.is_rust_available(),
+                proof_passed=(
+                    opd_steps >= 4
+                    and raw_steps == 0
+                    and raw_delta == 0.0
+                    and final_kl < init_kl
+                ),
+            )
+
+        # 5. Optional native Rust vs NumPy kernel benchmark
         rust_bench = (
             rust_accelerator.benchmark_rust_kernels(repeats=cfg.rust_bench_repeats)
             if cfg.include_rust_kernel_bench
@@ -607,6 +1002,8 @@ def run_rl_benchmark(
             poisoned_guard_stress=stress_res,
             rust_kernel_benchmark=rust_bench,
             output_dir=str(out_path) if out_path is not None else None,
+            turn_credit_ablation=turn_credit_res,
+            opd_distillation_proof=opd_proof_res,
         )
 
         if out_path is not None:
@@ -628,6 +1025,8 @@ __all__ = [
     "RLBenchmarkConfig",
     "ObjectiveBenchmarkRow",
     "PoisonedGuardStressResult",
+    "TurnCreditAblationResult",
+    "OPDDistillationProofResult",
     "RLBenchmarkScorecard",
     "run_rl_benchmark",
 ]

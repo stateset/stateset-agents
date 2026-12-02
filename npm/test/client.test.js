@@ -229,9 +229,33 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
     rounds: 1,
     group_size: 2,
     include_rust_kernel_bench: false,
+    include_turn_credit_ablation: true,
+  });
+  await client.studio.auditTurnCredit({
+    episodes: [
+      { terminal_reward: 0.25, turn_process_rewards: [0.3, -0.1], turn_state_hashes: [1001, 2001] },
+      { terminal_reward: 0.5, turn_process_rewards: [-0.25, 0.15], turn_state_hashes: [1001, 2002] },
+    ],
+    episode_weight: 0.5,
+    step_weight: 1.0,
+    gamma: 0.9,
+  });
+  await client.studio.previewOpdDistillation({
+    student_logprobs: [[-2.0, -1.0]],
+    teacher_logprobs: [[-1.0, -1.0]],
+    mask: [[1, 1]],
+    opd_coef: 0.5,
+  });
+  await client.studio.auditTreeCredit({
+    nodes: [
+      { parent_id: -1, reward: 0, is_leaf: false },
+      { parent_id: 0, reward: 1.0, is_leaf: true },
+      { parent_id: 0, reward: 0.2, is_leaf: true },
+    ],
+    gamma: 1.0,
   });
 
-  assert.equal(calls.length, 13);
+  assert.equal(calls.length, 16);
   assert.equal(
     calls[0].url,
     "http://127.0.0.1:8765/api/weight-studio/rl/telemetry?limit=25&run_name=gspo-1",
@@ -260,4 +284,13 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
   assert.equal(calls[12].url, "http://127.0.0.1:8765/api/weight-studio/rl/benchmark");
   assert.equal(calls[12].method, "POST");
   assert.deepEqual(calls[12].body.objectives, ["dr_cispo", "gspo", "dapo", "grpo"]);
+  assert.equal(calls[13].url, "http://127.0.0.1:8765/api/weight-studio/rl/turn-credit");
+  assert.equal(calls[13].method, "POST");
+  assert.equal(calls[13].body.episodes.length, 2);
+  assert.equal(calls[14].url, "http://127.0.0.1:8765/api/weight-studio/rl/opd-preview");
+  assert.equal(calls[14].method, "POST");
+  assert.equal(calls[14].body.opd_coef, 0.5);
+  assert.equal(calls[15].url, "http://127.0.0.1:8765/api/weight-studio/rl/tree-credit");
+  assert.equal(calls[15].method, "POST");
+  assert.equal(calls[15].body.nodes.length, 3);
 });
