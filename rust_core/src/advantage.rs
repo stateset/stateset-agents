@@ -2940,6 +2940,437 @@ pub fn compute_verifier_ensemble_scores_internal(
     }
 }
 
+/// Output of Process Reward Model (PRM) multi-step beam aggregation & early-pruning analysis.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrmBeamResult {
+    pub trajectory_scores: Vec<f64>,
+    pub min_step_scores: Vec<f64>,
+    pub product_scores: Vec<f64>,
+    pub geomean_scores: Vec<f64>,
+    pub pruned_at_step: Vec<i64>,
+    pub active_steps: Vec<usize>,
+    pub executed_steps: Vec<usize>,
+    pub best_trajectory_index: usize,
+    pub best_trajectory_score: f64,
+    pub mean_trajectory_score: f64,
+    pub pruned_fraction: f64,
+    pub compute_savings_fraction: f64,
+    pub total_active_steps: usize,
+    pub total_executed_steps: usize,
+    pub aggregation: String,
+    pub num_trajectories: usize,
+    pub max_steps: usize,
+}
+
+/// Compute multi-step PRM trajectory aggregations (product, min-step, geometric-mean,
+/// last-step, discounted) and simulate online early beam pruning to quantify compute savings.
+pub fn compute_prm_beam_scores_internal(
+    step_scores: &[f64],
+    step_mask: &[f64],
+    num_trajectories: usize,
+    max_steps: usize,
+    aggregation: &str,
+    gamma: f64,
+    prune_threshold: f64,
+) -> PrmBeamResult {
+    let agg = match aggregation.trim().to_ascii_lowercase().as_str() {
+        "min" => "min",
+        "geomean" => "geomean",
+        "last" => "last",
+        "discounted" => "discounted",
+        _ => "product",
+    };
+
+    if num_trajectories == 0 || max_steps == 0 || step_scores.len() < num_trajectories * max_steps {
+        return PrmBeamResult {
+            trajectory_scores: vec![],
+            min_step_scores: vec![],
+            product_scores: vec![],
+            geomean_scores: vec![],
+            pruned_at_step: vec![],
+            active_steps: vec![],
+            executed_steps: vec![],
+            best_trajectory_index: 0,
+            best_trajectory_score: 0.0,
+            mean_trajectory_score: 0.0,
+            pruned_fraction: 0.0,
+            compute_savings_fraction: 0.0,
+            total_active_steps: 0,
+            total_executed_steps: 0,
+            aggregation: agg.to_string(),
+            num_trajectories: 0,
+            max_steps: 0,
+        };
+    }
+
+    let n = num_trajectories;
+    let s = max_steps;
+    let g = sanitize_f64(gamma).clamp(0.0, 1.0);
+    let p_thresh = sanitize_f64(prune_threshold).clamp(0.0, 1.0);
+    let has_mask = step_mask.len() >= n * s;
+
+    let eval_traj = |i: usize| -> (f64, f64, f64, f64, i64, usize, usize) {
+        let row = &step_scores[i * s..(i + 1) * s];
+        let mut active_vals: Vec<f64> = Vec::with_capacity(s);
+        for t in 0..s {
+            let active = if has_mask {
+                sanitize_f64(step_mask[i * s + t]) > 0.0
+            } else {
+                true
+            };
+            if active {
+                active_vals.push(sanitize_f64(row[t]).clamp(0.0, 1.0));
+            }
+        }
+        let k = active_vals.len();
+        if k == 0 {
+            return (0.0, 0.0, 0.0, 0.0, -1, 0, 0);
+        }
+
+        let mut min_s = f64::INFINITY;
+        let mut prod_s = 1.0_f64;
+        let mut log_sum = 0.0_f64;
+        let mut disc_num = 0.0_f64;
+        let mut disc_den = 0.0_f64;
+        let mut g_pow = 1.0_f64;
+        let mut pruned_step: i64 = -1;
+        let mut exec_steps = k;
+
+        for (step_idx, &p) in active_vals.iter().enumerate() {
+            if p < min_s {
+                min_s = p;
+            }
+            prod_s *= p;
+            log_sum += p.max(1e-12).ln();
+            disc_num += g_pow * p;
+            disc_den += g_pow;
+            g_pow *= g;
+
+            if pruned_step < 0 && step_idx + 1 < k {
+                let running = match agg {
+                    "min" => min_s,
+                    "geomean" => (log_sum / ((step_idx + 1) as f64)).exp(),
+                    "last" => p,
+                    "discounted" => disc_num / disc_den.max(1e-12),
+                    _ => prod_s,
+                };
+                if running < p_thresh {
+                    pruned_step = step_idx as i64;
+                    exec_steps = step_idx + 1;
+                }
+            }
+        }
+
+        let geomean_s = if min_s <= 0.0 {
+            0.0
+        } else {
+            (log_sum / (k as f64)).exp()
+        };
+        let last_s = active_vals[k - 1];
+        let disc_s = disc_num / disc_den.max(1e-12);
+        let traj_s = match agg {
+            "min" => min_s,
+            "geomean" => geomean_s,
+            "last" => last_s,
+            "discounted" => disc_s,
+            _ => prod_s,
+        };
+        (traj_s, min_s, prod_s, geomean_s, pruned_step, k, exec_steps)
+    };
+
+    let rows: Vec<(f64, f64, f64, f64, i64, usize, usize)> = if n >= 512 {
+        (0..n).into_par_iter().map(eval_traj).collect()
+    } else {
+        (0..n).map(eval_traj).collect()
+    };
+
+    let mut trajectory_scores = Vec::with_capacity(n);
+    let mut min_step_scores = Vec::with_capacity(n);
+    let mut product_scores = Vec::with_capacity(n);
+    let mut geomean_scores = Vec::with_capacity(n);
+    let mut pruned_at_step = Vec::with_capacity(n);
+    let mut active_steps = Vec::with_capacity(n);
+    let mut executed_steps = Vec::with_capacity(n);
+
+    let mut best_idx = 0usize;
+    let mut best_score = f64::NEG_INFINITY;
+    let mut sum_score = 0.0_f64;
+    let mut pruned_cnt = 0usize;
+    let mut total_act = 0usize;
+    let mut total_exec = 0usize;
+
+    for (idx, (ts, ms, ps, gs, pr, act, ex)) in rows.into_iter().enumerate() {
+        if ts > best_score {
+            best_score = ts;
+            best_idx = idx;
+        }
+        sum_score += ts;
+        if pr >= 0 {
+            pruned_cnt += 1;
+        }
+        total_act += act;
+        total_exec += ex;
+        trajectory_scores.push(ts);
+        min_step_scores.push(ms);
+        product_scores.push(ps);
+        geomean_scores.push(gs);
+        pruned_at_step.push(pr);
+        active_steps.push(act);
+        executed_steps.push(ex);
+    }
+
+    let compute_savings_fraction = if total_act > 0 {
+        ((total_act.saturating_sub(total_exec)) as f64) / (total_act as f64)
+    } else {
+        0.0
+    };
+
+    PrmBeamResult {
+        trajectory_scores,
+        min_step_scores,
+        product_scores,
+        geomean_scores,
+        pruned_at_step,
+        active_steps,
+        executed_steps,
+        best_trajectory_index: best_idx,
+        best_trajectory_score: if best_score.is_finite() {
+            best_score
+        } else {
+            0.0
+        },
+        mean_trajectory_score: sum_score / (n as f64),
+        pruned_fraction: (pruned_cnt as f64) / (n as f64),
+        compute_savings_fraction,
+        total_active_steps: total_act,
+        total_executed_steps: total_exec,
+        aggregation: agg.to_string(),
+        num_trajectories: n,
+        max_steps: s,
+    }
+}
+
+/// Output of FP8/MXFP4 rollout-vs-BF16 trainer log-probability mismatch calibration & TIS diagnostics.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RolloutMismatchResult {
+    pub tis_weights: Vec<f64>,
+    pub seq_mean_abs_gaps: Vec<f64>,
+    pub mean_abs_logp_gap: f64,
+    pub p95_abs_logp_gap: f64,
+    pub max_abs_logp_gap: f64,
+    pub tis_clipped_fraction: f64,
+    pub mean_tis_weight: f64,
+    pub tis_ess_ratio: f64,
+    pub kl_forward_k3: f64,
+    pub kl_reverse_k3: f64,
+    pub kl_asymmetry: f64,
+    pub verdict: String,
+    pub active_tokens: usize,
+    pub batch_size: usize,
+    pub seq_len: usize,
+}
+
+/// Audit inference-vs-trainer log-probability mismatch (e.g., FP8/MXFP4 vLLM rollouts vs. BF16 FSDP
+/// trainer), compute Truncated Importance Sampling (TIS) weights, clipped Kish ESS, and precision verdict.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_rollout_mismatch_calibration_internal(
+    trainer_logps: &[f64],
+    rollout_logps: &[f64],
+    mask: &[f64],
+    batch_size: usize,
+    seq_len: usize,
+    tis_cap: f64,
+    warn_p95_gap: f64,
+    critical_p95_gap: f64,
+    min_tis_ess_ratio: f64,
+) -> RolloutMismatchResult {
+    let total = batch_size * seq_len;
+    if batch_size == 0
+        || seq_len == 0
+        || trainer_logps.len() < total
+        || rollout_logps.len() < total
+    {
+        return RolloutMismatchResult {
+            tis_weights: vec![],
+            seq_mean_abs_gaps: vec![],
+            mean_abs_logp_gap: 0.0,
+            p95_abs_logp_gap: 0.0,
+            max_abs_logp_gap: 0.0,
+            tis_clipped_fraction: 0.0,
+            mean_tis_weight: 1.0,
+            tis_ess_ratio: 1.0,
+            kl_forward_k3: 0.0,
+            kl_reverse_k3: 0.0,
+            kl_asymmetry: 0.0,
+            verdict: "ALIGNED".to_string(),
+            active_tokens: 0,
+            batch_size: 0,
+            seq_len: 0,
+        };
+    }
+
+    let cap = sanitize_f64(tis_cap).max(1.0);
+    let warn_g = sanitize_f64(warn_p95_gap).max(0.0);
+    let crit_g = sanitize_f64(critical_p95_gap).max(warn_g);
+    let min_ess = sanitize_f64(min_tis_ess_ratio).clamp(0.0, 1.0);
+    let has_mask = mask.len() >= total;
+
+    let eval_seq = |b: usize| -> (Vec<f64>, Vec<f64>, f64, f64, f64, f64, f64, f64, usize, usize) {
+        let base = b * seq_len;
+        let mut tis_row = vec![0.0_f64; seq_len];
+        let mut gaps = Vec::with_capacity(seq_len);
+        let mut abs_sum = 0.0_f64;
+        let mut max_gap = 0.0_f64;
+        let mut w_sum = 0.0_f64;
+        let mut w_sq_sum = 0.0_f64;
+        let mut kl_fwd_sum = 0.0_f64;
+        let mut kl_rev_sum = 0.0_f64;
+        let mut clipped_cnt = 0usize;
+        let mut active_cnt = 0usize;
+
+        for t in 0..seq_len {
+            let idx = base + t;
+            let is_active = if has_mask {
+                sanitize_f64(mask[idx]) > 0.0
+            } else {
+                true
+            };
+            if !is_active {
+                continue;
+            }
+            let d_raw = sanitize_f64(trainer_logps[idx]) - sanitize_f64(rollout_logps[idx]);
+            let d = d_raw.clamp(-20.0, 20.0);
+            let ad = d.abs();
+            let raw_w = d.exp();
+            let tw = raw_w.min(cap);
+            tis_row[t] = tw;
+            gaps.push(ad);
+            abs_sum += ad;
+            if ad > max_gap {
+                max_gap = ad;
+            }
+            if raw_w > cap {
+                clipped_cnt += 1;
+            }
+            w_sum += tw;
+            w_sq_sum += tw * tw;
+            kl_fwd_sum += (-d).exp() - 1.0 + d;
+            kl_rev_sum += raw_w - 1.0 - d;
+            active_cnt += 1;
+        }
+        (
+            tis_row,
+            gaps,
+            abs_sum,
+            max_gap,
+            w_sum,
+            w_sq_sum,
+            kl_fwd_sum,
+            kl_rev_sum,
+            clipped_cnt,
+            active_cnt,
+        )
+    };
+
+    let seq_res: Vec<_> = if batch_size >= 64 && total >= 8192 {
+        (0..batch_size).into_par_iter().map(eval_seq).collect()
+    } else {
+        (0..batch_size).map(eval_seq).collect()
+    };
+
+    let mut tis_weights = Vec::with_capacity(total);
+    let mut seq_mean_abs_gaps = Vec::with_capacity(batch_size);
+    let mut all_gaps = Vec::with_capacity(total);
+
+    let mut total_abs = 0.0_f64;
+    let mut max_gap = 0.0_f64;
+    let mut total_w = 0.0_f64;
+    let mut total_w_sq = 0.0_f64;
+    let mut total_kl_fwd = 0.0_f64;
+    let mut total_kl_rev = 0.0_f64;
+    let mut total_clipped = 0usize;
+    let mut total_active = 0usize;
+
+    for (tis_row, gaps, abs_s, mg, ws, wsq, kf, kr, cc, ac) in seq_res {
+        tis_weights.extend_from_slice(&tis_row);
+        seq_mean_abs_gaps.push(if ac > 0 { abs_s / (ac as f64) } else { 0.0 });
+        all_gaps.extend_from_slice(&gaps);
+        total_abs += abs_s;
+        if mg > max_gap {
+            max_gap = mg;
+        }
+        total_w += ws;
+        total_w_sq += wsq;
+        total_kl_fwd += kf;
+        total_kl_rev += kr;
+        total_clipped += cc;
+        total_active += ac;
+    }
+
+    if total_active == 0 {
+        return RolloutMismatchResult {
+            tis_weights,
+            seq_mean_abs_gaps,
+            mean_abs_logp_gap: 0.0,
+            p95_abs_logp_gap: 0.0,
+            max_abs_logp_gap: 0.0,
+            tis_clipped_fraction: 0.0,
+            mean_tis_weight: 1.0,
+            tis_ess_ratio: 1.0,
+            kl_forward_k3: 0.0,
+            kl_reverse_k3: 0.0,
+            kl_asymmetry: 0.0,
+            verdict: "ALIGNED".to_string(),
+            active_tokens: 0,
+            batch_size,
+            seq_len,
+        };
+    }
+
+    all_gaps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let p95_idx = (((total_active - 1) as f64) * 0.95 + 0.5).floor() as usize;
+    let p95_abs_logp_gap = all_gaps[p95_idx.min(total_active - 1)];
+
+    let af = total_active as f64;
+    let mean_abs_logp_gap = total_abs / af;
+    let tis_clipped_fraction = (total_clipped as f64) / af;
+    let mean_tis_weight = total_w / af;
+    let tis_ess_ratio = if total_w_sq > 1e-18 {
+        ((total_w * total_w) / (af * total_w_sq)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let kl_forward_k3 = (total_kl_fwd / af).max(0.0);
+    let kl_reverse_k3 = (total_kl_rev / af).max(0.0);
+    let kl_asymmetry = (kl_forward_k3 - kl_reverse_k3).abs();
+
+    let verdict = if p95_abs_logp_gap > crit_g || tis_ess_ratio < min_ess {
+        "FALLBACK_BF16_ROLLOUT"
+    } else if p95_abs_logp_gap > warn_g || tis_clipped_fraction > 0.10 {
+        "MISMATCH_WARN"
+    } else {
+        "ALIGNED"
+    };
+
+    RolloutMismatchResult {
+        tis_weights,
+        seq_mean_abs_gaps,
+        mean_abs_logp_gap,
+        p95_abs_logp_gap,
+        max_abs_logp_gap: max_gap,
+        tis_clipped_fraction,
+        mean_tis_weight,
+        tis_ess_ratio,
+        kl_forward_k3,
+        kl_reverse_k3,
+        kl_asymmetry,
+        verdict: verdict.to_string(),
+        active_tokens: total_active,
+        batch_size,
+        seq_len,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3514,5 +3945,46 @@ mod tests {
         assert!(res.consensus_scores[2] < 0.20);
         assert!(res.consensus_scores[3] < 0.20);
         assert!((res.pass_rate - 0.50).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_prm_beam_scores_and_early_pruning_savings() {
+        // 3 trajectories x 4 steps:
+        // Traj 0: strong [0.95, 0.90, 0.92, 0.95] -> unpruned, best
+        // Traj 1: collapses at step 0 [0.10, 0.80, 0.80, 0.80] -> pruned at step 0, saves 3 steps
+        // Traj 2: collapses at step 1 [0.80, 0.20, 0.90, 0.90] -> product=0.16 < 0.25 at step 1, saves 2 steps
+        let scores = vec![
+            0.95, 0.90, 0.92, 0.95,
+            0.10, 0.80, 0.80, 0.80,
+            0.80, 0.20, 0.90, 0.90,
+        ];
+        let res = compute_prm_beam_scores_internal(&scores, &[], 3, 4, "product", 0.95, 0.25);
+        assert_eq!(res.best_trajectory_index, 0);
+        assert_eq!(res.pruned_at_step, vec![-1, 0, 1]);
+        assert_eq!(res.total_active_steps, 12);
+        assert_eq!(res.total_executed_steps, 7);
+        assert!((res.compute_savings_fraction - (5.0 / 12.0)).abs() < 1e-12);
+        assert!(res.best_trajectory_score > 0.70);
+    }
+
+    #[test]
+    fn test_rollout_mismatch_calibration_aligned_vs_fallback() {
+        let train = vec![-1.0, -1.2, -0.8, -1.1, -0.9, -1.3, -1.0, -0.7];
+        let roll_ok = vec![-1.01, -1.19, -0.81, -1.09, -0.91, -1.29, -1.01, -0.71];
+        let ok = compute_rollout_mismatch_calibration_internal(
+            &train, &roll_ok, &[], 2, 4, 2.0, 0.08, 0.20, 0.40,
+        );
+        assert_eq!(ok.verdict, "ALIGNED");
+        assert!(ok.p95_abs_logp_gap < 0.02);
+        assert!(ok.tis_ess_ratio > 0.99);
+
+        // Severe FP8/BF16 drift triggers FALLBACK_BF16_ROLLOUT
+        let roll_bad = vec![-2.5, -2.8, -2.0, -2.4, -0.1, -0.2, -3.0, -2.2];
+        let bad = compute_rollout_mismatch_calibration_internal(
+            &train, &roll_bad, &[], 2, 4, 2.0, 0.08, 0.20, 0.40,
+        );
+        assert_eq!(bad.verdict, "FALLBACK_BF16_ROLLOUT");
+        assert!(bad.p95_abs_logp_gap > 0.50);
+        assert!(bad.tis_clipped_fraction > 0.20);
     }
 }

@@ -3129,6 +3129,388 @@ def compute_verifier_ensemble_scores(
     }
 
 
+def compute_prm_beam_scores(
+    step_scores: list[list[float]] | np.ndarray,
+    *,
+    step_mask: list[list[float]] | np.ndarray | None = None,
+    aggregation: str = "product",
+    gamma: float = 0.95,
+    prune_threshold: float = 0.25,
+) -> dict[str, Any]:
+    """Compute multi-step PRM trajectory aggregations & early beam pruning compute savings."""
+    s_arr = np.ascontiguousarray(np.asarray(step_scores, dtype=np.float64))
+    if s_arr.ndim != 2:
+        raise ValueError("step_scores must be a 2D [N, S] array")
+    n, s_len = int(s_arr.shape[0]), int(s_arr.shape[1])
+
+    m_arr: np.ndarray | None = None
+    if step_mask is not None:
+        m_arr = np.ascontiguousarray(np.asarray(step_mask, dtype=np.float64))
+        if m_arr.shape != (n, s_len):
+            raise ValueError("step_mask shape must match step_scores [N, S]")
+
+    agg_in = str(aggregation or "product").strip().lower()
+    agg = (
+        agg_in
+        if agg_in in {"product", "min", "geomean", "last", "discounted"}
+        else "product"
+    )
+    g = min(max(float(gamma), 0.0), 1.0) if math.isfinite(float(gamma)) else 0.95
+    p_thresh = (
+        min(max(float(prune_threshold), 0.0), 1.0)
+        if math.isfinite(float(prune_threshold))
+        else 0.25
+    )
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_prm_beam_scores"):
+        raw = cast(
+            dict[str, Any],
+            _rust_core.compute_prm_beam_scores(s_arr, m_arr, agg, g, p_thresh),
+        )
+        raw["rust_accelerated"] = True
+        return raw
+
+    if n == 0 or s_len == 0:
+        empty = np.zeros((0,), dtype=np.float64)
+        return {
+            "trajectory_scores": empty,
+            "min_step_scores": empty.copy(),
+            "product_scores": empty.copy(),
+            "geomean_scores": empty.copy(),
+            "pruned_at_step": [],
+            "active_steps": [],
+            "executed_steps": [],
+            "best_trajectory_index": 0,
+            "best_trajectory_score": 0.0,
+            "mean_trajectory_score": 0.0,
+            "pruned_fraction": 0.0,
+            "compute_savings_fraction": 0.0,
+            "total_active_steps": 0,
+            "total_executed_steps": 0,
+            "aggregation": agg,
+            "num_trajectories": 0,
+            "max_steps": 0,
+            "rust_accelerated": False,
+        }
+
+    s_rows = s_arr.tolist()
+    m_rows = m_arr.tolist() if m_arr is not None else None
+
+    trajectory_scores: list[float] = []
+    min_step_scores: list[float] = []
+    product_scores: list[float] = []
+    geomean_scores: list[float] = []
+    pruned_at_step: list[int] = []
+    active_steps: list[int] = []
+    executed_steps: list[int] = []
+
+    best_idx = 0
+    best_score = -float("inf")
+    sum_score = 0.0
+    pruned_cnt = 0
+    total_act = 0
+    total_exec = 0
+
+    for i in range(n):
+        row = s_rows[i]
+        m_row = m_rows[i] if m_rows is not None else None
+        active_vals: list[float] = []
+        for t in range(s_len):
+            is_act = True
+            if m_row is not None:
+                mv = float(m_row[t])
+                is_act = math.isfinite(mv) and mv > 0.0
+            if is_act:
+                rv = float(row[t])
+                active_vals.append(min(max(rv, 0.0), 1.0) if math.isfinite(rv) else 0.0)
+
+        k = len(active_vals)
+        if k == 0:
+            ts = ms = ps = gs = 0.0
+            pr = -1
+            ex = 0
+        else:
+            ms = float("inf")
+            ps = 1.0
+            log_sum = 0.0
+            disc_num = 0.0
+            disc_den = 0.0
+            g_pow = 1.0
+            pr = -1
+            ex = k
+            for step_idx, p in enumerate(active_vals):
+                if p < ms:
+                    ms = p
+                ps *= p
+                log_sum += math.log(max(p, 1e-12))
+                disc_num += g_pow * p
+                disc_den += g_pow
+                g_pow *= g
+                if pr < 0 and step_idx + 1 < k:
+                    if agg == "min":
+                        running = ms
+                    elif agg == "geomean":
+                        running = math.exp(log_sum / float(step_idx + 1))
+                    elif agg == "last":
+                        running = p
+                    elif agg == "discounted":
+                        running = disc_num / max(disc_den, 1e-12)
+                    else:
+                        running = ps
+                    if running < p_thresh:
+                        pr = step_idx
+                        ex = step_idx + 1
+            gs = 0.0 if ms <= 0.0 else math.exp(log_sum / float(k))
+            last_s = active_vals[k - 1]
+            disc_s = disc_num / max(disc_den, 1e-12)
+            if agg == "min":
+                ts = ms
+            elif agg == "geomean":
+                ts = gs
+            elif agg == "last":
+                ts = last_s
+            elif agg == "discounted":
+                ts = disc_s
+            else:
+                ts = ps
+
+        if ts > best_score:
+            best_score = ts
+            best_idx = i
+        sum_score += ts
+        if pr >= 0:
+            pruned_cnt += 1
+        total_act += k
+        total_exec += ex
+        trajectory_scores.append(ts)
+        min_step_scores.append(ms)
+        product_scores.append(ps)
+        geomean_scores.append(gs)
+        pruned_at_step.append(pr)
+        active_steps.append(k)
+        executed_steps.append(ex)
+
+    compute_savings = (
+        float(max(0, total_act - total_exec)) / float(total_act)
+        if total_act > 0
+        else 0.0
+    )
+    return {
+        "trajectory_scores": np.asarray(trajectory_scores, dtype=np.float64),
+        "min_step_scores": np.asarray(min_step_scores, dtype=np.float64),
+        "product_scores": np.asarray(product_scores, dtype=np.float64),
+        "geomean_scores": np.asarray(geomean_scores, dtype=np.float64),
+        "pruned_at_step": pruned_at_step,
+        "active_steps": active_steps,
+        "executed_steps": executed_steps,
+        "best_trajectory_index": best_idx,
+        "best_trajectory_score": best_score if math.isfinite(best_score) else 0.0,
+        "mean_trajectory_score": sum_score / float(n),
+        "pruned_fraction": float(pruned_cnt) / float(n),
+        "compute_savings_fraction": compute_savings,
+        "total_active_steps": total_act,
+        "total_executed_steps": total_exec,
+        "aggregation": agg,
+        "num_trajectories": n,
+        "max_steps": s_len,
+        "rust_accelerated": False,
+    }
+
+
+def compute_rollout_mismatch_calibration(
+    trainer_logps: list[list[float]] | np.ndarray,
+    rollout_logps: list[list[float]] | np.ndarray,
+    *,
+    mask: list[list[float]] | np.ndarray | None = None,
+    tis_cap: float = 2.0,
+    warn_p95_gap: float = 0.08,
+    critical_p95_gap: float = 0.20,
+    min_tis_ess_ratio: float = 0.40,
+) -> dict[str, Any]:
+    """Audit inference-vs-trainer log-prob drift & compute Truncated Importance Sampling (TIS) weights."""
+    t_arr = np.ascontiguousarray(np.asarray(trainer_logps, dtype=np.float64))
+    r_arr = np.ascontiguousarray(np.asarray(rollout_logps, dtype=np.float64))
+    if t_arr.ndim == 1:
+        t_arr = t_arr.reshape(1, -1)
+    if r_arr.ndim == 1:
+        r_arr = r_arr.reshape(1, -1)
+    if t_arr.ndim != 2 or r_arr.shape != t_arr.shape:
+        raise ValueError(
+            "trainer_logps and rollout_logps must have matching shape [B, T]"
+        )
+    bsz, seq_len = int(t_arr.shape[0]), int(t_arr.shape[1])
+
+    m_arr: np.ndarray | None = None
+    if mask is not None:
+        m_arr = np.ascontiguousarray(np.asarray(mask, dtype=np.float64))
+        if m_arr.ndim == 1 and bsz == 1:
+            m_arr = m_arr.reshape(1, -1)
+        if m_arr.shape != (bsz, seq_len):
+            raise ValueError("mask shape must match trainer_logps [B, T]")
+
+    cap = max(1.0, float(tis_cap)) if math.isfinite(float(tis_cap)) else 2.0
+    warn_g = (
+        max(0.0, float(warn_p95_gap)) if math.isfinite(float(warn_p95_gap)) else 0.08
+    )
+    crit_g = (
+        max(warn_g, float(critical_p95_gap))
+        if math.isfinite(float(critical_p95_gap))
+        else max(warn_g, 0.20)
+    )
+    min_ess = (
+        min(max(float(min_tis_ess_ratio), 0.0), 1.0)
+        if math.isfinite(float(min_tis_ess_ratio))
+        else 0.40
+    )
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_rollout_mismatch_calibration"):
+        raw = cast(
+            dict[str, Any],
+            _rust_core.compute_rollout_mismatch_calibration(
+                t_arr, r_arr, m_arr, cap, warn_g, crit_g, min_ess
+            ),
+        )
+        raw["rust_accelerated"] = True
+        return raw
+
+    if bsz == 0 or seq_len == 0:
+        return {
+            "tis_weights": np.zeros((bsz, seq_len), dtype=np.float64),
+            "seq_mean_abs_gaps": [],
+            "mean_abs_logp_gap": 0.0,
+            "p95_abs_logp_gap": 0.0,
+            "max_abs_logp_gap": 0.0,
+            "tis_clipped_fraction": 0.0,
+            "mean_tis_weight": 1.0,
+            "tis_ess_ratio": 1.0,
+            "kl_forward_k3": 0.0,
+            "kl_reverse_k3": 0.0,
+            "kl_asymmetry": 0.0,
+            "verdict": "ALIGNED",
+            "active_tokens": 0,
+            "batch_size": 0,
+            "seq_len": 0,
+            "rust_accelerated": False,
+        }
+
+    t_rows = t_arr.tolist()
+    r_rows = r_arr.tolist()
+    m_rows = m_arr.tolist() if m_arr is not None else None
+
+    tis_weights = np.zeros((bsz, seq_len), dtype=np.float64)
+    seq_mean_abs_gaps: list[float] = []
+    all_gaps: list[float] = []
+
+    total_abs = 0.0
+    max_gap = 0.0
+    total_w = 0.0
+    total_w_sq = 0.0
+    total_kl_fwd = 0.0
+    total_kl_rev = 0.0
+    total_clipped = 0
+    total_active = 0
+
+    for b_idx in range(bsz):
+        t_row = t_rows[b_idx]
+        r_row = r_rows[b_idx]
+        m_row = m_rows[b_idx] if m_rows is not None else None
+        seq_abs = 0.0
+        seq_act = 0
+        for t_idx in range(seq_len):
+            if m_row is not None:
+                mv = float(m_row[t_idx])
+                if not (math.isfinite(mv) and mv > 0.0):
+                    continue
+            tv = float(t_row[t_idx])
+            rv = float(r_row[t_idx])
+            t_clean = tv if math.isfinite(tv) else 0.0
+            r_clean = rv if math.isfinite(rv) else 0.0
+            d = min(max(t_clean - r_clean, -20.0), 20.0)
+            ad = abs(d)
+            raw_w = math.exp(d)
+            tw = min(raw_w, cap)
+            tis_weights[b_idx, t_idx] = tw
+            all_gaps.append(ad)
+            seq_abs += ad
+            total_abs += ad
+            if ad > max_gap:
+                max_gap = ad
+            if raw_w > cap:
+                total_clipped += 1
+            total_w += tw
+            total_w_sq += tw * tw
+            total_kl_fwd += math.exp(-d) - 1.0 + d
+            total_kl_rev += raw_w - 1.0 - d
+            seq_act += 1
+            total_active += 1
+        seq_mean_abs_gaps.append(seq_abs / float(seq_act) if seq_act > 0 else 0.0)
+
+    if total_active == 0:
+        return {
+            "tis_weights": tis_weights,
+            "seq_mean_abs_gaps": seq_mean_abs_gaps,
+            "mean_abs_logp_gap": 0.0,
+            "p95_abs_logp_gap": 0.0,
+            "max_abs_logp_gap": 0.0,
+            "tis_clipped_fraction": 0.0,
+            "mean_tis_weight": 1.0,
+            "tis_ess_ratio": 1.0,
+            "kl_forward_k3": 0.0,
+            "kl_reverse_k3": 0.0,
+            "kl_asymmetry": 0.0,
+            "verdict": "ALIGNED",
+            "active_tokens": 0,
+            "batch_size": bsz,
+            "seq_len": seq_len,
+            "rust_accelerated": False,
+        }
+
+    all_gaps.sort()
+    p95_idx = min(
+        int(math.floor(float(total_active - 1) * 0.95 + 0.5)), total_active - 1
+    )
+    p95_abs_logp_gap = all_gaps[p95_idx]
+
+    af = float(total_active)
+    mean_abs_logp_gap = total_abs / af
+    tis_clipped_fraction = float(total_clipped) / af
+    mean_tis_weight = total_w / af
+    tis_ess_ratio = (
+        min(max((total_w * total_w) / (af * total_w_sq), 0.0), 1.0)
+        if total_w_sq > 1e-18
+        else 0.0
+    )
+    kl_forward_k3 = max(0.0, total_kl_fwd / af)
+    kl_reverse_k3 = max(0.0, total_kl_rev / af)
+    kl_asymmetry = abs(kl_forward_k3 - kl_reverse_k3)
+
+    if p95_abs_logp_gap > crit_g or tis_ess_ratio < min_ess:
+        verdict = "FALLBACK_BF16_ROLLOUT"
+    elif p95_abs_logp_gap > warn_g or tis_clipped_fraction > 0.10:
+        verdict = "MISMATCH_WARN"
+    else:
+        verdict = "ALIGNED"
+
+    return {
+        "tis_weights": tis_weights,
+        "seq_mean_abs_gaps": seq_mean_abs_gaps,
+        "mean_abs_logp_gap": mean_abs_logp_gap,
+        "p95_abs_logp_gap": p95_abs_logp_gap,
+        "max_abs_logp_gap": max_gap,
+        "tis_clipped_fraction": tis_clipped_fraction,
+        "mean_tis_weight": mean_tis_weight,
+        "tis_ess_ratio": tis_ess_ratio,
+        "kl_forward_k3": kl_forward_k3,
+        "kl_reverse_k3": kl_reverse_k3,
+        "kl_asymmetry": kl_asymmetry,
+        "verdict": verdict,
+        "active_tokens": total_active,
+        "batch_size": bsz,
+        "seq_len": seq_len,
+        "rust_accelerated": False,
+    }
+
+
 def compute_reward_statistics(rewards: list[float]) -> dict[str, float]:
     """Compute comprehensive reward statistics."""
     if _RUST_AVAILABLE:
@@ -3255,6 +3637,10 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
     pref_len_c = rng.integers(16, 128, size=(8192,)).astype(np.float64)
     pref_len_r = rng.integers(16, 128, size=(8192,)).astype(np.float64)
     ens_scores = rng.uniform(0.1, 0.95, size=(2048, 7)).astype(np.float64)
+    prm_scores = rng.uniform(0.15, 0.99, size=(2048, 12)).astype(np.float64)
+    prm_mask = (rng.random((2048, 12)) > 0.10).astype(np.float64)
+    mm_trainer = rng.normal(-1.8, 0.7, size=(128, 256)).astype(np.float64)
+    mm_rollout = mm_trainer + rng.normal(0.0, 0.08, size=(128, 256)).astype(np.float64)
 
     workloads: list[tuple[str, Any, Any]] = [
         (
@@ -3597,6 +3983,57 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
                 )
             ),
         ),
+        (
+            "compute_prm_beam_scores",
+            lambda: compute_prm_beam_scores(
+                prm_scores,
+                step_mask=prm_mask,
+                aggregation="product",
+                gamma=0.95,
+                prune_threshold=0.25,
+            ),
+            lambda a, b: float(
+                max(
+                    float(
+                        np.max(
+                            np.abs(
+                                np.asarray(a["trajectory_scores"], dtype=np.float64)
+                                - np.asarray(b["trajectory_scores"], dtype=np.float64)
+                            )
+                        )
+                    ),
+                    abs(
+                        float(a["compute_savings_fraction"])
+                        - float(b["compute_savings_fraction"])
+                    ),
+                )
+            ),
+        ),
+        (
+            "compute_rollout_mismatch_calibration",
+            lambda: compute_rollout_mismatch_calibration(
+                mm_trainer,
+                mm_rollout,
+                mask=mask,
+                tis_cap=2.0,
+                warn_p95_gap=0.08,
+                critical_p95_gap=0.20,
+            ),
+            lambda a, b: float(
+                max(
+                    float(
+                        np.max(
+                            np.abs(
+                                np.asarray(a["tis_weights"], dtype=np.float64)
+                                - np.asarray(b["tis_weights"], dtype=np.float64)
+                            )
+                        )
+                    ),
+                    abs(float(a["p95_abs_logp_gap"]) - float(b["p95_abs_logp_gap"])),
+                    abs(float(a["tis_ess_ratio"]) - float(b["tis_ess_ratio"])),
+                )
+            ),
+        ),
     ]
 
     kernels: dict[str, dict[str, float]] = {}
@@ -3642,6 +4079,8 @@ __all__ = [
     "compute_paired_bootstrap_promotion",
     "compute_preference_losses",
     "compute_verifier_ensemble_scores",
+    "compute_prm_beam_scores",
+    "compute_rollout_mismatch_calibration",
     "compute_gae",
     "batch_compute_gae",
     "normalize_rewards",

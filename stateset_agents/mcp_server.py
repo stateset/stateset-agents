@@ -1707,6 +1707,7 @@ def studio_rl_benchmark(
     include_risk_tts_proof: bool = True,
     include_arena_promotion_proof: bool = True,
     include_preference_ensemble_proof: bool = True,
+    include_prm_mismatch_proof: bool = True,
 ) -> dict[str, Any]:
     """Run a controlled multi-algorithm RL benchmark scorecard (dr_cispo vs gspo vs dapo vs grpo)."""
     rt = None
@@ -1743,6 +1744,7 @@ def studio_rl_benchmark(
             include_risk_tts_proof=bool(include_risk_tts_proof),
             include_arena_promotion_proof=bool(include_arena_promotion_proof),
             include_preference_ensemble_proof=bool(include_preference_ensemble_proof),
+            include_prm_mismatch_proof=bool(include_prm_mismatch_proof),
         )
         scorecard = run_rl_benchmark(cfg)
         payload = scorecard.to_dict()
@@ -2307,6 +2309,73 @@ def studio_verifier_ensemble(
         return _studio_err(exc, rt)
 
 
+def studio_prm_beam(
+    step_scores: list[list[float]],
+    step_mask: list[list[float]] | None = None,
+    aggregation: str = "product",
+    gamma: float = 0.95,
+    prune_threshold: float = 0.25,
+    top_k: int = 3,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Aggregate multi-step PRM beam scores and quantify early-pruning savings via Rust v0.11.0."""
+    rt = None
+    try:
+        from stateset_agents.training.prm_and_mismatch import score_prm_beam
+
+        rt = _get_mcp_studio_runtime(workspace)
+        if not isinstance(step_scores, list) or not step_scores:
+            raise ValueError("step_scores must be a non-empty 2D [N, S] array")
+        return score_prm_beam(
+            step_scores,
+            step_mask=step_mask,
+            aggregation=str(aggregation or "product"),
+            gamma=float(gamma),
+            prune_threshold=float(prune_threshold),
+            top_k=int(top_k),
+        ).to_dict()
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
+def studio_rollout_mismatch(
+    trainer_logps: list[list[float]],
+    rollout_logps: list[list[float]],
+    mask: list[list[float]] | None = None,
+    tis_cap: float = 2.0,
+    warn_p95_gap: float = 0.08,
+    critical_p95_gap: float = 0.20,
+    min_tis_ess_ratio: float = 0.40,
+    include_weights: bool = False,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Audit FP8/MXFP4 rollout-vs-BF16 trainer logprob drift & TIS weights via Rust v0.11.0."""
+    rt = None
+    try:
+        from stateset_agents.training.prm_and_mismatch import assess_rollout_mismatch
+
+        rt = _get_mcp_studio_runtime(workspace)
+        if (
+            not isinstance(trainer_logps, list)
+            or not isinstance(rollout_logps, list)
+            or not trainer_logps
+        ):
+            raise ValueError(
+                "trainer_logps and rollout_logps must be non-empty 2D [B, T] arrays"
+            )
+        return assess_rollout_mismatch(
+            trainer_logps,
+            rollout_logps,
+            mask=mask,
+            tis_cap=float(tis_cap),
+            warn_p95_gap=float(warn_p95_gap),
+            critical_p95_gap=float(critical_p95_gap),
+            min_tis_ess_ratio=float(min_tis_ess_ratio),
+        ).to_dict(include_weights=bool(include_weights))
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
 # ---------------------------------------------------------------------------
 # Live MCP Resources (stateset://studio/*)
 # ---------------------------------------------------------------------------
@@ -2666,6 +2735,8 @@ def create_server(*, workspace: str | Path | None = None) -> Any:
     mcp.tool(annotations=ro)(studio_promotion_gate)
     mcp.tool(annotations=ro)(studio_preference_losses)
     mcp.tool(annotations=ro)(studio_verifier_ensemble)
+    mcp.tool(annotations=ro)(studio_prm_beam)
+    mcp.tool(annotations=ro)(studio_rollout_mismatch)
 
     # Live MCP Resources (8)
     mcp.resource(

@@ -1680,6 +1680,9 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
                 include_preference_ensemble_proof=bool(
                     body.get("include_preference_ensemble_proof", True)
                 ),
+                include_prm_mismatch_proof=bool(
+                    body.get("include_prm_mismatch_proof", True)
+                ),
             )
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2532,6 +2535,109 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
                 f"Verifier Ensemble ({payload['num_judges']} judges): "
                 f"pass={payload['pass_rate'] * 100:.1f}% · abstain={payload['abstention_rate'] * 100:.1f}% · "
                 f"outliers={len(payload['flagged_outlier_judges'])}"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
+    @api.post("/rl/prm-beam")
+    async def post_rl_prm_beam(request: Request) -> dict[str, Any]:
+        from ..training.prm_and_mismatch import score_prm_beam
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        step_scores = body.get("step_scores")
+        if not isinstance(step_scores, list) or not step_scores:
+            raise HTTPException(
+                status_code=400,
+                detail="step_scores must be a non-empty 2D [N, S] array.",
+            )
+        raw_mask = body.get("step_mask")
+        step_mask = raw_mask if isinstance(raw_mask, list) else None
+        try:
+            res = score_prm_beam(
+                step_scores,
+                step_mask=step_mask,
+                aggregation=str(body.get("aggregation") or "product"),
+                gamma=float(body.get("gamma", 0.95)),
+                prune_threshold=float(body.get("prune_threshold", 0.25)),
+                top_k=int(body.get("top_k", 3)),
+            )
+            payload = res.to_dict()
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt = _rt()
+        rt.events.publish(
+            "rl_prm_beam",
+            source="studio_api",
+            tool="studio_prm_beam",
+            summary=(
+                f"PRM Beam ({payload['aggregation']}): best=#{payload['best_trajectory_index']} "
+                f"({payload['best_trajectory_score']:.3f}) · saved={payload['compute_savings_fraction'] * 100:.1f}%"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
+    @api.post("/rl/rollout-mismatch")
+    async def post_rl_rollout_mismatch(request: Request) -> dict[str, Any]:
+        from ..training.prm_and_mismatch import assess_rollout_mismatch
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        trainer_lps = body.get("trainer_logps")
+        rollout_lps = body.get("rollout_logps")
+        if (
+            not isinstance(trainer_lps, list)
+            or not isinstance(rollout_lps, list)
+            or not trainer_lps
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="trainer_logps and rollout_logps must be non-empty 2D [B, T] arrays.",
+            )
+        raw_mask = body.get("mask")
+        mask = raw_mask if isinstance(raw_mask, list) else None
+        include_weights = bool(body.get("include_weights", False))
+        try:
+            res = assess_rollout_mismatch(
+                trainer_lps,
+                rollout_lps,
+                mask=mask,
+                tis_cap=float(body.get("tis_cap", 2.0)),
+                warn_p95_gap=float(body.get("warn_p95_gap", 0.08)),
+                critical_p95_gap=float(body.get("critical_p95_gap", 0.20)),
+                min_tis_ess_ratio=float(body.get("min_tis_ess_ratio", 0.40)),
+            )
+            payload = res.to_dict(include_weights=include_weights)
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt = _rt()
+        rt.events.publish(
+            "rl_rollout_mismatch",
+            source="studio_api",
+            tool="studio_rollout_mismatch",
+            summary=(
+                f"Rollout Mismatch: {payload['verdict']} · p95={payload['p95_abs_logp_gap']:.4f} · "
+                f"ESS={payload['tis_ess_ratio']:.3f}"
             ),
             mutated=False,
             pulse="forward",

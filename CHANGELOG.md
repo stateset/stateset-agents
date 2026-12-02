@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Process Reward Model (PRM) Multi-Step Beam Scoring & FP8/MXFP4 Rollout-vs-BF16 Trainer Mismatch Calibration (TIS)** (`stateset_agents/training/prm_and_mismatch.py`, `stateset_agents/training/frontier_rl.py`, `stateset_agents/cli_frontier.py`):
+  - Added zero-eager-`torch` `PRMBeamConfig`, `PRMBeamResult`, `score_prm_beam` (multi-step `product` / `min` / `geomean` / `last` / `discounted` trajectory aggregations with automatic ragged-sequence masking and online early-pruning step compute savings), and `RolloutMismatchConfig`, `RolloutMismatchReport`, `assess_rollout_mismatch` (per-token Truncated Importance Sampling weights, p95/max abs log-prob gap, clipped Kish ESS ratio, forward/reverse k3 KL asymmetry, and fail-closed `ALIGNED` / `MISMATCH_WARN` / `FALLBACK_BF16_ROLLOUT` precision gating).
+  - Wired per-round `prm_prune_savings`, `rollout_mismatch_verdict`, and `rollout_mismatch_p95_gap` telemetry on `FrontierRLRoundSummary`, keyword-only `rollout_mismatch_warn_gap` and `rollout_mismatch_tis_cap` into `FrontierRLRunner.train_client_matters`, and `--rollout-mismatch-warn-gap`, `--rollout-mismatch-tis-cap`, and `--prm-mismatch-proof` CLI flags.
+- **Rust Core `stateset_rl_core` v0.11.0 — 24 Rayon-Parallel Native Kernels** (`rust_core/`, `stateset_agents/core/rust_accelerator.py`):
+  - Added zero-copy `compute_prm_beam_scores` (**101.65x** vs. NumPy fallback, `0.00e+00` max abs error) and `compute_rollout_mismatch_calibration` (**23.78x** vs. NumPy fallback, `2.78e-15` max abs error) with bit-exact Python/NumPy fallbacks — **43/43** native Cargo tests passing and all **24** kernels benchmarked in `stateset-agents rl --rust-bench`.
+- **12-Section Tamper-Evident `benchmark-rl` Scorecard** (`stateset_agents/evaluation/rl_benchmark.py`, `stateset_agents/cli_frontier.py`, `benchmark_results/controlled_frontier_rl/v1_10_prm_mismatch_scorecard/`):
+  - Added deterministic Section 11 (`PRMMismatchProofResult`, `--prm-mismatch-proof`), shifting the 24-kernel Rust micro-benchmark to Section 12: PRM beam early pruning selects best trajectory `#0` (`0.697`) and prunes `75%` of beams (`12/24` steps, **50.0%** step compute saved), while Rollout Mismatch Calibration separates `ALIGNED` (`p95=0.012`, `ESS=1.000`), `MISMATCH_WARN` (`p95=0.110`, `ESS=0.989`), and `FALLBACK_BF16_ROLLOUT` (`p95=0.850`, `33.3%` clipped) with a live TIS-weighted PyTorch update (Param Δ L2 `0.466446`).
+- **3D Weight Studio Live RL Cockpit v1.10, 60 Stdio / 53 HTTP MCP Tools & `@stateset/agents@1.10.0` Parity** (`stateset_agents/weight_studio/{router,mcp_bridge}.py`, `static/js/autopilot_panel.js`, `stateset_agents/mcp_server.py`, `npm/`):
+  - Added `POST /api/weight-studio/rl/prm-beam`, `POST /api/weight-studio/rl/rollout-mismatch`, Live Cockpit v1.10 PRM+TIS proof badge card, read-only `studio_prm_beam` and `studio_rollout_mismatch` across HTTP MCP (**53** canonical tools) & Stdio MCP (**60** annotated tools), and typed `scorePrmBeam` / `assessRolloutMismatch` methods plus `include_prm_mismatch_proof` support in `@stateset/agents@1.10.0`.
+  - Ratcheted strict `mypy` allowlist coverage to **433/433** packaged Python modules (`ALLOWLIST_FLOOR = 433`).
+
 ## [1.9.0] - 2026-12-02 — Offline-to-Online Preference Alignment (DPO/SimPO/ORPO/IPO), Verifier Ensemble Meta-Judge & Rust Core v0.10.0 (22 Kernels)
 
 ### Added

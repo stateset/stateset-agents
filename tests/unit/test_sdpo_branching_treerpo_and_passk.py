@@ -127,7 +127,7 @@ def test_rust_v050_fork_points_and_pass_at_k_bit_exact_parity(
 
     monkeypatch.undo()
     bench = ra.benchmark_rust_kernels(repeats=1)
-    assert len(bench["kernels"]) == 22
+    assert len(bench["kernels"]) == 24
     assert "select_entropy_fork_points" in bench["kernels"]
     assert "compute_pass_at_k_batch" in bench["kernels"]
     for stats in bench["kernels"].values():
@@ -422,7 +422,7 @@ def test_benchmark_rl_sdpo_branching_proof_and_studio_mcp_parity(
     assert "Zero-Teacher SDPO & Entropy-Guided Branching TreeRPO Proof" in md
 
     # 2. Weight Studio REST + Streamable HTTP MCP (49 tools) + Stdio MCP (56 tools)
-    assert len(STUDIO_MCP_TOOLS) == 51
+    assert len(STUDIO_MCP_TOOLS) == 53
     assert is_tool_read_only("studio_pass_at_k") is True
     assert is_tool_read_only("studio_select_fork_points") is True
 

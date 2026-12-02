@@ -609,7 +609,7 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "studio_rl_benchmark",
-        "Run a controlled 11-section multi-algorithm RL benchmark scorecard comparing dr_cispo, gspo, dapo, grpo, cispo, and dr_grpo from identical initial weights on compiled verifiable sandboxes with Rust v0.10.0 22-kernel suite, poisoned stale-batch stress testing, GiGPO credit, OPD, Zero-Teacher SDPO + TreeRPO, DAPO Replay + Entropy Watchdog, Primal-Dual Lagrangian + Pareto + Goodhart drift, CVaR + Best-of-N scaling, Bradley-Terry Elo + Paired Bootstrap promotion, and DPO/SimPO/ORPO/IPO + Verifier Ensemble Meta-Judge proofs.",
+        "Run a controlled 12-section multi-algorithm RL benchmark scorecard comparing dr_cispo, gspo, dapo, grpo, cispo, and dr_grpo from identical initial weights on compiled verifiable sandboxes with Rust v0.11.0 24-kernel suite, poisoned stale-batch stress testing, GiGPO credit, OPD, Zero-Teacher SDPO + TreeRPO, DAPO Replay + Entropy Watchdog, Primal-Dual Lagrangian + Pareto + Goodhart drift, CVaR + Best-of-N scaling, Bradley-Terry Elo + Paired Bootstrap promotion, DPO/SimPO/ORPO/IPO + Verifier Ensemble Meta-Judge, and PRM Beam Early-Pruning + FP8/MXFP4 Rollout Mismatch TIS proofs.",
         {
             "objectives": {"type": "array", "items": {"type": "string"}},
             "rounds": {"type": "integer", "default": 2},
@@ -626,6 +626,7 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
             "include_risk_tts_proof": {"type": "boolean", "default": True},
             "include_arena_promotion_proof": {"type": "boolean", "default": True},
             "include_preference_ensemble_proof": {"type": "boolean", "default": True},
+            "include_prm_mismatch_proof": {"type": "boolean", "default": True},
         },
         [],
         read_only=True,
@@ -883,6 +884,36 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
             "pass_threshold": {"type": "number", "default": 0.5},
         },
         ["judge_scores"],
+        read_only=True,
+    ),
+    _tool_spec(
+        "studio_prm_beam",
+        "Aggregate multi-step Process Reward Model (PRM) beam scores (product/min/geomean/last/discounted) and quantify online early-pruning step compute savings via Rust v0.11.0.",
+        {
+            "step_scores": {"type": "array"},
+            "step_mask": {"type": "array"},
+            "aggregation": {"type": "string", "default": "product"},
+            "gamma": {"type": "number", "default": 0.95},
+            "prune_threshold": {"type": "number", "default": 0.25},
+            "top_k": {"type": "integer", "default": 3},
+        },
+        ["step_scores"],
+        read_only=True,
+    ),
+    _tool_spec(
+        "studio_rollout_mismatch",
+        "Audit FP8/MXFP4 rollout-vs-BF16 trainer log-probability drift, compute Truncated Importance Sampling (TIS) weights, clipped Kish ESS, and ALIGNED/MISMATCH_WARN/FALLBACK_BF16_ROLLOUT verdict via Rust v0.11.0.",
+        {
+            "trainer_logps": {"type": "array"},
+            "rollout_logps": {"type": "array"},
+            "mask": {"type": "array"},
+            "tis_cap": {"type": "number", "default": 2.0},
+            "warn_p95_gap": {"type": "number", "default": 0.08},
+            "critical_p95_gap": {"type": "number", "default": 0.20},
+            "min_tis_ess_ratio": {"type": "number", "default": 0.40},
+            "include_weights": {"type": "boolean", "default": False},
+        },
+        ["trainer_logps", "rollout_logps"],
         read_only=True,
     ),
 ]
@@ -2021,6 +2052,9 @@ def _dispatch_studio_tool(
             include_preference_ensemble_proof=bool(
                 args.get("include_preference_ensemble_proof", True)
             ),
+            include_prm_mismatch_proof=bool(
+                args.get("include_prm_mismatch_proof", True)
+            ),
         )
         scorecard = run_rl_benchmark(bench_cfg)
         payload = scorecard.to_dict()
@@ -2535,6 +2569,60 @@ def _dispatch_studio_tool(
             False,
             "forward",
             f"Verifier Ensemble ({ens_payload['num_judges']} judges): pass={ens_payload['pass_rate'] * 100:.1f}%, outliers={len(ens_payload['flagged_outlier_judges'])}",
+        )
+
+    if name == "studio_prm_beam":
+        from ..training.prm_and_mismatch import score_prm_beam
+
+        step_scores_in = args.get("step_scores")
+        if not isinstance(step_scores_in, list) or not step_scores_in:
+            raise ValueError("step_scores must be a non-empty 2D [N, S] array")
+        raw_step_mask = args.get("step_mask")
+        step_mask_in = raw_step_mask if isinstance(raw_step_mask, list) else None
+        prm_out = score_prm_beam(
+            step_scores_in,
+            step_mask=step_mask_in,
+            aggregation=str(args.get("aggregation") or "product"),
+            gamma=float(args.get("gamma", 0.95)),
+            prune_threshold=float(args.get("prune_threshold", 0.25)),
+            top_k=int(args.get("top_k", 3)),
+        )
+        prm_payload = prm_out.to_dict()
+        return (
+            prm_payload,
+            False,
+            "forward",
+            f"PRM Beam ({prm_payload['aggregation']}): best=#{prm_payload['best_trajectory_index']}, saved={prm_payload['compute_savings_fraction'] * 100:.1f}%",
+        )
+
+    if name == "studio_rollout_mismatch":
+        from ..training.prm_and_mismatch import assess_rollout_mismatch
+
+        tr_lps = args.get("trainer_logps")
+        ro_lps = args.get("rollout_logps")
+        if not isinstance(tr_lps, list) or not isinstance(ro_lps, list) or not tr_lps:
+            raise ValueError(
+                "trainer_logps and rollout_logps must be non-empty 2D [B, T] arrays"
+            )
+        raw_mm_mask = args.get("mask")
+        mm_mask_in = raw_mm_mask if isinstance(raw_mm_mask, list) else None
+        mm_out = assess_rollout_mismatch(
+            tr_lps,
+            ro_lps,
+            mask=mm_mask_in,
+            tis_cap=float(args.get("tis_cap", 2.0)),
+            warn_p95_gap=float(args.get("warn_p95_gap", 0.08)),
+            critical_p95_gap=float(args.get("critical_p95_gap", 0.20)),
+            min_tis_ess_ratio=float(args.get("min_tis_ess_ratio", 0.40)),
+        )
+        mm_payload = mm_out.to_dict(
+            include_weights=bool(args.get("include_weights", False))
+        )
+        return (
+            mm_payload,
+            False,
+            "forward",
+            f"Rollout Mismatch: {mm_payload['verdict']} (p95={mm_payload['p95_abs_logp_gap']:.4f}, ESS={mm_payload['tis_ess_ratio']:.3f})",
         )
 
     raise KeyError(f"Unknown MCP tool: {name}")

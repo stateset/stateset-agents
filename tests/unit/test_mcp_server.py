@@ -685,6 +685,8 @@ class TestLiveProtocolSession:
                     "studio_promotion_gate",
                     "studio_preference_losses",
                     "studio_verifier_ensemble",
+                    "studio_prm_beam",
+                    "studio_rollout_mismatch",
                 }
                 assert set(tool_by_name) == expected_tools
                 assert len(tools_result.tools) == len(expected_tools)

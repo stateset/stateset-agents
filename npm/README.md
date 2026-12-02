@@ -62,10 +62,12 @@ const pool = await studio.studio.runSandboxPool({
 // Compile production traces into binary rubrics + canary separation proofs
 const compiled = await studio.studio.compileSandbox({ demo: true });
 
-// Benchmark Rust stateset_rl_core v0.9.0 kernels (20 kernels), assess Kish ESS/KL rollout health,
-// run Bradley-Terry Elo arena ratings & paired bootstrap promotion gating, CVaR tail-safe advantages
-// & Best-of-N test-time scaling + calibration, Primal-Dual Lagrangian SLA steps & Pareto frontier
-// selection, DAPO overlong/entropy watchdog, GiGPO/TreeRPO/pass@k, OPD & compare RL objectives
+// Benchmark Rust stateset_rl_core v0.11.0 kernels (24 kernels), assess Kish ESS/KL rollout health,
+// score multi-step PRM beams with early pruning & audit FP8/MXFP4 rollout-vs-BF16 trainer mismatch,
+// run DPO/SimPO/ORPO/IPO preference alignment & Verifier Ensemble meta-judges, Bradley-Terry Elo arena
+// ratings & paired bootstrap promotion gating, CVaR tail-safe advantages & Best-of-N test-time scaling,
+// Primal-Dual Lagrangian SLA steps & Pareto frontier selection, DAPO overlong/entropy watchdog,
+// GiGPO/TreeRPO/pass@k, OPD & compare RL objectives
 const rustBench = await studio.studio.rustBench({ repeats: 2 });
 const health = await studio.studio.assessRolloutHealth({
   logp_cur: [[-1.05, -0.82, -1.21, -0.94]],
@@ -164,6 +166,20 @@ const ensemble = await studio.studio.aggregateVerifierEnsemble({
   judge_names: ["rubric", "sandbox", "adversarial"],
   auto_calibrate: true,
 });
+const prmBeam = await studio.studio.scorePrmBeam({
+  step_scores: [
+    [0.95, 0.94, 0.92, 0.96],
+    [0.9, 0.15, 0.85, 0.8],
+  ],
+  aggregation: "product",
+  prune_threshold: 0.25,
+});
+const mismatch = await studio.studio.assessRolloutMismatch({
+  trainer_logps: [[-1.0, -1.2, -0.9]],
+  rollout_logps: [[-1.01, -1.19, -0.91]],
+  tis_cap: 2.0,
+  warn_p95_gap: 0.08,
+});
 const scorecard = await studio.studio.runRlBenchmark({
   objectives: ["dr_cispo", "gspo", "dapo", "grpo"],
   rounds: 2,
@@ -176,6 +192,7 @@ const scorecard = await studio.studio.runRlBenchmark({
   include_risk_tts_proof: true,
   include_arena_promotion_proof: true,
   include_preference_ensemble_proof: true,
+  include_prm_mismatch_proof: true,
 });
 
 // Inspect RL telemetry, query SQLite WAL ledger, and send live Pause/Rollback controls
@@ -190,7 +207,7 @@ const calibration = await studio.studio.auditRewardCalibration();
 
 ## Streamable HTTP MCP Client
 
-Invoke any of StateSet's 51 canonical annotated Weight Studio MCP tools and 8 live `stateset://studio/*` resources over HTTP JSON-RPC via `stateset.mcp`:
+Invoke any of StateSet's 53 canonical annotated Weight Studio MCP tools and 8 live `stateset://studio/*` resources over HTTP JSON-RPC via `stateset.mcp`:
 
 ```js
 await studio.mcp.initialize();

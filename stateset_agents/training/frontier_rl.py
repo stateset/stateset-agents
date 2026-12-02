@@ -531,6 +531,9 @@ class FrontierRLRoundSummary:
     domain_mix_weights: dict[str, float] = field(default_factory=dict)
     preference_accuracy: float = 0.0
     preference_margin: float = 0.0
+    prm_prune_savings: float = 0.0
+    rollout_mismatch_verdict: str = "ALIGNED"
+    rollout_mismatch_p95_gap: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1150,6 +1153,8 @@ class FrontierRLRunner:
         sdpo_adv_clip: float = 5.0,
         entropy_floor: float = 0.08,
         entropy_ceiling: float = 2.5,
+        rollout_mismatch_warn_gap: float | None = None,
+        rollout_mismatch_tis_cap: float = 2.0,
     ) -> dict[str, Any]:
         """Run one ``dr_cispo`` / chunked policy-gradient backward & optimizer step."""
         import numpy as np
@@ -1468,6 +1473,20 @@ class FrontierRLRunner:
             entropy_floor=float(entropy_floor),
             entropy_ceiling=float(entropy_ceiling),
         )
+        mismatch_verdict = "ALIGNED"
+        mismatch_p95_gap = 0.0
+        if rollout_mismatch_warn_gap is not None:
+            mm_warn = max(0.0, float(rollout_mismatch_warn_gap))
+            mm_stats = rust_accelerator.compute_rollout_mismatch_calibration(
+                cur_np,
+                old_np,
+                mask=mask_np,
+                tis_cap=float(rollout_mismatch_tis_cap),
+                warn_p95_gap=mm_warn,
+                critical_p95_gap=max(mm_warn * 2.5, mm_warn + 0.10),
+            )
+            mismatch_verdict = str(mm_stats["verdict"])
+            mismatch_p95_gap = float(mm_stats["p95_abs_logp_gap"])
         health_action = str(health["action"])
         health_reasons = list(health.get("reasons") or [])
         step_skipped = bool(rollout_health_guard and health_action == "ROLLBACK")
@@ -1503,6 +1522,8 @@ class FrontierRLRunner:
             "sdpo_active_tokens": sdpo_active_tokens,
             "mean_policy_entropy": float(ent_stats["mean_entropy"]),
             "entropy_health": str(ent_stats["verdict"]),
+            "rollout_mismatch_verdict": mismatch_verdict,
+            "rollout_mismatch_p95_gap": mismatch_p95_gap,
         }
 
     def _save_checkpoint(self, model: Any, checkpoint_dir: Path) -> Path:
@@ -1758,6 +1779,8 @@ class FrontierRLRunner:
         preference_beta: float = 0.1,
         preference_gamma: float = 0.5,
         preference_coef: float = 0.0,
+        rollout_mismatch_warn_gap: float | None = None,
+        rollout_mismatch_tis_cap: float = 2.0,
     ) -> FrontierRLResult:
         """Execute multi-round rank-64 RL over StateSet Client Matter Sandboxes."""
         if rounds < 1:
@@ -2032,6 +2055,14 @@ class FrontierRLRunner:
             round_domain_rewards: dict[str, list[float]] = {}
             round_pref_accs: list[float] = []
             round_pref_margins: list[float] = []
+            round_prm_savings: list[float] = []
+            round_mismatch_gaps: list[float] = []
+            mismatch_severity = {
+                "ALIGNED": 0,
+                "MISMATCH_WARN": 1,
+                "FALLBACK_BF16_ROLLOUT": 2,
+            }
+            worst_mismatch_verdict = "ALIGNED"
             entropy_severity = {
                 "HEALTHY": 0,
                 "CLIP_SATURATED": 1,
@@ -2270,6 +2301,20 @@ class FrontierRLRunner:
                             has_signal = True
                 if resolved_credit_mode != "none":
                     round_shared_fracs.append(grp_shared_frac)
+                prm_step_rows = [
+                    [min(max(float(v), 0.0), 1.0) for v in s.turn_process_rewards]
+                    for s in group_samples
+                    if len(s.turn_process_rewards) >= 2
+                ]
+                if prm_step_rows:
+                    from stateset_agents.training.prm_and_mismatch import score_prm_beam
+
+                    prm_res = score_prm_beam(
+                        prm_step_rows,
+                        aggregation="product",
+                        prune_threshold=0.25,
+                    )
+                    round_prm_savings.append(float(prm_res.compute_savings_fraction))
                 if resolved_pref_mode != "none" and len(group_samples) >= 2:
                     from stateset_agents.training.preference_alignment import (
                         build_preference_pairs_from_rollouts,
@@ -2370,6 +2415,8 @@ class FrontierRLRunner:
                         sdpo_adv_clip=float(sdpo_adv_clip),
                         entropy_floor=float(entropy_floor),
                         entropy_ceiling=float(entropy_ceiling),
+                        rollout_mismatch_warn_gap=rollout_mismatch_warn_gap,
+                        rollout_mismatch_tis_cap=float(rollout_mismatch_tis_cap),
                     )
                     losses.append(float(step_stats["loss"]))
                     pg_losses.append(float(step_stats["pg_loss"]))
@@ -2382,6 +2429,15 @@ class FrontierRLRunner:
                     round_entropies.append(
                         float(step_stats.get("mean_policy_entropy", 0.0))
                     )
+                    mm_v = str(step_stats.get("rollout_mismatch_verdict", "ALIGNED"))
+                    if mismatch_severity.get(mm_v, 0) > mismatch_severity.get(
+                        worst_mismatch_verdict, 0
+                    ):
+                        worst_mismatch_verdict = mm_v
+                    if rollout_mismatch_warn_gap is not None:
+                        round_mismatch_gaps.append(
+                            float(step_stats.get("rollout_mismatch_p95_gap", 0.0))
+                        )
                     eh = str(step_stats.get("entropy_health", "HEALTHY"))
                     if entropy_severity.get(eh, 0) > entropy_severity.get(
                         worst_entropy_health, 0
@@ -2571,6 +2627,15 @@ class FrontierRLRunner:
                     round(sum(round_pref_margins) / len(round_pref_margins), 6)
                     if round_pref_margins
                     else 0.0
+                ),
+                prm_prune_savings=(
+                    round(sum(round_prm_savings) / len(round_prm_savings), 6)
+                    if round_prm_savings
+                    else 0.0
+                ),
+                rollout_mismatch_verdict=worst_mismatch_verdict,
+                rollout_mismatch_p95_gap=(
+                    round(max(round_mismatch_gaps), 6) if round_mismatch_gaps else 0.0
                 ),
             )
             round_summaries.append(summary)

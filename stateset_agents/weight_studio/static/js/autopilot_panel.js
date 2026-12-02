@@ -777,6 +777,19 @@ export function initAutopilotAndMcpPanel({
         `adv_w=${Number(pe.adversarial_judge_weight ?? 0).toFixed(3)}`;
       bodyEl.appendChild(peCard);
     }
+
+    if (sc.prm_mismatch_proof) {
+      const pm = sc.prm_mismatch_proof;
+      const pmCard = document.createElement('div');
+      pmCard.style.cssText =
+        'padding:5px 6px;border-radius:5px;background:rgba(14,165,233,0.16);margin-top:4px;font-size:10px;';
+      pmCard.className = 'mono';
+      const pmBadge = pm.proof_passed ? '🔍 PRM+TIS PASS' : '⚠️ PRM+TIS CHECK';
+      pmCard.textContent =
+        `${pmBadge} · PRM saved=${Math.round(Number(pm.prm_compute_savings_fraction ?? 0) * 100)}% ` +
+        `(best=#${pm.prm_best_index ?? 0}) · TIS ${pm.aligned_verdict ?? '-'}→${pm.fallback_verdict ?? '-'}`;
+      bodyEl.appendChild(pmCard);
+    }
   };
 
   const loadRlBenchmark = async () => {

@@ -71,6 +71,7 @@ class RLBenchmarkConfig:
     include_risk_tts_proof: bool = True
     include_arena_promotion_proof: bool = True
     include_preference_ensemble_proof: bool = True
+    include_prm_mismatch_proof: bool = True
 
     def __post_init__(self) -> None:
         if not self.objectives:
@@ -333,6 +334,33 @@ class PreferenceEnsembleProofResult:
 
 
 @dataclass
+class PRMMismatchProofResult:
+    """Head-to-head proof of PRM beam early-pruning savings & FP8/MXFP4 rollout mismatch TIS calibration."""
+
+    prm_best_index: int
+    prm_best_score: float
+    prm_pruned_fraction: float
+    prm_compute_savings_fraction: float
+    prm_total_active_steps: int
+    prm_total_executed_steps: int
+    aligned_verdict: str
+    aligned_p95_gap: float
+    aligned_tis_ess_ratio: float
+    warn_verdict: str
+    warn_p95_gap: float
+    warn_tis_ess_ratio: float
+    fallback_verdict: str
+    fallback_p95_gap: float
+    fallback_tis_clipped_fraction: float
+    tis_parameter_l2_delta: float
+    rust_accelerated: bool
+    proof_passed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class RLBenchmarkScorecard:
     """Tamper-evident multi-algorithm RL benchmark scorecard."""
 
@@ -357,6 +385,7 @@ class RLBenchmarkScorecard:
     risk_tts_proof: RiskTTSProofResult | None = None
     arena_promotion_proof: ArenaPromotionProofResult | None = None
     preference_ensemble_proof: PreferenceEnsembleProofResult | None = None
+    prm_mismatch_proof: PRMMismatchProofResult | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -411,6 +440,11 @@ class RLBenchmarkScorecard:
             "preference_ensemble_proof": (
                 self.preference_ensemble_proof.to_dict()
                 if self.preference_ensemble_proof is not None
+                else None
+            ),
+            "prm_mismatch_proof": (
+                self.prm_mismatch_proof.to_dict()
+                if self.prm_mismatch_proof is not None
                 else None
             ),
             "rust_kernel_benchmark": self.rust_kernel_benchmark,
@@ -748,6 +782,48 @@ class RLBenchmarkScorecard:
                 ]
             )
 
+        if self.prm_mismatch_proof is not None:
+            pm = self.prm_mismatch_proof
+            sec_pm = (
+                3
+                + (1 if self.turn_credit_ablation is not None else 0)
+                + (1 if self.opd_distillation_proof is not None else 0)
+                + (1 if self.sdpo_branching_proof is not None else 0)
+                + (1 if self.dynamic_replay_proof is not None else 0)
+                + (1 if self.constrained_pareto_proof is not None else 0)
+                + (1 if self.risk_tts_proof is not None else 0)
+                + (1 if self.arena_promotion_proof is not None else 0)
+                + (1 if self.preference_ensemble_proof is not None else 0)
+            )
+            lines.extend(
+                [
+                    "",
+                    f"## {sec_pm}. PRM Multi-Step Beam Early-Pruning & FP8/MXFP4 Rollout Mismatch TIS Calibration Proof",
+                    "",
+                    "| Mechanism | Key Measurement | Baseline / Control | Savings / Verdict | Param Δ L2 | Proof |",
+                    "|---|---|---|---|---:|---|",
+                    (
+                        f"| PRM Beam Search & Early Pruning (Rust v0.11.0) | "
+                        f"Best traj=`#{pm.prm_best_index}` (score `{pm.prm_best_score:.3f}`) · "
+                        f"Pruned `{pm.prm_pruned_fraction * 100:.0f}%` (`{pm.prm_total_executed_steps}/{pm.prm_total_active_steps}` steps) | "
+                        f"Unpruned `{pm.prm_total_active_steps}` steps | "
+                        f"**{pm.prm_compute_savings_fraction * 100:.1f}%** step compute saved | "
+                        f"`—` | "
+                        f"{'PASS' if pm.proof_passed else 'FAIL'} |"
+                    ),
+                    (
+                        f"| Rollout-vs-Trainer Mismatch & TIS Gate (Rust v0.11.0) | "
+                        f"Aligned p95=`{pm.aligned_p95_gap:.3f}` (`{pm.aligned_verdict}`) · "
+                        f"Warn p95=`{pm.warn_p95_gap:.3f}` (`{pm.warn_verdict}`) · "
+                        f"Drift p95=`{pm.fallback_p95_gap:.3f}` (`{pm.fallback_verdict}`) | "
+                        f"ESS aligned=`{pm.aligned_tis_ess_ratio:.3f}` vs warn=`{pm.warn_tis_ess_ratio:.3f}` | "
+                        f"Clipped=`{pm.fallback_tis_clipped_fraction * 100:.1f}%` → **`{pm.fallback_verdict}`** | "
+                        f"`{pm.tis_parameter_l2_delta:.6f}` | "
+                        f"{'PASS' if pm.proof_passed else 'FAIL'} |"
+                    ),
+                ]
+            )
+
         if self.rust_kernel_benchmark is not None:
             rb = self.rust_kernel_benchmark
             mode = (
@@ -765,6 +841,7 @@ class RLBenchmarkScorecard:
                 + (1 if self.risk_tts_proof is not None else 0)
                 + (1 if self.arena_promotion_proof is not None else 0)
                 + (1 if self.preference_ensemble_proof is not None else 0)
+                + (1 if self.prm_mismatch_proof is not None else 0)
             )
             lines.extend(
                 [
@@ -2570,7 +2647,165 @@ def run_rl_benchmark(
                 ),
             )
 
-        # 11. Optional native Rust vs NumPy kernel benchmark
+        # 11. Optional PRM Multi-Step Beam Early-Pruning & FP8/MXFP4 Rollout Mismatch TIS proof
+        prm_mm_res: PRMMismatchProofResult | None = None
+        if cfg.include_prm_mismatch_proof:
+            from stateset_agents.training.prm_and_mismatch import (
+                assess_rollout_mismatch,
+                score_prm_beam,
+            )
+
+            prm_candidates = [
+                [0.95, 0.94, 0.92, 0.96, 0.93, 0.95],  # clean valid reasoning
+                [0.90, 0.15, 0.80, 0.85, 0.70, 0.80],  # early error at step 1
+                [0.12, 0.90, 0.90, 0.90, 0.90, 0.90],  # immediate error at step 0
+                [
+                    0.88,
+                    0.82,
+                    0.20,
+                    0.92,
+                    0.91,
+                    0.90,
+                ],  # mid-path hallucination at step 2
+            ]
+            prm_out = score_prm_beam(
+                prm_candidates,
+                aggregation="product",
+                gamma=0.95,
+                prune_threshold=0.25,
+                top_k=2,
+            )
+            prm_min_out = score_prm_beam(
+                prm_candidates,
+                aggregation="min",
+                prune_threshold=0.25,
+            )
+
+            # Real PyTorch BF16/FP32 trainer logprobs vs simulated FP8/MXFP4 rollout engines
+            mm_model = _BenchmarkLM()
+            mm_model.load_state_dict(base_state)
+            mm_opt = torch.optim.AdamW(mm_model.parameters(), lr=1e-2)
+            mm_seqs = torch.tensor(
+                [
+                    [1, 3, 7, 11, 15, 19, 23, 27],
+                    [1, 4, 8, 12, 16, 20, 24, 28],
+                    [1, 5, 9, 13, 17, 21, 25, 29],
+                    [1, 6, 10, 14, 18, 22, 26, 30],
+                ],
+                dtype=torch.long,
+            )
+            mm_mask = [[0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0] for _ in range(4)]
+            with torch.no_grad():
+                mm_logits = mm_model(mm_seqs).logits[:, :-1, :].to(torch.float32)
+                mm_lsm = F.log_softmax(mm_logits, dim=-1)
+                trainer_lp_t = mm_lsm.gather(-1, mm_seqs[:, 1:].unsqueeze(-1)).squeeze(
+                    -1
+                )
+                trainer_lp_rows = [
+                    [float(v) for v in row] for row in trainer_lp_t.tolist()
+                ]
+
+            aligned_rollout = [
+                [v + (0.012 if (i + j) % 2 == 0 else -0.010) for j, v in enumerate(row)]
+                for i, row in enumerate(trainer_lp_rows)
+            ]
+            warn_rollout = [
+                [v + (0.11 if (i + j) % 2 == 0 else -0.10) for j, v in enumerate(row)]
+                for i, row in enumerate(trainer_lp_rows)
+            ]
+            fallback_rollout = [
+                [v - (0.85 if (i + j) % 3 == 0 else -0.45) for j, v in enumerate(row)]
+                for i, row in enumerate(trainer_lp_rows)
+            ]
+
+            mm_aligned = assess_rollout_mismatch(
+                trainer_lp_rows,
+                aligned_rollout,
+                mask=mm_mask,
+                tis_cap=2.0,
+                warn_p95_gap=0.08,
+                critical_p95_gap=0.20,
+            )
+            mm_warn = assess_rollout_mismatch(
+                trainer_lp_rows,
+                warn_rollout,
+                mask=mm_mask,
+                tis_cap=2.0,
+                warn_p95_gap=0.08,
+                critical_p95_gap=0.20,
+            )
+            mm_fallback = assess_rollout_mismatch(
+                trainer_lp_rows,
+                fallback_rollout,
+                mask=mm_mask,
+                tis_cap=2.0,
+                warn_p95_gap=0.08,
+                critical_p95_gap=0.20,
+            )
+
+            # Execute a real TIS-weighted policy-gradient step using mm_warn.tis_weights
+            mm_opt.zero_grad()
+            cur_mm_logits = mm_model(mm_seqs).logits[:, :-1, :].to(torch.float32)
+            cur_mm_lsm = F.log_softmax(cur_mm_logits, dim=-1)
+            cur_mm_lp = cur_mm_lsm.gather(-1, mm_seqs[:, 1:].unsqueeze(-1)).squeeze(-1)
+            tis_w_t = torch.tensor(mm_warn.tis_weights, dtype=torch.float32)
+            seq_adv_t = torch.tensor(
+                [[1.0], [-1.0], [0.5], [-0.5]], dtype=torch.float32
+            )
+            tis_loss = -(tis_w_t * seq_adv_t * cur_mm_lp).mean()
+            tis_loss.backward()
+            mm_opt.step()
+
+            with torch.no_grad():
+                tis_dsq = sum(
+                    float(
+                        torch.sum(
+                            (p.detach() - base_state[name]).to(torch.float64) ** 2
+                        ).item()
+                    )
+                    for name, p in mm_model.named_parameters()
+                )
+            tis_delta = round(math.sqrt(tis_dsq), 6)
+
+            prm_mm_res = PRMMismatchProofResult(
+                prm_best_index=prm_out.best_trajectory_index,
+                prm_best_score=round(prm_out.best_trajectory_score, 6),
+                prm_pruned_fraction=round(prm_out.pruned_fraction, 4),
+                prm_compute_savings_fraction=round(prm_out.compute_savings_fraction, 4),
+                prm_total_active_steps=prm_out.total_active_steps,
+                prm_total_executed_steps=prm_out.total_executed_steps,
+                aligned_verdict=mm_aligned.verdict,
+                aligned_p95_gap=round(mm_aligned.p95_abs_logp_gap, 6),
+                aligned_tis_ess_ratio=round(mm_aligned.tis_ess_ratio, 4),
+                warn_verdict=mm_warn.verdict,
+                warn_p95_gap=round(mm_warn.p95_abs_logp_gap, 6),
+                warn_tis_ess_ratio=round(mm_warn.tis_ess_ratio, 4),
+                fallback_verdict=mm_fallback.verdict,
+                fallback_p95_gap=round(mm_fallback.p95_abs_logp_gap, 6),
+                fallback_tis_clipped_fraction=round(
+                    mm_fallback.tis_clipped_fraction, 4
+                ),
+                tis_parameter_l2_delta=tis_delta,
+                rust_accelerated=bool(
+                    prm_out.rust_accelerated and mm_fallback.rust_accelerated
+                ),
+                proof_passed=(
+                    prm_out.best_trajectory_index == 0
+                    and prm_min_out.best_trajectory_index == 0
+                    and prm_out.pruned_fraction >= 0.70
+                    and prm_out.compute_savings_fraction >= 0.45
+                    and mm_aligned.verdict == "ALIGNED"
+                    and mm_warn.verdict == "MISMATCH_WARN"
+                    and mm_fallback.verdict == "FALLBACK_BF16_ROLLOUT"
+                    and mm_aligned.p95_abs_logp_gap
+                    < mm_warn.p95_abs_logp_gap
+                    < mm_fallback.p95_abs_logp_gap
+                    and mm_fallback.tis_clipped_fraction > 0.0
+                    and tis_delta > 0.0
+                ),
+            )
+
+        # 12. Optional native Rust vs NumPy kernel benchmark
         rust_bench = (
             rust_accelerator.benchmark_rust_kernels(repeats=cfg.rust_bench_repeats)
             if cfg.include_rust_kernel_bench
@@ -2607,6 +2842,7 @@ def run_rl_benchmark(
             risk_tts_proof=risk_tts_res,
             arena_promotion_proof=arena_promo_res,
             preference_ensemble_proof=pref_ens_res,
+            prm_mismatch_proof=prm_mm_res,
         )
 
         if out_path is not None:
@@ -2636,6 +2872,7 @@ __all__ = [
     "RiskTTSProofResult",
     "ArenaPromotionProofResult",
     "PreferenceEnsembleProofResult",
+    "PRMMismatchProofResult",
     "RLBenchmarkScorecard",
     "run_rl_benchmark",
 ]

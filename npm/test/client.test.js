@@ -329,8 +329,23 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
     judge_names: ["rubric", "sandbox", "adversarial"],
     auto_calibrate: true,
   });
+  await client.studio.scorePrmBeam({
+    step_scores: [
+      [0.95, 0.94, 0.92],
+      [0.9, 0.15, 0.85],
+    ],
+    aggregation: "product",
+    prune_threshold: 0.25,
+    top_k: 2,
+  });
+  await client.studio.assessRolloutMismatch({
+    trainer_logps: [[-1.0, -1.2, -0.9]],
+    rollout_logps: [[-1.01, -1.19, -0.91]],
+    tis_cap: 2.0,
+    warn_p95_gap: 0.08,
+  });
 
-  assert.equal(calls.length, 28);
+  assert.equal(calls.length, 30);
   assert.equal(
     calls[0].url,
     "http://127.0.0.1:8765/api/weight-studio/rl/telemetry?limit=25&run_name=gspo-1",
@@ -404,4 +419,10 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
   assert.equal(calls[27].url, "http://127.0.0.1:8765/api/weight-studio/rl/verifier-ensemble");
   assert.equal(calls[27].method, "POST");
   assert.equal(calls[27].body.auto_calibrate, true);
+  assert.equal(calls[28].url, "http://127.0.0.1:8765/api/weight-studio/rl/prm-beam");
+  assert.equal(calls[28].method, "POST");
+  assert.equal(calls[28].body.aggregation, "product");
+  assert.equal(calls[29].url, "http://127.0.0.1:8765/api/weight-studio/rl/rollout-mismatch");
+  assert.equal(calls[29].method, "POST");
+  assert.equal(calls[29].body.tis_cap, 2.0);
 });

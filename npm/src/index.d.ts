@@ -146,6 +146,27 @@ export interface RlBenchmarkRequest {
   include_risk_tts_proof?: boolean;
   include_arena_promotion_proof?: boolean;
   include_preference_ensemble_proof?: boolean;
+  include_prm_mismatch_proof?: boolean;
+}
+
+export interface PrmBeamRequest {
+  step_scores: number[][];
+  step_mask?: number[][];
+  aggregation?: "product" | "min" | "geomean" | "last" | "discounted" | string;
+  gamma?: number;
+  prune_threshold?: number;
+  top_k?: number;
+}
+
+export interface RolloutMismatchRequest {
+  trainer_logps: number[][];
+  rollout_logps: number[][];
+  mask?: number[][];
+  tis_cap?: number;
+  warn_p95_gap?: number;
+  critical_p95_gap?: number;
+  min_tis_ess_ratio?: number;
+  include_weights?: boolean;
 }
 
 export interface PreferenceLossesRequest {
@@ -412,6 +433,14 @@ export class WeightStudioClient {
   ): Promise<T>;
   aggregateVerifierEnsemble<T = Record<string, unknown>>(
     body: VerifierEnsembleRequest,
+    options?: RequestOptions,
+  ): Promise<T>;
+  scorePrmBeam<T = Record<string, unknown>>(
+    body: PrmBeamRequest,
+    options?: RequestOptions,
+  ): Promise<T>;
+  assessRolloutMismatch<T = Record<string, unknown>>(
+    body: RolloutMismatchRequest,
     options?: RequestOptions,
   ): Promise<T>;
 }

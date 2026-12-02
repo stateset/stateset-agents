@@ -557,6 +557,22 @@ export class WeightStudioClient {
       ...options,
     });
   }
+
+  scorePrmBeam(body, options) {
+    return this._client.request("/api/weight-studio/rl/prm-beam", {
+      method: "POST",
+      body,
+      ...options,
+    });
+  }
+
+  assessRolloutMismatch(body, options) {
+    return this._client.request("/api/weight-studio/rl/rollout-mismatch", {
+      method: "POST",
+      body,
+      ...options,
+    });
+  }
 }
 
 /** Typed JSON-RPC 2.0 client for the Streamable HTTP MCP endpoint. */

@@ -1828,6 +1828,169 @@ fn compute_verifier_ensemble_scores<'py>(
     Ok(out)
 }
 
+/// Compute multi-step PRM trajectory aggregations (product / min / geomean / last / discounted)
+/// and simulate online early beam pruning to quantify step compute savings.
+#[pyfunction]
+#[pyo3(signature = (step_scores, step_mask=None, aggregation="product", gamma=0.95, prune_threshold=0.25))]
+fn compute_prm_beam_scores<'py>(
+    py: Python<'py>,
+    step_scores: PyReadonlyArray2<'py, f64>,
+    step_mask: Option<PyReadonlyArray2<'py, f64>>,
+    aggregation: &str,
+    gamma: f64,
+    prune_threshold: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let s_arr = step_scores.as_array();
+    let (n, s) = s_arr.dim();
+    let s_vec: Vec<f64> = if let Some(sl) = s_arr.as_slice() {
+        sl.to_vec()
+    } else {
+        s_arr.iter().copied().collect()
+    };
+    let m_vec: Vec<f64> = match step_mask {
+        Some(m_in) => {
+            let ma = m_in.as_array();
+            if ma.dim() != (n, s) {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "step_mask shape must match step_scores [N, S]",
+                ));
+            }
+            if let Some(sl) = ma.as_slice() {
+                sl.to_vec()
+            } else {
+                ma.iter().copied().collect()
+            }
+        }
+        None => vec![],
+    };
+    let agg_owned = aggregation.to_string();
+
+    let res = py.detach(|| {
+        advantage::compute_prm_beam_scores_internal(
+            &s_vec,
+            &m_vec,
+            n,
+            s,
+            &agg_owned,
+            gamma,
+            prune_threshold,
+        )
+    });
+
+    let out = PyDict::new(py);
+    out.set_item(
+        "trajectory_scores",
+        Array1::from(res.trajectory_scores).to_pyarray(py),
+    )?;
+    out.set_item(
+        "min_step_scores",
+        Array1::from(res.min_step_scores).to_pyarray(py),
+    )?;
+    out.set_item(
+        "product_scores",
+        Array1::from(res.product_scores).to_pyarray(py),
+    )?;
+    out.set_item(
+        "geomean_scores",
+        Array1::from(res.geomean_scores).to_pyarray(py),
+    )?;
+    out.set_item("pruned_at_step", res.pruned_at_step)?;
+    out.set_item("active_steps", res.active_steps)?;
+    out.set_item("executed_steps", res.executed_steps)?;
+    out.set_item("best_trajectory_index", res.best_trajectory_index)?;
+    out.set_item("best_trajectory_score", res.best_trajectory_score)?;
+    out.set_item("mean_trajectory_score", res.mean_trajectory_score)?;
+    out.set_item("pruned_fraction", res.pruned_fraction)?;
+    out.set_item("compute_savings_fraction", res.compute_savings_fraction)?;
+    out.set_item("total_active_steps", res.total_active_steps)?;
+    out.set_item("total_executed_steps", res.total_executed_steps)?;
+    out.set_item("aggregation", res.aggregation)?;
+    out.set_item("num_trajectories", res.num_trajectories)?;
+    out.set_item("max_steps", res.max_steps)?;
+    Ok(out)
+}
+
+/// Audit inference-vs-trainer log-probability drift (FP8/MXFP4 rollouts vs. BF16 trainer),
+/// compute Truncated Importance Sampling (TIS) weights, clipped Kish ESS, and precision verdict.
+#[pyfunction]
+#[pyo3(signature = (trainer_logps, rollout_logps, mask=None, tis_cap=2.0, warn_p95_gap=0.08, critical_p95_gap=0.20, min_tis_ess_ratio=0.40))]
+#[allow(clippy::too_many_arguments)]
+fn compute_rollout_mismatch_calibration<'py>(
+    py: Python<'py>,
+    trainer_logps: PyReadonlyArray2<'py, f64>,
+    rollout_logps: PyReadonlyArray2<'py, f64>,
+    mask: Option<PyReadonlyArray2<'py, f64>>,
+    tis_cap: f64,
+    warn_p95_gap: f64,
+    critical_p95_gap: f64,
+    min_tis_ess_ratio: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let t_arr = trainer_logps.as_array();
+    let r_arr = rollout_logps.as_array();
+    let (b, seq_len) = t_arr.dim();
+    if r_arr.dim() != (b, seq_len) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "trainer_logps and rollout_logps must have matching shape [B, T]",
+        ));
+    }
+    let to_vec2 = |arr: ndarray::ArrayView2<'_, f64>| -> Vec<f64> {
+        if let Some(sl) = arr.as_slice() {
+            sl.to_vec()
+        } else {
+            arr.iter().copied().collect()
+        }
+    };
+    let t_vec = to_vec2(t_arr);
+    let r_vec = to_vec2(r_arr);
+    let m_vec: Vec<f64> = match mask {
+        Some(m_in) => {
+            let ma = m_in.as_array();
+            if ma.dim() != (b, seq_len) {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "mask shape must match trainer_logps [B, T]",
+                ));
+            }
+            to_vec2(ma)
+        }
+        None => vec![],
+    };
+
+    let res = py.detach(|| {
+        advantage::compute_rollout_mismatch_calibration_internal(
+            &t_vec,
+            &r_vec,
+            &m_vec,
+            b,
+            seq_len,
+            tis_cap,
+            warn_p95_gap,
+            critical_p95_gap,
+            min_tis_ess_ratio,
+        )
+    });
+
+    let tis_mat = Array2::from_shape_vec((b, seq_len), res.tis_weights)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+
+    let out = PyDict::new(py);
+    out.set_item("tis_weights", tis_mat.to_pyarray(py))?;
+    out.set_item("seq_mean_abs_gaps", res.seq_mean_abs_gaps)?;
+    out.set_item("mean_abs_logp_gap", res.mean_abs_logp_gap)?;
+    out.set_item("p95_abs_logp_gap", res.p95_abs_logp_gap)?;
+    out.set_item("max_abs_logp_gap", res.max_abs_logp_gap)?;
+    out.set_item("tis_clipped_fraction", res.tis_clipped_fraction)?;
+    out.set_item("mean_tis_weight", res.mean_tis_weight)?;
+    out.set_item("tis_ess_ratio", res.tis_ess_ratio)?;
+    out.set_item("kl_forward_k3", res.kl_forward_k3)?;
+    out.set_item("kl_reverse_k3", res.kl_reverse_k3)?;
+    out.set_item("kl_asymmetry", res.kl_asymmetry)?;
+    out.set_item("verdict", res.verdict)?;
+    out.set_item("active_tokens", res.active_tokens)?;
+    out.set_item("batch_size", res.batch_size)?;
+    out.set_item("seq_len", res.seq_len)?;
+    Ok(out)
+}
+
 /// Python module definition
 #[pymodule]
 fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -1849,6 +2012,8 @@ fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_paired_bootstrap_promotion, m)?)?;
     m.add_function(wrap_pyfunction!(compute_preference_losses, m)?)?;
     m.add_function(wrap_pyfunction!(compute_verifier_ensemble_scores, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_prm_beam_scores, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_rollout_mismatch_calibration, m)?)?;
     m.add_function(wrap_pyfunction!(compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(batch_compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(normalize_rewards, m)?)?;

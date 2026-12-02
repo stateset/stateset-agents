@@ -160,6 +160,22 @@ void client.studio.aggregateVerifierEnsemble({
   judge_names: ["rubric", "sandbox", "adversarial"],
   auto_calibrate: true,
 });
+void client.studio.scorePrmBeam({
+  step_scores: [
+    [0.95, 0.94, 0.92],
+    [0.9, 0.15, 0.85],
+  ],
+  aggregation: "product",
+  prune_threshold: 0.25,
+  top_k: 2,
+});
+void client.studio.assessRolloutMismatch({
+  trainer_logps: [[-1.0, -1.2, -0.9]],
+  rollout_logps: [[-1.01, -1.19, -0.91]],
+  tis_cap: 2.0,
+  warn_p95_gap: 0.08,
+  include_weights: true,
+});
 void client.mcp.listTools();
 void client.mcp.callTool("studio_list_models", {});
 void client.mcp.readResource("stateset://studio/traces");

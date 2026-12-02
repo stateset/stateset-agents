@@ -295,6 +295,18 @@ def frontier_rl(
         min=0.0,
         help="Auxiliary preference gradient weight blended into online RL advantages.",
     ),
+    rollout_mismatch_warn_gap: float | None = typer.Option(
+        None,
+        "--rollout-mismatch-warn-gap",
+        min=0.0,
+        help="Optional p95 abs logprob gap threshold for FP8/MXFP4 rollout-vs-BF16 trainer mismatch auditing.",
+    ),
+    rollout_mismatch_tis_cap: float = typer.Option(
+        2.0,
+        "--rollout-mismatch-tis-cap",
+        min=1.0,
+        help="Truncated Importance Sampling (TIS) cap for rollout-vs-trainer mismatch correction.",
+    ),
 ) -> None:
     """Preview, export cluster launch bundles, or execute rank-64 Dr. GRPO + CISPO RL."""
     from stateset_agents.core.client_matter_sandbox import load_client_matter_tasks
@@ -414,6 +426,8 @@ def frontier_rl(
                 preference_mode=preference_mode,
                 preference_beta=preference_beta,
                 preference_coef=preference_coef,
+                rollout_mismatch_warn_gap=rollout_mismatch_warn_gap,
+                rollout_mismatch_tis_cap=rollout_mismatch_tis_cap,
             )
             typer.echo(json.dumps(result.to_dict(), indent=2))
             return
@@ -771,6 +785,11 @@ def benchmark_rl(
         "--preference-ensemble-proof/--no-preference-ensemble-proof",
         help="Include offline-to-online DPO/SimPO/ORPO/IPO preference alignment and Verifier Ensemble Meta-Judge proof.",
     ),
+    prm_mismatch_proof: bool = typer.Option(
+        True,
+        "--prm-mismatch-proof/--no-prm-mismatch-proof",
+        help="Include PRM multi-step beam early-pruning and FP8/MXFP4 rollout-vs-trainer TIS mismatch calibration proof.",
+    ),
 ) -> None:
     """Run a controlled multi-algorithm RL benchmark scorecard (dr_cispo vs gspo vs dapo vs grpo)."""
     from stateset_agents.evaluation.rl_benchmark import (
@@ -797,6 +816,7 @@ def benchmark_rl(
             include_risk_tts_proof=risk_tts_proof,
             include_arena_promotion_proof=arena_promotion_proof,
             include_preference_ensemble_proof=preference_ensemble_proof,
+            include_prm_mismatch_proof=prm_mismatch_proof,
         )
         scorecard = run_rl_benchmark(cfg, output_dir=output_dir)
         if as_markdown:
