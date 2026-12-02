@@ -609,7 +609,7 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "studio_rl_benchmark",
-        "Run a controlled 10-section multi-algorithm RL benchmark scorecard comparing dr_cispo, gspo, dapo, grpo, cispo, and dr_grpo from identical initial weights on compiled verifiable sandboxes with Rust v0.9.0 20-kernel suite, poisoned stale-batch stress testing, GiGPO credit, OPD, Zero-Teacher SDPO + TreeRPO, DAPO Replay + Entropy Watchdog, Primal-Dual Lagrangian + Pareto + Goodhart drift, CVaR + Best-of-N scaling, and Bradley-Terry Elo + Paired Bootstrap promotion proofs.",
+        "Run a controlled 11-section multi-algorithm RL benchmark scorecard comparing dr_cispo, gspo, dapo, grpo, cispo, and dr_grpo from identical initial weights on compiled verifiable sandboxes with Rust v0.10.0 22-kernel suite, poisoned stale-batch stress testing, GiGPO credit, OPD, Zero-Teacher SDPO + TreeRPO, DAPO Replay + Entropy Watchdog, Primal-Dual Lagrangian + Pareto + Goodhart drift, CVaR + Best-of-N scaling, Bradley-Terry Elo + Paired Bootstrap promotion, and DPO/SimPO/ORPO/IPO + Verifier Ensemble Meta-Judge proofs.",
         {
             "objectives": {"type": "array", "items": {"type": "string"}},
             "rounds": {"type": "integer", "default": 2},
@@ -625,6 +625,7 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
             "include_constrained_pareto_proof": {"type": "boolean", "default": True},
             "include_risk_tts_proof": {"type": "boolean", "default": True},
             "include_arena_promotion_proof": {"type": "boolean", "default": True},
+            "include_preference_ensemble_proof": {"type": "boolean", "default": True},
         },
         [],
         read_only=True,
@@ -850,6 +851,38 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
             "seed": {"type": "integer", "default": 42},
         },
         ["candidate_scores", "baseline_scores"],
+        read_only=True,
+    ),
+    _tool_spec(
+        "studio_preference_losses",
+        "Compute exact offline-to-online preference optimization losses, margins, accuracy, and analytical gradients for DPO / cDPO, reference-free SimPO, ORPO, and IPO via Rust v0.10.0.",
+        {
+            "chosen_logps": {"type": "array", "items": {"type": "number"}},
+            "rejected_logps": {"type": "array", "items": {"type": "number"}},
+            "ref_chosen_logps": {"type": "array", "items": {"type": "number"}},
+            "ref_rejected_logps": {"type": "array", "items": {"type": "number"}},
+            "chosen_lengths": {"type": "array", "items": {"type": "number"}},
+            "rejected_lengths": {"type": "array", "items": {"type": "number"}},
+            "method": {"type": "string", "default": "dpo"},
+            "beta": {"type": "number", "default": 0.1},
+            "gamma": {"type": "number", "default": 0.5},
+            "label_smoothing": {"type": "number", "default": 0.0},
+        },
+        ["chosen_logps", "rejected_logps"],
+        read_only=True,
+    ),
+    _tool_spec(
+        "studio_verifier_ensemble",
+        "Aggregate multi-judge verifier scores with median-anchored outlier/adversarial judge suppression, pairwise agreement, and selective abstention via Rust v0.10.0.",
+        {
+            "judge_scores": {"type": "array"},
+            "judge_names": {"type": "array", "items": {"type": "string"}},
+            "judge_reliabilities": {"type": "array", "items": {"type": "number"}},
+            "abstention_std_threshold": {"type": "number", "default": 0.25},
+            "auto_calibrate": {"type": "boolean", "default": True},
+            "pass_threshold": {"type": "number", "default": 0.5},
+        },
+        ["judge_scores"],
         read_only=True,
     ),
 ]
@@ -1985,6 +2018,9 @@ def _dispatch_studio_tool(
             include_arena_promotion_proof=bool(
                 args.get("include_arena_promotion_proof", True)
             ),
+            include_preference_ensemble_proof=bool(
+                args.get("include_preference_ensemble_proof", True)
+            ),
         )
         scorecard = run_rl_benchmark(bench_cfg)
         payload = scorecard.to_dict()
@@ -2422,6 +2458,83 @@ def _dispatch_studio_tool(
             False,
             "forward",
             f"Bootstrap Gate: {promo_payload['verdict']} (lift={promo_payload['mean_lift']:+.3f})",
+        )
+
+    if name == "studio_preference_losses":
+        from ..training.preference_alignment import compute_preference_batch
+
+        pref_chosen_in = args.get("chosen_logps")
+        pref_rejected_in = args.get("rejected_logps")
+        if (
+            not isinstance(pref_chosen_in, list)
+            or not isinstance(pref_rejected_in, list)
+            or not pref_chosen_in
+        ):
+            raise ValueError("chosen_logps and rejected_logps must be non-empty lists")
+        pref_out = compute_preference_batch(
+            [float(x) for x in pref_chosen_in],
+            [float(x) for x in pref_rejected_in],
+            ref_chosen_logps=(
+                [float(x) for x in args["ref_chosen_logps"]]
+                if isinstance(args.get("ref_chosen_logps"), list)
+                else None
+            ),
+            ref_rejected_logps=(
+                [float(x) for x in args["ref_rejected_logps"]]
+                if isinstance(args.get("ref_rejected_logps"), list)
+                else None
+            ),
+            chosen_lengths=(
+                [float(x) for x in args["chosen_lengths"]]
+                if isinstance(args.get("chosen_lengths"), list)
+                else None
+            ),
+            rejected_lengths=(
+                [float(x) for x in args["rejected_lengths"]]
+                if isinstance(args.get("rejected_lengths"), list)
+                else None
+            ),
+            method=str(args.get("method") or "dpo"),
+            beta=float(args.get("beta", 0.1)),
+            gamma=float(args.get("gamma", 0.5)),
+            label_smoothing=float(args.get("label_smoothing", 0.0)),
+        )
+        pref_payload = pref_out.to_dict()
+        return (
+            pref_payload,
+            False,
+            "forward",
+            f"Preference ({pref_payload['method'].upper()}): loss={pref_payload['mean_loss']:.4f}, acc={pref_payload['accuracy'] * 100:.1f}%",
+        )
+
+    if name == "studio_verifier_ensemble":
+        from ..training.preference_alignment import aggregate_verifier_ensemble
+
+        ens_scores_in = args.get("judge_scores")
+        if not isinstance(ens_scores_in, list) or not ens_scores_in:
+            raise ValueError("judge_scores must be a non-empty 2D [N, J] array")
+        raw_ens_names = args.get("judge_names")
+        ens_names_in = (
+            [str(n) for n in raw_ens_names] if isinstance(raw_ens_names, list) else None
+        )
+        raw_ens_rel = args.get("judge_reliabilities")
+        ens_rel_in = (
+            [float(w) for w in raw_ens_rel] if isinstance(raw_ens_rel, list) else None
+        )
+        ens_out = aggregate_verifier_ensemble(
+            ens_scores_in,
+            judge_names=ens_names_in,
+            judge_reliabilities=ens_rel_in,
+            abstention_std_threshold=float(args.get("abstention_std_threshold", 0.25)),
+            auto_calibrate=bool(args.get("auto_calibrate", True)),
+            pass_threshold=float(args.get("pass_threshold", 0.5)),
+        )
+        ens_payload = ens_out.to_dict()
+        return (
+            ens_payload,
+            False,
+            "forward",
+            f"Verifier Ensemble ({ens_payload['num_judges']} judges): pass={ens_payload['pass_rate'] * 100:.1f}%, outliers={len(ens_payload['flagged_outlier_judges'])}",
         )
 
     raise KeyError(f"Unknown MCP tool: {name}")

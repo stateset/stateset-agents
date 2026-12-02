@@ -541,6 +541,22 @@ export class WeightStudioClient {
       ...options,
     });
   }
+
+  computePreferenceLosses(body, options) {
+    return this._client.request("/api/weight-studio/rl/preference-losses", {
+      method: "POST",
+      body,
+      ...options,
+    });
+  }
+
+  aggregateVerifierEnsemble(body, options) {
+    return this._client.request("/api/weight-studio/rl/verifier-ensemble", {
+      method: "POST",
+      body,
+      ...options,
+    });
+  }
 }
 
 /** Typed JSON-RPC 2.0 client for the Streamable HTTP MCP endpoint. */

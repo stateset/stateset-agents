@@ -683,6 +683,8 @@ class TestLiveProtocolSession:
                     "studio_test_time_scaling",
                     "studio_arena_ratings",
                     "studio_promotion_gate",
+                    "studio_preference_losses",
+                    "studio_verifier_ensemble",
                 }
                 assert set(tool_by_name) == expected_tools
                 assert len(tools_result.tools) == len(expected_tools)

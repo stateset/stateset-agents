@@ -2728,6 +2728,407 @@ def compute_paired_bootstrap_promotion(
     }
 
 
+def _stable_softplus_py(x: float) -> float:
+    if x > 0.0:
+        return x + math.log1p(math.exp(-x))
+    return math.log1p(math.exp(x))
+
+
+def _stable_sigmoid_py(x: float) -> float:
+    if x >= 0.0:
+        return 1.0 / (1.0 + math.exp(-x))
+    ex = math.exp(x)
+    return ex / (1.0 + ex)
+
+
+def compute_preference_losses(
+    chosen_logps: list[float] | np.ndarray,
+    rejected_logps: list[float] | np.ndarray,
+    *,
+    ref_chosen_logps: list[float] | np.ndarray | None = None,
+    ref_rejected_logps: list[float] | np.ndarray | None = None,
+    chosen_lengths: list[float] | list[int] | np.ndarray | None = None,
+    rejected_lengths: list[float] | list[int] | np.ndarray | None = None,
+    method: str = "dpo",
+    beta: float = 0.1,
+    gamma: float = 0.5,
+    label_smoothing: float = 0.0,
+) -> dict[str, Any]:
+    """Compute exact batched preference optimization losses & analytical gradients.
+
+    Supports ``dpo`` (with optional cDPO ``label_smoothing``), reference-free
+    length-normalized ``simpo``, ``orpo`` (SFT + log-odds ratio), and ``ipo``.
+    """
+    c_arr = np.ascontiguousarray(np.asarray(chosen_logps, dtype=np.float64)).ravel()
+    r_arr = np.ascontiguousarray(np.asarray(rejected_logps, dtype=np.float64)).ravel()
+    rc_arr = (
+        np.ascontiguousarray(np.asarray(ref_chosen_logps, dtype=np.float64)).ravel()
+        if ref_chosen_logps is not None
+        else None
+    )
+    rr_arr = (
+        np.ascontiguousarray(np.asarray(ref_rejected_logps, dtype=np.float64)).ravel()
+        if ref_rejected_logps is not None
+        else None
+    )
+    lc_arr = (
+        np.ascontiguousarray(np.asarray(chosen_lengths, dtype=np.float64)).ravel()
+        if chosen_lengths is not None
+        else None
+    )
+    lr_arr = (
+        np.ascontiguousarray(np.asarray(rejected_lengths, dtype=np.float64)).ravel()
+        if rejected_lengths is not None
+        else None
+    )
+
+    mode_in = str(method or "dpo").strip().lower()
+    mode = mode_in if mode_in in {"dpo", "simpo", "orpo", "ipo"} else "dpo"
+    b = max(1e-6, float(beta)) if math.isfinite(float(beta)) else 0.1
+    g_margin = max(0.0, float(gamma)) if math.isfinite(float(gamma)) else 0.5
+    eps = (
+        min(max(float(label_smoothing), 0.0), 0.499999)
+        if math.isfinite(float(label_smoothing))
+        else 0.0
+    )
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_preference_losses"):
+        raw = cast(
+            dict[str, Any],
+            _rust_core.compute_preference_losses(
+                c_arr,
+                r_arr,
+                rc_arr,
+                rr_arr,
+                lc_arr,
+                lr_arr,
+                mode,
+                b,
+                g_margin,
+                eps,
+            ),
+        )
+        raw["rust_accelerated"] = True
+        return raw
+
+    n = min(int(c_arr.shape[0]), int(r_arr.shape[0]))
+    if n == 0:
+        empty = np.zeros((0,), dtype=np.float64)
+        return {
+            "losses": empty,
+            "chosen_rewards": empty.copy(),
+            "rejected_rewards": empty.copy(),
+            "margins": empty.copy(),
+            "grad_chosen": empty.copy(),
+            "grad_rejected": empty.copy(),
+            "mean_loss": 0.0,
+            "mean_margin": 0.0,
+            "accuracy": 0.0,
+            "mean_chosen_reward": 0.0,
+            "mean_rejected_reward": 0.0,
+            "method": mode,
+            "num_pairs": 0,
+            "rust_accelerated": False,
+        }
+
+    c_list = c_arr[:n].tolist()
+    r_list = r_arr[:n].tolist()
+    rc_list = (
+        rc_arr[:n].tolist() if (rc_arr is not None and rc_arr.shape[0] >= n) else None
+    )
+    rr_list = (
+        rr_arr[:n].tolist() if (rr_arr is not None and rr_arr.shape[0] >= n) else None
+    )
+    lc_list = (
+        lc_arr[:n].tolist() if (lc_arr is not None and lc_arr.shape[0] >= n) else None
+    )
+    lr_list = (
+        lr_arr[:n].tolist() if (lr_arr is not None and lr_arr.shape[0] >= n) else None
+    )
+
+    losses: list[float] = []
+    chosen_rewards: list[float] = []
+    rejected_rewards: list[float] = []
+    margins: list[float] = []
+    grad_chosen: list[float] = []
+    grad_rejected: list[float] = []
+
+    sum_loss = 0.0
+    sum_margin = 0.0
+    sum_acc = 0.0
+    sum_rw = 0.0
+    sum_rl = 0.0
+
+    for i in range(n):
+        c_lp = float(c_list[i]) if math.isfinite(float(c_list[i])) else 0.0
+        r_lp = float(r_list[i]) if math.isfinite(float(r_list[i])) else 0.0
+        ref_c = (
+            float(rc_list[i])
+            if (rc_list is not None and math.isfinite(float(rc_list[i])))
+            else 0.0
+        )
+        ref_r = (
+            float(rr_list[i])
+            if (rr_list is not None and math.isfinite(float(rr_list[i])))
+            else 0.0
+        )
+        len_c = (
+            max(1.0, float(lc_list[i]))
+            if (lc_list is not None and math.isfinite(float(lc_list[i])))
+            else 1.0
+        )
+        len_r = (
+            max(1.0, float(lr_list[i]))
+            if (lr_list is not None and math.isfinite(float(lr_list[i])))
+            else 1.0
+        )
+
+        if mode == "simpo":
+            rw = b * (c_lp / len_c)
+            rl = b * (r_lp / len_r)
+            h = (rw - rl) - g_margin
+            loss = (1.0 - eps) * _stable_softplus_py(-h) + eps * _stable_softplus_py(h)
+            g_h = eps - _stable_sigmoid_py(-h)
+            gc = (b / len_c) * g_h
+            gr = -(b / len_r) * g_h
+            acc = 1.0 if rw > rl else 0.0
+        elif mode == "orpo":
+            avg_c = min(c_lp / len_c, -1e-7)
+            avg_r = min(r_lp / len_r, -1e-7)
+            one_minus_ec = max(1.0 - math.exp(avg_c), 1e-12)
+            one_minus_er = max(1.0 - math.exp(avg_r), 1e-12)
+            rw = avg_c - math.log(one_minus_ec)
+            rl = avg_r - math.log(one_minus_er)
+            h = rw - rl
+            loss = (-avg_c) + b * _stable_softplus_py(-h)
+            sig_neg_h = _stable_sigmoid_py(-h)
+            gc = (-1.0 - b * sig_neg_h / one_minus_ec) / len_c
+            gr = (b * sig_neg_h / one_minus_er) / len_r
+            acc = 1.0 if rw > rl else 0.0
+        elif mode == "ipo":
+            rw_raw = c_lp - ref_c
+            rl_raw = r_lp - ref_r
+            delta = rw_raw - rl_raw
+            target = 0.5 / b
+            diff = delta - target
+            loss = diff * diff
+            gc = 2.0 * diff
+            gr = -2.0 * diff
+            rw = b * rw_raw
+            rl = b * rl_raw
+            h = b * delta
+            acc = 1.0 if rw_raw > rl_raw else 0.0
+        else:
+            rw = b * (c_lp - ref_c)
+            rl = b * (r_lp - ref_r)
+            h = rw - rl
+            loss = (1.0 - eps) * _stable_softplus_py(-h) + eps * _stable_softplus_py(h)
+            g_h = eps - _stable_sigmoid_py(-h)
+            gc = b * g_h
+            gr = -b * g_h
+            acc = 1.0 if rw > rl else 0.0
+
+        losses.append(loss)
+        chosen_rewards.append(rw)
+        rejected_rewards.append(rl)
+        margins.append(h)
+        grad_chosen.append(gc)
+        grad_rejected.append(gr)
+        sum_loss += loss
+        sum_margin += h
+        sum_acc += acc
+        sum_rw += rw
+        sum_rl += rl
+
+    nf = float(n)
+    return {
+        "losses": np.asarray(losses, dtype=np.float64),
+        "chosen_rewards": np.asarray(chosen_rewards, dtype=np.float64),
+        "rejected_rewards": np.asarray(rejected_rewards, dtype=np.float64),
+        "margins": np.asarray(margins, dtype=np.float64),
+        "grad_chosen": np.asarray(grad_chosen, dtype=np.float64),
+        "grad_rejected": np.asarray(grad_rejected, dtype=np.float64),
+        "mean_loss": sum_loss / nf,
+        "mean_margin": sum_margin / nf,
+        "accuracy": sum_acc / nf,
+        "mean_chosen_reward": sum_rw / nf,
+        "mean_rejected_reward": sum_rl / nf,
+        "method": mode,
+        "num_pairs": n,
+        "rust_accelerated": False,
+    }
+
+
+def compute_verifier_ensemble_scores(
+    judge_scores: list[list[float]] | np.ndarray,
+    *,
+    judge_reliabilities: list[float] | np.ndarray | None = None,
+    abstention_std_threshold: float = 0.25,
+    auto_calibrate: bool = True,
+    pass_threshold: float = 0.5,
+) -> dict[str, Any]:
+    """Compute reliability-weighted multi-judge consensus with adversarial outlier suppression."""
+    s_arr = np.ascontiguousarray(np.asarray(judge_scores, dtype=np.float64))
+    if s_arr.ndim != 2:
+        raise ValueError("judge_scores must be a 2D [N, J] array")
+    n, j = int(s_arr.shape[0]), int(s_arr.shape[1])
+    rel_arr = (
+        np.ascontiguousarray(np.asarray(judge_reliabilities, dtype=np.float64)).ravel()
+        if judge_reliabilities is not None
+        else None
+    )
+    abs_thresh = (
+        max(0.0, float(abstention_std_threshold))
+        if math.isfinite(float(abstention_std_threshold))
+        else 0.25
+    )
+    pass_thresh = (
+        min(max(float(pass_threshold), 0.0), 1.0)
+        if math.isfinite(float(pass_threshold))
+        else 0.5
+    )
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_verifier_ensemble_scores"):
+        raw = cast(
+            dict[str, Any],
+            _rust_core.compute_verifier_ensemble_scores(
+                s_arr,
+                rel_arr,
+                abs_thresh,
+                bool(auto_calibrate),
+                pass_thresh,
+            ),
+        )
+        raw["rust_accelerated"] = True
+        return raw
+
+    if n == 0 or j == 0:
+        empty = np.zeros((0,), dtype=np.float64)
+        return {
+            "consensus_scores": empty,
+            "disagreement_stds": empty.copy(),
+            "sample_agreements": empty.copy(),
+            "abstain_mask": [],
+            "effective_judge_weights": [],
+            "judge_disagreement_mse": [],
+            "mean_consensus_score": 0.0,
+            "mean_agreement": 0.0,
+            "abstention_rate": 0.0,
+            "pass_rate": 0.0,
+            "effective_num_judges": 0.0,
+            "num_samples": 0,
+            "num_judges": 0,
+            "rust_accelerated": False,
+        }
+
+    rows: list[list[float]] = [
+        [min(max(float(v), 0.0), 1.0) if math.isfinite(float(v)) else 0.0 for v in row]
+        for row in s_arr.tolist()
+    ]
+
+    prior = [0.0] * j
+    prior_sum = 0.0
+    if rel_arr is not None and int(rel_arr.shape[0]) >= j:
+        rel_list = rel_arr[:j].tolist()
+        for k in range(j):
+            w = (
+                max(0.0, float(rel_list[k]))
+                if math.isfinite(float(rel_list[k]))
+                else 0.0
+            )
+            prior[k] = w
+            prior_sum += w
+    if prior_sum <= 1e-18:
+        prior = [1.0 / float(j)] * j
+    else:
+        prior = [w / prior_sum for w in prior]
+
+    medians: list[float] = []
+    for row in rows:
+        sr = sorted(row)
+        if j % 2 == 1:
+            medians.append(sr[j // 2])
+        else:
+            medians.append(0.5 * (sr[j // 2 - 1] + sr[j // 2]))
+
+    judge_mse = [0.0] * j
+    for i, row in enumerate(rows):
+        med = medians[i]
+        for k in range(j):
+            d = row[k] - med
+            judge_mse[k] += d * d
+    nf = float(n)
+    judge_mse = [v / nf for v in judge_mse]
+
+    weights = list(prior)
+    if auto_calibrate and j >= 3:
+        raw_w = [prior[k] * (1.0 / (judge_mse[k] + 0.02)) for k in range(j)]
+        w_sum = sum(raw_w)
+        if w_sum > 1e-18:
+            weights = [v / w_sum for v in raw_w]
+
+    pair_denom = float(j * (j - 1)) * 0.5 if j > 1 else 1.0
+    consensus_scores: list[float] = []
+    disagreement_stds: list[float] = []
+    sample_agreements: list[float] = []
+    abstain_mask: list[bool] = []
+
+    sum_cons = 0.0
+    sum_agree = 0.0
+    abstain_cnt = 0
+    non_abstain_cnt = 0
+    pass_cnt = 0
+
+    for row in rows:
+        mean = sum(weights[k] * row[k] for k in range(j))
+        var = sum(weights[k] * (row[k] - mean) ** 2 for k in range(j))
+        std = math.sqrt(max(0.0, var))
+        if j <= 1:
+            agree = 1.0
+        else:
+            diff_sum = 0.0
+            for a in range(j):
+                for b_idx in range(a + 1, j):
+                    diff_sum += abs(row[a] - row[b_idx])
+            agree = min(max(1.0 - diff_sum / pair_denom, 0.0), 1.0)
+        abstain = std > abs_thresh
+
+        consensus_scores.append(mean)
+        disagreement_stds.append(std)
+        sample_agreements.append(agree)
+        abstain_mask.append(abstain)
+        sum_cons += mean
+        sum_agree += agree
+        if abstain:
+            abstain_cnt += 1
+        else:
+            non_abstain_cnt += 1
+            if mean >= pass_thresh:
+                pass_cnt += 1
+
+    w_sq_sum = sum(w * w for w in weights)
+    eff_judges = (1.0 / w_sq_sum) if w_sq_sum > 1e-18 else 0.0
+
+    return {
+        "consensus_scores": np.asarray(consensus_scores, dtype=np.float64),
+        "disagreement_stds": np.asarray(disagreement_stds, dtype=np.float64),
+        "sample_agreements": np.asarray(sample_agreements, dtype=np.float64),
+        "abstain_mask": abstain_mask,
+        "effective_judge_weights": weights,
+        "judge_disagreement_mse": judge_mse,
+        "mean_consensus_score": sum_cons / nf,
+        "mean_agreement": sum_agree / nf,
+        "abstention_rate": float(abstain_cnt) / nf,
+        "pass_rate": (
+            float(pass_cnt) / float(non_abstain_cnt) if non_abstain_cnt > 0 else 0.0
+        ),
+        "effective_num_judges": eff_judges,
+        "num_samples": n,
+        "num_judges": j,
+        "rust_accelerated": False,
+    }
+
+
 def compute_reward_statistics(rewards: list[float]) -> dict[str, float]:
     """Compute comprehensive reward statistics."""
     if _RUST_AVAILABLE:
@@ -2847,6 +3248,13 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
     np.fill_diagonal(bt_wins, 0.0)
     boot_base = rng.normal(0.55, 0.15, size=(256,)).astype(np.float64)
     boot_cand = boot_base + rng.normal(0.08, 0.08, size=(256,)).astype(np.float64)
+    pref_chosen = rng.normal(-14.0, 3.0, size=(8192,)).astype(np.float64)
+    pref_rejected = pref_chosen - rng.uniform(0.5, 6.0, size=(8192,)).astype(np.float64)
+    pref_ref_c = pref_chosen - rng.normal(0.4, 0.5, size=(8192,)).astype(np.float64)
+    pref_ref_r = pref_rejected + rng.normal(0.3, 0.5, size=(8192,)).astype(np.float64)
+    pref_len_c = rng.integers(16, 128, size=(8192,)).astype(np.float64)
+    pref_len_r = rng.integers(16, 128, size=(8192,)).astype(np.float64)
+    ens_scores = rng.uniform(0.1, 0.95, size=(2048, 7)).astype(np.float64)
 
     workloads: list[tuple[str, Any, Any]] = [
         (
@@ -3129,6 +3537,66 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
                 )
             ),
         ),
+        (
+            "compute_preference_losses",
+            lambda: compute_preference_losses(
+                pref_chosen,
+                pref_rejected,
+                ref_chosen_logps=pref_ref_c,
+                ref_rejected_logps=pref_ref_r,
+                chosen_lengths=pref_len_c,
+                rejected_lengths=pref_len_r,
+                method="simpo",
+                beta=2.0,
+                gamma=0.5,
+            ),
+            lambda a, b: float(
+                max(
+                    float(
+                        np.max(
+                            np.abs(
+                                np.asarray(a["losses"], dtype=np.float64)
+                                - np.asarray(b["losses"], dtype=np.float64)
+                            )
+                        )
+                    ),
+                    float(
+                        np.max(
+                            np.abs(
+                                np.asarray(a["grad_chosen"], dtype=np.float64)
+                                - np.asarray(b["grad_chosen"], dtype=np.float64)
+                            )
+                        )
+                    ),
+                )
+            ),
+        ),
+        (
+            "compute_verifier_ensemble_scores",
+            lambda: compute_verifier_ensemble_scores(
+                ens_scores, abstention_std_threshold=0.25, auto_calibrate=True
+            ),
+            lambda a, b: float(
+                max(
+                    float(
+                        np.max(
+                            np.abs(
+                                np.asarray(a["consensus_scores"], dtype=np.float64)
+                                - np.asarray(b["consensus_scores"], dtype=np.float64)
+                            )
+                        )
+                    ),
+                    max(
+                        abs(x - y)
+                        for x, y in zip(
+                            a["effective_judge_weights"],
+                            b["effective_judge_weights"],
+                            strict=True,
+                        )
+                    ),
+                )
+            ),
+        ),
     ]
 
     kernels: dict[str, dict[str, float]] = {}
@@ -3172,6 +3640,8 @@ __all__ = [
     "compute_test_time_scaling_metrics",
     "compute_bradley_terry_ratings",
     "compute_paired_bootstrap_promotion",
+    "compute_preference_losses",
+    "compute_verifier_ensemble_scores",
     "compute_gae",
     "batch_compute_gae",
     "normalize_rewards",

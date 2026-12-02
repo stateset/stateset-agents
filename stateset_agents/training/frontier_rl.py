@@ -529,6 +529,8 @@ class FrontierRLRoundSummary:
     adaptive_kl_coef: float = 0.0
     promotion_verdict: str = "HOLD"
     domain_mix_weights: dict[str, float] = field(default_factory=dict)
+    preference_accuracy: float = 0.0
+    preference_margin: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1752,6 +1754,10 @@ class FrontierRLRunner:
         domain_mix_eta: float = 0.5,
         domain_mix_min_weight: float = 0.10,
         promotion_baseline_scores: Sequence[float] | None = None,
+        preference_mode: str = "none",
+        preference_beta: float = 0.1,
+        preference_gamma: float = 0.5,
+        preference_coef: float = 0.0,
     ) -> FrontierRLResult:
         """Execute multi-round rank-64 RL over StateSet Client Matter Sandboxes."""
         if rounds < 1:
@@ -1962,6 +1968,15 @@ class FrontierRLRunner:
                 eta=float(domain_mix_eta),
                 min_weight=safe_floor,
             )
+        resolved_pref_mode = str(preference_mode or "none").strip().lower()
+        if resolved_pref_mode != "none":
+            from stateset_agents.training.preference_alignment import PreferenceConfig
+
+            PreferenceConfig(
+                method=resolved_pref_mode,
+                beta=float(preference_beta),
+                gamma=float(preference_gamma),
+            )
         curriculum = None
         task_registry: dict[str, ClientMatterTask] = {
             t.matter_id: t for t in active_tasks
@@ -2015,6 +2030,8 @@ class FrontierRLRunner:
             round_feasible_fracs: list[float] = []
             round_cvar_tails: list[float] = []
             round_domain_rewards: dict[str, list[float]] = {}
+            round_pref_accs: list[float] = []
+            round_pref_margins: list[float] = []
             entropy_severity = {
                 "HEALTHY": 0,
                 "CLIP_SATURATED": 1,
@@ -2253,6 +2270,58 @@ class FrontierRLRunner:
                             has_signal = True
                 if resolved_credit_mode != "none":
                     round_shared_fracs.append(grp_shared_frac)
+                if resolved_pref_mode != "none" and len(group_samples) >= 2:
+                    from stateset_agents.training.preference_alignment import (
+                        build_preference_pairs_from_rollouts,
+                        compute_preference_batch,
+                    )
+
+                    mined_pairs = build_preference_pairs_from_rollouts(
+                        group_rewards, min_margin=0.05, max_pairs=4
+                    )
+                    if mined_pairs:
+                        seq_lps: list[float] = []
+                        seq_lens: list[float] = []
+                        for s_item in group_samples:
+                            m_shift = s_item.response_mask[1:]
+                            lp_s = sum(
+                                float(lp_v)
+                                for lp_v, mv in zip(
+                                    s_item.old_logprobs, m_shift, strict=False
+                                )
+                                if mv > 0
+                            )
+                            ln_s = max(1, sum(1 for mv in m_shift if mv > 0))
+                            seq_lps.append(lp_s)
+                            seq_lens.append(float(ln_s))
+                        pref_res = compute_preference_batch(
+                            [seq_lps[p.chosen_index] for p in mined_pairs],
+                            [seq_lps[p.rejected_index] for p in mined_pairs],
+                            chosen_lengths=[
+                                seq_lens[p.chosen_index] for p in mined_pairs
+                            ],
+                            rejected_lengths=[
+                                seq_lens[p.rejected_index] for p in mined_pairs
+                            ],
+                            method=resolved_pref_mode,
+                            beta=float(preference_beta),
+                            gamma=float(preference_gamma),
+                        )
+                        round_pref_accs.append(pref_res.accuracy)
+                        round_pref_margins.append(pref_res.mean_margin)
+                        if float(preference_coef) > 0.0 and token_adv_2d is None:
+                            n_p = float(len(mined_pairs))
+                            p_scale = float(preference_coef) / n_p
+                            for p_idx, pair in enumerate(mined_pairs):
+                                # Negative grad_chosen means increase chosen logp -> positive advantage
+                                advantages[pair.chosen_index] -= (
+                                    p_scale * pref_res.grad_chosen[p_idx]
+                                )
+                                advantages[pair.rejected_index] -= (
+                                    p_scale * pref_res.grad_rejected[p_idx]
+                                )
+                            if any(abs(a) >= 1e-8 for a in advantages):
+                                has_signal = True
                 group_opd_active = float(opd_coef) > 0.0 and (
                     teacher_model is not None
                     or all(s.teacher_logprobs is not None for s in group_samples)
@@ -2493,6 +2562,16 @@ class FrontierRLRunner:
                 ),
                 promotion_verdict=round_promo_verdict,
                 domain_mix_weights=round_mix_weights,
+                preference_accuracy=(
+                    round(sum(round_pref_accs) / len(round_pref_accs), 6)
+                    if round_pref_accs
+                    else 0.0
+                ),
+                preference_margin=(
+                    round(sum(round_pref_margins) / len(round_pref_margins), 6)
+                    if round_pref_margins
+                    else 0.0
+                ),
             )
             round_summaries.append(summary)
 

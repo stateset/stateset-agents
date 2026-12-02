@@ -763,6 +763,20 @@ export function initAutopilotAndMcpPanel({
         `mix=${ap.domain_mix_top_domain ?? '-'} (${Number(ap.domain_mix_top_weight ?? 0).toFixed(2)})`;
       bodyEl.appendChild(apCard);
     }
+
+    if (sc.preference_ensemble_proof) {
+      const pe = sc.preference_ensemble_proof;
+      const peCard = document.createElement('div');
+      peCard.style.cssText =
+        'padding:5px 6px;border-radius:5px;background:rgba(139,92,246,0.16);margin-top:4px;font-size:10px;';
+      peCard.className = 'mono';
+      const peBadge = pe.proof_passed ? '🧬 PREF+ENSEMBLE PASS' : '⚠️ PREF+ENSEMBLE CHECK';
+      peCard.textContent =
+        `${peBadge} · SimPO ${Number(pe.initial_simpo_margin ?? 0).toFixed(2)}→${Number(pe.final_simpo_margin ?? 0).toFixed(2)} · ` +
+        `ens_acc=${Math.round(Number(pe.ensemble_consensus_accuracy ?? 0) * 100)}% · ` +
+        `adv_w=${Number(pe.adversarial_judge_weight ?? 0).toFixed(3)}`;
+      bodyEl.appendChild(peCard);
+    }
   };
 
   const loadRlBenchmark = async () => {

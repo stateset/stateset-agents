@@ -1677,6 +1677,157 @@ fn compute_paired_bootstrap_promotion<'py>(
     Ok(out)
 }
 
+/// Compute exact batched offline-to-online preference optimization losses and gradients
+/// for DPO / cDPO, reference-free SimPO, ORPO, and IPO.
+#[pyfunction]
+#[pyo3(signature = (chosen_logps, rejected_logps, ref_chosen_logps=None, ref_rejected_logps=None, chosen_lengths=None, rejected_lengths=None, method="dpo", beta=0.1, gamma=0.5, label_smoothing=0.0))]
+#[allow(clippy::too_many_arguments)]
+fn compute_preference_losses<'py>(
+    py: Python<'py>,
+    chosen_logps: PyReadonlyArray1<'py, f64>,
+    rejected_logps: PyReadonlyArray1<'py, f64>,
+    ref_chosen_logps: Option<PyReadonlyArray1<'py, f64>>,
+    ref_rejected_logps: Option<PyReadonlyArray1<'py, f64>>,
+    chosen_lengths: Option<PyReadonlyArray1<'py, f64>>,
+    rejected_lengths: Option<PyReadonlyArray1<'py, f64>>,
+    method: &str,
+    beta: f64,
+    gamma: f64,
+    label_smoothing: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let to_vec = |arr: ndarray::ArrayView1<'_, f64>| -> Vec<f64> {
+        if let Some(sl) = arr.as_slice() {
+            sl.to_vec()
+        } else {
+            arr.iter().copied().collect()
+        }
+    };
+    let c_vec = to_vec(chosen_logps.as_array());
+    let r_vec = to_vec(rejected_logps.as_array());
+    let rc_vec = ref_chosen_logps
+        .map(|a| to_vec(a.as_array()))
+        .unwrap_or_default();
+    let rr_vec = ref_rejected_logps
+        .map(|a| to_vec(a.as_array()))
+        .unwrap_or_default();
+    let lc_vec = chosen_lengths
+        .map(|a| to_vec(a.as_array()))
+        .unwrap_or_default();
+    let lr_vec = rejected_lengths
+        .map(|a| to_vec(a.as_array()))
+        .unwrap_or_default();
+    let method_owned = method.to_string();
+
+    let res = py.detach(|| {
+        advantage::compute_preference_losses_internal(
+            &c_vec,
+            &r_vec,
+            &rc_vec,
+            &rr_vec,
+            &lc_vec,
+            &lr_vec,
+            &method_owned,
+            beta,
+            gamma,
+            label_smoothing,
+        )
+    });
+
+    let out = PyDict::new(py);
+    out.set_item("losses", Array1::from(res.losses).to_pyarray(py))?;
+    out.set_item(
+        "chosen_rewards",
+        Array1::from(res.chosen_rewards).to_pyarray(py),
+    )?;
+    out.set_item(
+        "rejected_rewards",
+        Array1::from(res.rejected_rewards).to_pyarray(py),
+    )?;
+    out.set_item("margins", Array1::from(res.margins).to_pyarray(py))?;
+    out.set_item("grad_chosen", Array1::from(res.grad_chosen).to_pyarray(py))?;
+    out.set_item(
+        "grad_rejected",
+        Array1::from(res.grad_rejected).to_pyarray(py),
+    )?;
+    out.set_item("mean_loss", res.mean_loss)?;
+    out.set_item("mean_margin", res.mean_margin)?;
+    out.set_item("accuracy", res.accuracy)?;
+    out.set_item("mean_chosen_reward", res.mean_chosen_reward)?;
+    out.set_item("mean_rejected_reward", res.mean_rejected_reward)?;
+    out.set_item("method", res.method)?;
+    out.set_item("num_pairs", res.num_pairs)?;
+    Ok(out)
+}
+
+/// Compute reliability-weighted Verifier Ensemble Meta-Judge consensus, outlier suppression,
+/// pairwise inter-rater agreement, and selective abstention flags.
+#[pyfunction]
+#[pyo3(signature = (judge_scores, judge_reliabilities=None, abstention_std_threshold=0.25, auto_calibrate=true, pass_threshold=0.5))]
+fn compute_verifier_ensemble_scores<'py>(
+    py: Python<'py>,
+    judge_scores: PyReadonlyArray2<'py, f64>,
+    judge_reliabilities: Option<PyReadonlyArray1<'py, f64>>,
+    abstention_std_threshold: f64,
+    auto_calibrate: bool,
+    pass_threshold: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let s_arr = judge_scores.as_array();
+    let (n, j) = s_arr.dim();
+    let s_vec: Vec<f64> = if let Some(sl) = s_arr.as_slice() {
+        sl.to_vec()
+    } else {
+        s_arr.iter().copied().collect()
+    };
+    let rel_vec: Vec<f64> = match judge_reliabilities {
+        Some(r_in) => {
+            let ra = r_in.as_array();
+            if let Some(sl) = ra.as_slice() {
+                sl.to_vec()
+            } else {
+                ra.iter().copied().collect()
+            }
+        }
+        None => vec![],
+    };
+
+    let res = py.detach(|| {
+        advantage::compute_verifier_ensemble_scores_internal(
+            &s_vec,
+            &rel_vec,
+            n,
+            j,
+            abstention_std_threshold,
+            auto_calibrate,
+            pass_threshold,
+        )
+    });
+
+    let out = PyDict::new(py);
+    out.set_item(
+        "consensus_scores",
+        Array1::from(res.consensus_scores).to_pyarray(py),
+    )?;
+    out.set_item(
+        "disagreement_stds",
+        Array1::from(res.disagreement_stds).to_pyarray(py),
+    )?;
+    out.set_item(
+        "sample_agreements",
+        Array1::from(res.sample_agreements).to_pyarray(py),
+    )?;
+    out.set_item("abstain_mask", res.abstain_mask)?;
+    out.set_item("effective_judge_weights", res.effective_judge_weights)?;
+    out.set_item("judge_disagreement_mse", res.judge_disagreement_mse)?;
+    out.set_item("mean_consensus_score", res.mean_consensus_score)?;
+    out.set_item("mean_agreement", res.mean_agreement)?;
+    out.set_item("abstention_rate", res.abstention_rate)?;
+    out.set_item("pass_rate", res.pass_rate)?;
+    out.set_item("effective_num_judges", res.effective_num_judges)?;
+    out.set_item("num_samples", res.num_samples)?;
+    out.set_item("num_judges", res.num_judges)?;
+    Ok(out)
+}
+
 /// Python module definition
 #[pymodule]
 fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -1696,6 +1847,8 @@ fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_test_time_scaling_metrics, m)?)?;
     m.add_function(wrap_pyfunction!(compute_bradley_terry_ratings, m)?)?;
     m.add_function(wrap_pyfunction!(compute_paired_bootstrap_promotion, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_preference_losses, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_verifier_ensemble_scores, m)?)?;
     m.add_function(wrap_pyfunction!(compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(batch_compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(normalize_rewards, m)?)?;

@@ -144,7 +144,7 @@ def test_rust_v070_lagrangian_and_pareto_bit_exact_parity(
 
     monkeypatch.undo()
     bench = ra.benchmark_rust_kernels(repeats=1)
-    assert len(bench["kernels"]) == 20
+    assert len(bench["kernels"]) == 22
     assert "compute_lagrangian_constrained_rewards" in bench["kernels"]
     assert "compute_pareto_frontier_ranks" in bench["kernels"]
     for stats in bench["kernels"].values():
@@ -359,7 +359,7 @@ def test_benchmark_rl_section7_and_studio_mcp_cli_parity(tmp_path: Path) -> None
     )
 
     # 2. Weight Studio REST + Streamable HTTP MCP (49 tools) + Stdio MCP (56 tools)
-    assert len(STUDIO_MCP_TOOLS) == 49
+    assert len(STUDIO_MCP_TOOLS) == 51
     assert is_tool_read_only("studio_constrained_step") is True
     assert is_tool_read_only("studio_pareto_frontier") is True
 
@@ -432,11 +432,18 @@ def test_benchmark_rl_section7_and_studio_mcp_cli_parity(tmp_path: Path) -> None
     assert stdio_pf["best_candidate_id"] == "ckpt_balanced"
 
     # CLI flags
-    runner = CliRunner(env={"COLUMNS": "180", "NO_COLOR": "1"})
-    r_help_rl = runner.invoke(cli_app, ["frontier-rl", "--help"])
-    assert r_help_rl.exit_code == 0
-    assert "--constraint-cost-limit" in r_help_rl.stdout
-    assert "--constraint-dual-lr" in r_help_rl.stdout
-    r_help_bench = runner.invoke(cli_app, ["benchmark-rl", "--help"])
-    assert r_help_bench.exit_code == 0
-    assert "--constrained-pareto-proof" in r_help_bench.stdout
+    import typer.rich_utils as _ru
+
+    prev_width = _ru.MAX_WIDTH
+    _ru.MAX_WIDTH = 200
+    try:
+        runner = CliRunner(env={"COLUMNS": "200", "NO_COLOR": "1"})
+        r_help_rl = runner.invoke(cli_app, ["frontier-rl", "--help"])
+        assert r_help_rl.exit_code == 0
+        assert "--constraint-cost-limit" in r_help_rl.stdout
+        assert "--constraint-dual-lr" in r_help_rl.stdout
+        r_help_bench = runner.invoke(cli_app, ["benchmark-rl", "--help"])
+        assert r_help_bench.exit_code == 0
+        assert "--constrained-pareto-proof" in r_help_bench.stdout
+    finally:
+        _ru.MAX_WIDTH = prev_width

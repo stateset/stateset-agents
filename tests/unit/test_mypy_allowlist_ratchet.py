@@ -18,7 +18,7 @@ MYPY_INI = Path(__file__).resolve().parents[2] / "mypy.ini"
 # on_policy_distill.py, rl_benchmark.py, the Controlled Multi-Model Frontier
 # RL Stack, ClientMatterSandbox, HierarchicalRubricReward, Tinker RL, and
 # Trace-to-Sandbox Compiler.
-ALLOWLIST_FLOOR = 431
+ALLOWLIST_FLOOR = 432
 
 
 def _allowlisted_files() -> list[str]:

@@ -1677,6 +1677,9 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
                 include_arena_promotion_proof=bool(
                     body.get("include_arena_promotion_proof", True)
                 ),
+                include_preference_ensemble_proof=bool(
+                    body.get("include_preference_ensemble_proof", True)
+                ),
             )
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2407,6 +2410,128 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
             summary=(
                 f"Bootstrap Gate: {payload['verdict']} · lift={payload['mean_lift']:+.3f} "
                 f"(CI [{payload['ci_low']:+.3f}, {payload['ci_high']:+.3f}])"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
+    @api.post("/rl/preference-losses")
+    async def post_rl_preference_losses(request: Request) -> dict[str, Any]:
+        from ..training.preference_alignment import compute_preference_batch
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        chosen = body.get("chosen_logps")
+        rejected = body.get("rejected_logps")
+        if not isinstance(chosen, list) or not isinstance(rejected, list) or not chosen:
+            raise HTTPException(
+                status_code=400,
+                detail="chosen_logps and rejected_logps must be non-empty lists.",
+            )
+        try:
+            res = compute_preference_batch(
+                [float(x) for x in chosen],
+                [float(x) for x in rejected],
+                ref_chosen_logps=(
+                    [float(x) for x in body["ref_chosen_logps"]]
+                    if isinstance(body.get("ref_chosen_logps"), list)
+                    else None
+                ),
+                ref_rejected_logps=(
+                    [float(x) for x in body["ref_rejected_logps"]]
+                    if isinstance(body.get("ref_rejected_logps"), list)
+                    else None
+                ),
+                chosen_lengths=(
+                    [float(x) for x in body["chosen_lengths"]]
+                    if isinstance(body.get("chosen_lengths"), list)
+                    else None
+                ),
+                rejected_lengths=(
+                    [float(x) for x in body["rejected_lengths"]]
+                    if isinstance(body.get("rejected_lengths"), list)
+                    else None
+                ),
+                method=str(body.get("method") or "dpo"),
+                beta=float(body.get("beta", 0.1)),
+                gamma=float(body.get("gamma", 0.5)),
+                label_smoothing=float(body.get("label_smoothing", 0.0)),
+            )
+            payload = res.to_dict()
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt = _rt()
+        rt.events.publish(
+            "rl_preference_losses",
+            source="studio_api",
+            tool="studio_preference_losses",
+            summary=(
+                f"Preference ({payload['method'].upper()}): loss={payload['mean_loss']:.4f} · "
+                f"acc={payload['accuracy'] * 100:.1f}% · margin={payload['mean_margin']:+.3f}"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
+    @api.post("/rl/verifier-ensemble")
+    async def post_rl_verifier_ensemble(request: Request) -> dict[str, Any]:
+        from ..training.preference_alignment import aggregate_verifier_ensemble
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        scores = body.get("judge_scores")
+        if not isinstance(scores, list) or not scores:
+            raise HTTPException(
+                status_code=400,
+                detail="judge_scores must be a non-empty 2D [N, J] array.",
+            )
+        raw_names = body.get("judge_names")
+        judge_names = (
+            [str(n) for n in raw_names] if isinstance(raw_names, list) else None
+        )
+        raw_rel = body.get("judge_reliabilities")
+        judge_rel = [float(w) for w in raw_rel] if isinstance(raw_rel, list) else None
+        try:
+            res = aggregate_verifier_ensemble(
+                scores,
+                judge_names=judge_names,
+                judge_reliabilities=judge_rel,
+                abstention_std_threshold=float(
+                    body.get("abstention_std_threshold", 0.25)
+                ),
+                auto_calibrate=bool(body.get("auto_calibrate", True)),
+                pass_threshold=float(body.get("pass_threshold", 0.5)),
+            )
+            payload = res.to_dict()
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt = _rt()
+        rt.events.publish(
+            "rl_verifier_ensemble",
+            source="studio_api",
+            tool="studio_verifier_ensemble",
+            summary=(
+                f"Verifier Ensemble ({payload['num_judges']} judges): "
+                f"pass={payload['pass_rate'] * 100:.1f}% · abstain={payload['abstention_rate'] * 100:.1f}% · "
+                f"outliers={len(payload['flagged_outlier_judges'])}"
             ),
             mutated=False,
             pulse="forward",

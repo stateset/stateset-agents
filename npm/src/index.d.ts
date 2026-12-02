@@ -145,6 +145,29 @@ export interface RlBenchmarkRequest {
   include_constrained_pareto_proof?: boolean;
   include_risk_tts_proof?: boolean;
   include_arena_promotion_proof?: boolean;
+  include_preference_ensemble_proof?: boolean;
+}
+
+export interface PreferenceLossesRequest {
+  chosen_logps: number[];
+  rejected_logps: number[];
+  ref_chosen_logps?: number[];
+  ref_rejected_logps?: number[];
+  chosen_lengths?: number[];
+  rejected_lengths?: number[];
+  method?: "dpo" | "simpo" | "orpo" | "ipo" | string;
+  beta?: number;
+  gamma?: number;
+  label_smoothing?: number;
+}
+
+export interface VerifierEnsembleRequest {
+  judge_scores: number[][];
+  judge_names?: string[];
+  judge_reliabilities?: number[];
+  abstention_std_threshold?: number;
+  auto_calibrate?: boolean;
+  pass_threshold?: number;
 }
 
 export interface ArenaMatchInput {
@@ -381,6 +404,14 @@ export class WeightStudioClient {
   ): Promise<T>;
   evaluatePromotionGate<T = Record<string, unknown>>(
     body: PromotionGateRequest,
+    options?: RequestOptions,
+  ): Promise<T>;
+  computePreferenceLosses<T = Record<string, unknown>>(
+    body: PreferenceLossesRequest,
+    options?: RequestOptions,
+  ): Promise<T>;
+  aggregateVerifierEnsemble<T = Record<string, unknown>>(
+    body: VerifierEnsembleRequest,
     options?: RequestOptions,
   ): Promise<T>;
 }

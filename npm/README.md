@@ -147,6 +147,23 @@ const gate = await studio.studio.evaluatePromotionGate({
   candidate_scores: [0.78, 0.82, 0.75, 0.80],
   baseline_scores: [0.52, 0.55, 0.50, 0.53],
 });
+const pref = await studio.studio.computePreferenceLosses({
+  chosen_logps: [-10.0, -8.5],
+  rejected_logps: [-18.0, -16.0],
+  chosen_lengths: [20, 20],
+  rejected_lengths: [20, 20],
+  method: "simpo",
+  beta: 2.0,
+  gamma: 0.5,
+});
+const ensemble = await studio.studio.aggregateVerifierEnsemble({
+  judge_scores: [
+    [0.95, 0.92, 0.05],
+    [0.1, 0.12, 0.92],
+  ],
+  judge_names: ["rubric", "sandbox", "adversarial"],
+  auto_calibrate: true,
+});
 const scorecard = await studio.studio.runRlBenchmark({
   objectives: ["dr_cispo", "gspo", "dapo", "grpo"],
   rounds: 2,
@@ -158,6 +175,7 @@ const scorecard = await studio.studio.runRlBenchmark({
   include_constrained_pareto_proof: true,
   include_risk_tts_proof: true,
   include_arena_promotion_proof: true,
+  include_preference_ensemble_proof: true,
 });
 
 // Inspect RL telemetry, query SQLite WAL ledger, and send live Pause/Rollback controls
@@ -172,7 +190,7 @@ const calibration = await studio.studio.auditRewardCalibration();
 
 ## Streamable HTTP MCP Client
 
-Invoke any of StateSet's 49 canonical annotated Weight Studio MCP tools and 8 live `stateset://studio/*` resources over HTTP JSON-RPC via `stateset.mcp`:
+Invoke any of StateSet's 51 canonical annotated Weight Studio MCP tools and 8 live `stateset://studio/*` resources over HTTP JSON-RPC via `stateset.mcp`:
 
 ```js
 await studio.mcp.initialize();

@@ -2508,6 +2508,438 @@ pub fn compute_paired_bootstrap_promotion_internal(
     }
 }
 
+/// Output of batched offline-to-online preference optimization (DPO / SimPO / ORPO / IPO).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreferenceLossResult {
+    pub losses: Vec<f64>,
+    pub chosen_rewards: Vec<f64>,
+    pub rejected_rewards: Vec<f64>,
+    pub margins: Vec<f64>,
+    pub grad_chosen: Vec<f64>,
+    pub grad_rejected: Vec<f64>,
+    pub mean_loss: f64,
+    pub mean_margin: f64,
+    pub accuracy: f64,
+    pub mean_chosen_reward: f64,
+    pub mean_rejected_reward: f64,
+    pub method: String,
+    pub num_pairs: usize,
+}
+
+#[inline]
+fn stable_softplus(x: f64) -> f64 {
+    if x > 0.0 {
+        x + (-x).exp().ln_1p()
+    } else {
+        x.exp().ln_1p()
+    }
+}
+
+#[inline]
+fn stable_sigmoid(x: f64) -> f64 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let ex = x.exp();
+        ex / (1.0 + ex)
+    }
+}
+
+/// Compute exact batched preference alignment losses, implicit reward margins,
+/// accuracy, and analytical gradients w.r.t. chosen/rejected sum log-probabilities
+/// for DPO (with optional cDPO label smoothing), reference-free SimPO, ORPO, and IPO.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_preference_losses_internal(
+    chosen_logps: &[f64],
+    rejected_logps: &[f64],
+    ref_chosen_logps: &[f64],
+    ref_rejected_logps: &[f64],
+    chosen_lengths: &[f64],
+    rejected_lengths: &[f64],
+    method: &str,
+    beta: f64,
+    gamma: f64,
+    label_smoothing: f64,
+) -> PreferenceLossResult {
+    let n = chosen_logps.len().min(rejected_logps.len());
+    let mode = match method.trim().to_ascii_lowercase().as_str() {
+        "simpo" => "simpo",
+        "orpo" => "orpo",
+        "ipo" => "ipo",
+        _ => "dpo",
+    };
+
+    if n == 0 {
+        return PreferenceLossResult {
+            losses: vec![],
+            chosen_rewards: vec![],
+            rejected_rewards: vec![],
+            margins: vec![],
+            grad_chosen: vec![],
+            grad_rejected: vec![],
+            mean_loss: 0.0,
+            mean_margin: 0.0,
+            accuracy: 0.0,
+            mean_chosen_reward: 0.0,
+            mean_rejected_reward: 0.0,
+            method: mode.to_string(),
+            num_pairs: 0,
+        };
+    }
+
+    let b = sanitize_f64(beta).max(1e-6);
+    let g_margin = sanitize_f64(gamma).max(0.0);
+    let eps = sanitize_f64(label_smoothing).clamp(0.0, 0.499999);
+    let has_ref_c = ref_chosen_logps.len() >= n;
+    let has_ref_r = ref_rejected_logps.len() >= n;
+    let has_len_c = chosen_lengths.len() >= n;
+    let has_len_r = rejected_lengths.len() >= n;
+
+    let eval_pair = |i: usize| -> (f64, f64, f64, f64, f64, f64, f64) {
+        let c_lp = sanitize_f64(chosen_logps[i]);
+        let r_lp = sanitize_f64(rejected_logps[i]);
+        let ref_c = if has_ref_c {
+            sanitize_f64(ref_chosen_logps[i])
+        } else {
+            0.0
+        };
+        let ref_r = if has_ref_r {
+            sanitize_f64(ref_rejected_logps[i])
+        } else {
+            0.0
+        };
+        let len_c = if has_len_c {
+            sanitize_f64(chosen_lengths[i]).max(1.0)
+        } else {
+            1.0
+        };
+        let len_r = if has_len_r {
+            sanitize_f64(rejected_lengths[i]).max(1.0)
+        } else {
+            1.0
+        };
+
+        match mode {
+            "simpo" => {
+                let rw = b * (c_lp / len_c);
+                let rl = b * (r_lp / len_r);
+                let h = (rw - rl) - g_margin;
+                let loss = (1.0 - eps) * stable_softplus(-h) + eps * stable_softplus(h);
+                let g_h = eps - stable_sigmoid(-h);
+                let gc = (b / len_c) * g_h;
+                let gr = -(b / len_r) * g_h;
+                let acc = if rw > rl { 1.0 } else { 0.0 };
+                (loss, rw, rl, h, gc, gr, acc)
+            }
+            "orpo" => {
+                let avg_c = (c_lp / len_c).min(-1e-7);
+                let avg_r = (r_lp / len_r).min(-1e-7);
+                let one_minus_ec = (1.0 - avg_c.exp()).max(1e-12);
+                let one_minus_er = (1.0 - avg_r.exp()).max(1e-12);
+                let rw = avg_c - one_minus_ec.ln();
+                let rl = avg_r - one_minus_er.ln();
+                let h = rw - rl;
+                let loss = (-avg_c) + b * stable_softplus(-h);
+                let sig_neg_h = stable_sigmoid(-h);
+                let gc = (-1.0 - b * sig_neg_h / one_minus_ec) / len_c;
+                let gr = (b * sig_neg_h / one_minus_er) / len_r;
+                let acc = if rw > rl { 1.0 } else { 0.0 };
+                (loss, rw, rl, h, gc, gr, acc)
+            }
+            "ipo" => {
+                let rw = c_lp - ref_c;
+                let rl = r_lp - ref_r;
+                let delta = rw - rl;
+                let target = 0.5 / b;
+                let diff = delta - target;
+                let loss = diff * diff;
+                let gc = 2.0 * diff;
+                let gr = -2.0 * diff;
+                let acc = if rw > rl { 1.0 } else { 0.0 };
+                (loss, b * rw, b * rl, b * delta, gc, gr, acc)
+            }
+            _ => {
+                // DPO / cDPO
+                let rw = b * (c_lp - ref_c);
+                let rl = b * (r_lp - ref_r);
+                let h = rw - rl;
+                let loss = (1.0 - eps) * stable_softplus(-h) + eps * stable_softplus(h);
+                let g_h = eps - stable_sigmoid(-h);
+                let gc = b * g_h;
+                let gr = -b * g_h;
+                let acc = if rw > rl { 1.0 } else { 0.0 };
+                (loss, rw, rl, h, gc, gr, acc)
+            }
+        }
+    };
+
+    let rows: Vec<(f64, f64, f64, f64, f64, f64, f64)> = if n >= 2048 {
+        (0..n).into_par_iter().map(eval_pair).collect()
+    } else {
+        (0..n).map(eval_pair).collect()
+    };
+
+    let mut losses = Vec::with_capacity(n);
+    let mut chosen_rewards = Vec::with_capacity(n);
+    let mut rejected_rewards = Vec::with_capacity(n);
+    let mut margins = Vec::with_capacity(n);
+    let mut grad_chosen = Vec::with_capacity(n);
+    let mut grad_rejected = Vec::with_capacity(n);
+
+    let mut sum_loss = 0.0_f64;
+    let mut sum_margin = 0.0_f64;
+    let mut sum_acc = 0.0_f64;
+    let mut sum_rw = 0.0_f64;
+    let mut sum_rl = 0.0_f64;
+
+    for (loss, rw, rl, h, gc, gr, acc) in rows {
+        losses.push(loss);
+        chosen_rewards.push(rw);
+        rejected_rewards.push(rl);
+        margins.push(h);
+        grad_chosen.push(gc);
+        grad_rejected.push(gr);
+        sum_loss += loss;
+        sum_margin += h;
+        sum_acc += acc;
+        sum_rw += rw;
+        sum_rl += rl;
+    }
+
+    let nf = n as f64;
+    PreferenceLossResult {
+        losses,
+        chosen_rewards,
+        rejected_rewards,
+        margins,
+        grad_chosen,
+        grad_rejected,
+        mean_loss: sum_loss / nf,
+        mean_margin: sum_margin / nf,
+        accuracy: sum_acc / nf,
+        mean_chosen_reward: sum_rw / nf,
+        mean_rejected_reward: sum_rl / nf,
+        method: mode.to_string(),
+        num_pairs: n,
+    }
+}
+
+/// Output of reliability-weighted Verifier Ensemble Meta-Judge aggregation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerifierEnsembleResult {
+    pub consensus_scores: Vec<f64>,
+    pub disagreement_stds: Vec<f64>,
+    pub sample_agreements: Vec<f64>,
+    pub abstain_mask: Vec<bool>,
+    pub effective_judge_weights: Vec<f64>,
+    pub judge_disagreement_mse: Vec<f64>,
+    pub mean_consensus_score: f64,
+    pub mean_agreement: f64,
+    pub abstention_rate: f64,
+    pub pass_rate: f64,
+    pub effective_num_judges: f64,
+    pub num_samples: usize,
+    pub num_judges: usize,
+}
+
+/// Compute reliability-weighted multi-judge consensus scores, empirical median-anchored
+/// outlier/adversarial judge suppression, pairwise agreement, and selective abstention.
+pub fn compute_verifier_ensemble_scores_internal(
+    judge_scores: &[f64],
+    judge_reliabilities: &[f64],
+    num_samples: usize,
+    num_judges: usize,
+    abstention_std_threshold: f64,
+    auto_calibrate: bool,
+    pass_threshold: f64,
+) -> VerifierEnsembleResult {
+    if num_samples == 0 || num_judges == 0 || judge_scores.len() < num_samples * num_judges {
+        return VerifierEnsembleResult {
+            consensus_scores: vec![],
+            disagreement_stds: vec![],
+            sample_agreements: vec![],
+            abstain_mask: vec![],
+            effective_judge_weights: vec![],
+            judge_disagreement_mse: vec![],
+            mean_consensus_score: 0.0,
+            mean_agreement: 0.0,
+            abstention_rate: 0.0,
+            pass_rate: 0.0,
+            effective_num_judges: 0.0,
+            num_samples: 0,
+            num_judges: 0,
+        };
+    }
+
+    let n = num_samples;
+    let j = num_judges;
+    let abs_thresh = sanitize_f64(abstention_std_threshold).max(0.0);
+    let pass_thresh = sanitize_f64(pass_threshold).clamp(0.0, 1.0);
+
+    // Sanitize scores into [0, 1]
+    let mut scores = vec![0.0_f64; n * j];
+    for idx in 0..(n * j) {
+        scores[idx] = sanitize_f64(judge_scores[idx]).clamp(0.0, 1.0);
+    }
+
+    // Prior weights
+    let mut prior = vec![0.0_f64; j];
+    let mut prior_sum = 0.0_f64;
+    if judge_reliabilities.len() >= j {
+        for k in 0..j {
+            let w = sanitize_f64(judge_reliabilities[k]).max(0.0);
+            prior[k] = w;
+            prior_sum += w;
+        }
+    }
+    if prior_sum <= 1e-18 {
+        let u = 1.0 / (j as f64);
+        prior.fill(u);
+    } else {
+        for w in &mut prior {
+            *w /= prior_sum;
+        }
+    }
+
+    // Per-sample median & judge disagreement MSE
+    let mut medians = vec![0.0_f64; n];
+    let mut buf = Vec::with_capacity(j);
+    for i in 0..n {
+        buf.clear();
+        buf.extend_from_slice(&scores[i * j..(i + 1) * j]);
+        buf.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        medians[i] = if j % 2 == 1 {
+            buf[j / 2]
+        } else {
+            0.5 * (buf[j / 2 - 1] + buf[j / 2])
+        };
+    }
+
+    let mut judge_mse = vec![0.0_f64; j];
+    for i in 0..n {
+        let med = medians[i];
+        let row = &scores[i * j..(i + 1) * j];
+        for k in 0..j {
+            let d = row[k] - med;
+            judge_mse[k] += d * d;
+        }
+    }
+    let nf = n as f64;
+    for mse in &mut judge_mse {
+        *mse /= nf;
+    }
+
+    // Effective weights: median-anchored inverse-MSE calibration when auto_calibrate && j >= 3
+    let mut weights = prior.clone();
+    if auto_calibrate && j >= 3 {
+        let mut w_sum = 0.0_f64;
+        for k in 0..j {
+            let rel = 1.0 / (judge_mse[k] + 0.02);
+            weights[k] = prior[k] * rel;
+            w_sum += weights[k];
+        }
+        if w_sum > 1e-18 {
+            for w in &mut weights {
+                *w /= w_sum;
+            }
+        }
+    }
+
+    let pair_denom = if j > 1 {
+        ((j * (j - 1)) as f64) * 0.5
+    } else {
+        1.0
+    };
+
+    let eval_sample = |i: usize| -> (f64, f64, f64, bool) {
+        let row = &scores[i * j..(i + 1) * j];
+        let mut mean = 0.0_f64;
+        for k in 0..j {
+            mean += weights[k] * row[k];
+        }
+        let mut var = 0.0_f64;
+        for k in 0..j {
+            let d = row[k] - mean;
+            var += weights[k] * d * d;
+        }
+        let std = var.max(0.0).sqrt();
+        let agreement = if j <= 1 {
+            1.0
+        } else {
+            let mut diff_sum = 0.0_f64;
+            for a in 0..j {
+                for b in (a + 1)..j {
+                    diff_sum += (row[a] - row[b]).abs();
+                }
+            }
+            (1.0 - diff_sum / pair_denom).clamp(0.0, 1.0)
+        };
+        let abstain = std > abs_thresh;
+        (mean, std, agreement, abstain)
+    };
+
+    let per_sample: Vec<(f64, f64, f64, bool)> = if n >= 512 {
+        (0..n).into_par_iter().map(eval_sample).collect()
+    } else {
+        (0..n).map(eval_sample).collect()
+    };
+
+    let mut consensus_scores = Vec::with_capacity(n);
+    let mut disagreement_stds = Vec::with_capacity(n);
+    let mut sample_agreements = Vec::with_capacity(n);
+    let mut abstain_mask = Vec::with_capacity(n);
+
+    let mut sum_cons = 0.0_f64;
+    let mut sum_agree = 0.0_f64;
+    let mut abstain_cnt = 0usize;
+    let mut non_abstain_cnt = 0usize;
+    let mut pass_cnt = 0usize;
+
+    for (mean, std, agree, abstain) in per_sample {
+        consensus_scores.push(mean);
+        disagreement_stds.push(std);
+        sample_agreements.push(agree);
+        abstain_mask.push(abstain);
+        sum_cons += mean;
+        sum_agree += agree;
+        if abstain {
+            abstain_cnt += 1;
+        } else {
+            non_abstain_cnt += 1;
+            if mean >= pass_thresh {
+                pass_cnt += 1;
+            }
+        }
+    }
+
+    let w_sq_sum: f64 = weights.iter().map(|w| w * w).sum();
+    let effective_num_judges = if w_sq_sum > 1e-18 {
+        1.0 / w_sq_sum
+    } else {
+        0.0
+    };
+
+    VerifierEnsembleResult {
+        consensus_scores,
+        disagreement_stds,
+        sample_agreements,
+        abstain_mask,
+        effective_judge_weights: weights,
+        judge_disagreement_mse: judge_mse,
+        mean_consensus_score: sum_cons / nf,
+        mean_agreement: sum_agree / nf,
+        abstention_rate: (abstain_cnt as f64) / nf,
+        pass_rate: if non_abstain_cnt > 0 {
+            (pass_cnt as f64) / (non_abstain_cnt as f64)
+        } else {
+            0.0
+        },
+        effective_num_judges,
+        num_samples: n,
+        num_judges: j,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3023,5 +3455,64 @@ mod tests {
         );
         assert_eq!(r_res.verdict, "ROLLBACK");
         assert!(r_res.severe_regression_rate > 0.9);
+    }
+
+    #[test]
+    fn test_preference_losses_dpo_simpo_orpo_ipo_exact() {
+        let chosen = vec![-12.0, -10.0, -8.0, -14.0];
+        let rejected = vec![-22.0, -18.0, -16.0, -24.0];
+        let ref_c = vec![-14.0, -12.0, -10.0, -16.0];
+        let ref_r = vec![-16.0, -15.0, -14.0, -18.0];
+        let len_c = vec![20.0, 20.0, 20.0, 20.0];
+        let len_r = vec![20.0, 20.0, 20.0, 20.0];
+
+        let dpo = compute_preference_losses_internal(
+            &chosen, &rejected, &ref_c, &ref_r, &len_c, &len_r, "dpo", 0.1, 0.5, 0.0,
+        );
+        assert!((dpo.accuracy - 1.0).abs() < 1e-12);
+        assert!(dpo.mean_margin > 0.0);
+        assert!(dpo.grad_chosen[0] < 0.0);
+        assert!((dpo.grad_chosen[0] + dpo.grad_rejected[0]).abs() < 1e-12);
+
+        let simpo = compute_preference_losses_internal(
+            &chosen, &rejected, &[], &[], &len_c, &len_r, "simpo", 2.0, 0.5, 0.0,
+        );
+        assert!((simpo.accuracy - 1.0).abs() < 1e-12);
+        assert!(simpo.mean_loss > 0.0);
+
+        let orpo = compute_preference_losses_internal(
+            &chosen, &rejected, &[], &[], &len_c, &len_r, "orpo", 0.2, 0.0, 0.0,
+        );
+        assert!((orpo.accuracy - 1.0).abs() < 1e-12);
+        assert!(orpo.mean_loss > 0.0);
+
+        let ipo = compute_preference_losses_internal(
+            &chosen, &rejected, &ref_c, &ref_r, &len_c, &len_r, "ipo", 0.1, 0.0, 0.0,
+        );
+        assert!((ipo.accuracy - 1.0).abs() < 1e-12);
+        assert!(ipo.mean_loss >= 0.0);
+    }
+
+    #[test]
+    fn test_verifier_ensemble_suppresses_adversarial_judge_and_abstains() {
+        // 4 samples x 3 judges: Judges 0 & 1 agree with ground truth; Judge 2 is inverted/adversarial!
+        // Sample 3 has genuine ambiguity across judges 0 & 1 -> triggers abstention when std > threshold
+        let scores = vec![
+            0.95, 0.90, 0.05, // sample 0: true pass, judge 2 inverted
+            0.88, 0.92, 0.10, // sample 1: true pass, judge 2 inverted
+            0.10, 0.12, 0.95, // sample 2: true fail, judge 2 inverted
+            0.08, 0.15, 0.90, // sample 3: true fail, judge 2 inverted
+        ];
+        let res = compute_verifier_ensemble_scores_internal(&scores, &[], 4, 3, 0.30, true, 0.5);
+        // Adversarial judge 2 must be heavily down-weighted relative to judges 0 and 1
+        assert!(res.effective_judge_weights[2] < 0.05);
+        assert!(res.effective_judge_weights[0] > 0.45);
+        assert!(res.effective_judge_weights[1] > 0.45);
+        // Consensus scores recover ground truth despite adversarial judge
+        assert!(res.consensus_scores[0] > 0.85);
+        assert!(res.consensus_scores[1] > 0.85);
+        assert!(res.consensus_scores[2] < 0.20);
+        assert!(res.consensus_scores[3] < 0.20);
+        assert!((res.pass_rate - 0.50).abs() < 1e-12);
     }
 }

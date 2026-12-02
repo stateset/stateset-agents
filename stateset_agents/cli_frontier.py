@@ -279,6 +279,22 @@ def frontier_rl(
         min=0.0,
         help="Learning rate for online domain-mix weight updates.",
     ),
+    preference_mode: str = typer.Option(
+        "none",
+        "--preference-mode",
+        help="Optional offline-to-online preference objective: none | dpo | simpo | orpo | ipo.",
+    ),
+    preference_beta: float = typer.Option(
+        0.1,
+        "--preference-beta",
+        help="Preference temperature/margin scale beta (> 0).",
+    ),
+    preference_coef: float = typer.Option(
+        0.0,
+        "--preference-coef",
+        min=0.0,
+        help="Auxiliary preference gradient weight blended into online RL advantages.",
+    ),
 ) -> None:
     """Preview, export cluster launch bundles, or execute rank-64 Dr. GRPO + CISPO RL."""
     from stateset_agents.core.client_matter_sandbox import load_client_matter_tasks
@@ -395,6 +411,9 @@ def frontier_rl(
                 adaptive_kl_target=adaptive_kl_target,
                 enable_domain_mix=domain_mix,
                 domain_mix_eta=domain_mix_eta,
+                preference_mode=preference_mode,
+                preference_beta=preference_beta,
+                preference_coef=preference_coef,
             )
             typer.echo(json.dumps(result.to_dict(), indent=2))
             return
@@ -747,6 +766,11 @@ def benchmark_rl(
         "--arena-promotion-proof/--no-arena-promotion-proof",
         help="Include Bradley-Terry Elo arena, paired bootstrap promotion gate, and online domain-mix proof.",
     ),
+    preference_ensemble_proof: bool = typer.Option(
+        True,
+        "--preference-ensemble-proof/--no-preference-ensemble-proof",
+        help="Include offline-to-online DPO/SimPO/ORPO/IPO preference alignment and Verifier Ensemble Meta-Judge proof.",
+    ),
 ) -> None:
     """Run a controlled multi-algorithm RL benchmark scorecard (dr_cispo vs gspo vs dapo vs grpo)."""
     from stateset_agents.evaluation.rl_benchmark import (
@@ -772,6 +796,7 @@ def benchmark_rl(
             include_constrained_pareto_proof=constrained_pareto_proof,
             include_risk_tts_proof=risk_tts_proof,
             include_arena_promotion_proof=arena_promotion_proof,
+            include_preference_ensemble_proof=preference_ensemble_proof,
         )
         scorecard = run_rl_benchmark(cfg, output_dir=output_dir)
         if as_markdown:

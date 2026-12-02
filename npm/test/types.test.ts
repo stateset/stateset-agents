@@ -143,6 +143,23 @@ void client.studio.evaluatePromotionGate({
   baseline_scores: [0.55, 0.58, 0.52, 0.56],
   num_resamples: 500,
 });
+void client.studio.computePreferenceLosses({
+  chosen_logps: [-10.0, -8.5],
+  rejected_logps: [-18.0, -16.0],
+  chosen_lengths: [20, 20],
+  rejected_lengths: [20, 20],
+  method: "simpo",
+  beta: 2.0,
+  gamma: 0.5,
+});
+void client.studio.aggregateVerifierEnsemble({
+  judge_scores: [
+    [0.95, 0.92, 0.05],
+    [0.1, 0.12, 0.92],
+  ],
+  judge_names: ["rubric", "sandbox", "adversarial"],
+  auto_calibrate: true,
+});
 void client.mcp.listTools();
 void client.mcp.callTool("studio_list_models", {});
 void client.mcp.readResource("stateset://studio/traces");

@@ -70,6 +70,7 @@ class RLBenchmarkConfig:
     include_constrained_pareto_proof: bool = True
     include_risk_tts_proof: bool = True
     include_arena_promotion_proof: bool = True
+    include_preference_ensemble_proof: bool = True
 
     def __post_init__(self) -> None:
         if not self.objectives:
@@ -309,6 +310,29 @@ class ArenaPromotionProofResult:
 
 
 @dataclass
+class PreferenceEnsembleProofResult:
+    """Head-to-head proof of DPO/SimPO/ORPO/IPO preference alignment & Verifier Ensemble Meta-Judge."""
+
+    initial_simpo_margin: float
+    final_simpo_margin: float
+    simpo_accuracy: float
+    dpo_accuracy: float
+    orpo_accuracy: float
+    ipo_accuracy: float
+    preference_parameter_l2_delta: float
+    adversarial_judge_weight: float
+    trusted_judge_mean_weight: float
+    flagged_outlier_judges: list[str]
+    ensemble_consensus_accuracy: float
+    ambiguous_abstain_triggered: bool
+    rust_accelerated: bool
+    proof_passed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class RLBenchmarkScorecard:
     """Tamper-evident multi-algorithm RL benchmark scorecard."""
 
@@ -332,6 +356,7 @@ class RLBenchmarkScorecard:
     constrained_pareto_proof: ConstrainedParetoProofResult | None = None
     risk_tts_proof: RiskTTSProofResult | None = None
     arena_promotion_proof: ArenaPromotionProofResult | None = None
+    preference_ensemble_proof: PreferenceEnsembleProofResult | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -381,6 +406,11 @@ class RLBenchmarkScorecard:
             "arena_promotion_proof": (
                 self.arena_promotion_proof.to_dict()
                 if self.arena_promotion_proof is not None
+                else None
+            ),
+            "preference_ensemble_proof": (
+                self.preference_ensemble_proof.to_dict()
+                if self.preference_ensemble_proof is not None
                 else None
             ),
             "rust_kernel_benchmark": self.rust_kernel_benchmark,
@@ -679,6 +709,45 @@ class RLBenchmarkScorecard:
                 ]
             )
 
+        if self.preference_ensemble_proof is not None:
+            pe = self.preference_ensemble_proof
+            sec_pe = (
+                3
+                + (1 if self.turn_credit_ablation is not None else 0)
+                + (1 if self.opd_distillation_proof is not None else 0)
+                + (1 if self.sdpo_branching_proof is not None else 0)
+                + (1 if self.dynamic_replay_proof is not None else 0)
+                + (1 if self.constrained_pareto_proof is not None else 0)
+                + (1 if self.risk_tts_proof is not None else 0)
+                + (1 if self.arena_promotion_proof is not None else 0)
+            )
+            lines.extend(
+                [
+                    "",
+                    f"## {sec_pe}. Offline-to-Online Preference Alignment (DPO/SimPO/ORPO/IPO) & Verifier Ensemble Meta-Judge Proof",
+                    "",
+                    "| Mechanism | Key Measurement | Baseline / Control | Separation / Suppression | Param Δ L2 | Proof |",
+                    "|---|---|---|---|---:|---|",
+                    (
+                        f"| Preference Alignment (`SimPO`/`DPO`/`ORPO`/`IPO`, Rust v0.10.0) | "
+                        f"SimPO margin `{pe.initial_simpo_margin:+.3f}` → `{pe.final_simpo_margin:+.3f}` · "
+                        f"Acc `SimPO={pe.simpo_accuracy * 100:.0f}%`, `DPO={pe.dpo_accuracy * 100:.0f}%`, `ORPO={pe.orpo_accuracy * 100:.0f}%`, `IPO={pe.ipo_accuracy * 100:.0f}%` | "
+                        f"Pre-update SimPO margin `{pe.initial_simpo_margin:+.3f}` | "
+                        f"**`{pe.final_simpo_margin - pe.initial_simpo_margin:+.3f}`** margin lift | "
+                        f"`{pe.preference_parameter_l2_delta:.6f}` | "
+                        f"{'PASS' if pe.proof_passed else 'FAIL'} |"
+                    ),
+                    (
+                        f"| Verifier Ensemble Meta-Judge (Rust v0.10.0) | "
+                        f"Adversarial weight=`{pe.adversarial_judge_weight:.3f}` vs Trusted=`{pe.trusted_judge_mean_weight:.3f}` | "
+                        f"Outliers=`{pe.flagged_outlier_judges}` · Abstain=`{'YES' if pe.ambiguous_abstain_triggered else 'NO'}` | "
+                        f"**{pe.ensemble_consensus_accuracy * 100:.0f}%** consensus accuracy | "
+                        f"`—` | "
+                        f"{'PASS' if pe.proof_passed else 'FAIL'} |"
+                    ),
+                ]
+            )
+
         if self.rust_kernel_benchmark is not None:
             rb = self.rust_kernel_benchmark
             mode = (
@@ -695,6 +764,7 @@ class RLBenchmarkScorecard:
                 + (1 if self.constrained_pareto_proof is not None else 0)
                 + (1 if self.risk_tts_proof is not None else 0)
                 + (1 if self.arena_promotion_proof is not None else 0)
+                + (1 if self.preference_ensemble_proof is not None else 0)
             )
             lines.extend(
                 [
@@ -2313,7 +2383,194 @@ def run_rl_benchmark(
                 ),
             )
 
-        # 10. Optional native Rust vs NumPy kernel benchmark
+        # 10. Optional Offline-to-Online Preference Alignment & Verifier Ensemble proof
+        pref_ens_res: PreferenceEnsembleProofResult | None = None
+        if cfg.include_preference_ensemble_proof:
+            from stateset_agents.training.preference_alignment import (
+                aggregate_verifier_ensemble,
+                compute_preference_batch,
+            )
+
+            pref_model = _BenchmarkLM()
+            pref_model.load_state_dict(base_state)
+            pref_opt = torch.optim.AdamW(pref_model.parameters(), lr=3e-2)
+
+            chosen_seqs = [
+                [1, 3, 7, 11, 15, 19],
+                [1, 4, 8, 12, 16, 20],
+                [1, 5, 9, 13, 17, 21],
+            ]
+            rejected_seqs = [
+                [1, 3, 25, 26, 27, 28],
+                [1, 4, 24, 25, 26, 27],
+                [1, 5, 23, 24, 25, 26],
+            ]
+            t_chosen = torch.tensor(chosen_seqs, dtype=torch.long)
+            t_rejected = torch.tensor(rejected_seqs, dtype=torch.long)
+            len_list = [4.0, 4.0, 4.0]
+
+            def _seq_logps(m_cur: Any, seqs: Any) -> Any:
+                lg = m_cur(seqs).logits[:, :-1, :].to(torch.float32)
+                lsm = F.log_softmax(lg, dim=-1)
+                tok_lp = lsm.gather(-1, seqs[:, 1:].unsqueeze(-1)).squeeze(-1)
+                return tok_lp[:, 1:].sum(dim=-1)
+
+            with torch.no_grad():
+                ref_c_list = [
+                    float(x) for x in _seq_logps(pref_model, t_chosen).tolist()
+                ]
+                ref_r_list = [
+                    float(x) for x in _seq_logps(pref_model, t_rejected).tolist()
+                ]
+            init_simpo = compute_preference_batch(
+                ref_c_list,
+                ref_r_list,
+                chosen_lengths=len_list,
+                rejected_lengths=len_list,
+                method="simpo",
+                beta=2.0,
+                gamma=0.5,
+            )
+
+            for _step in range(4):
+                pref_opt.zero_grad()
+                c_lp_t = _seq_logps(pref_model, t_chosen)
+                r_lp_t = _seq_logps(pref_model, t_rejected)
+                step_simpo = compute_preference_batch(
+                    [float(x) for x in c_lp_t.detach().tolist()],
+                    [float(x) for x in r_lp_t.detach().tolist()],
+                    chosen_lengths=len_list,
+                    rejected_lengths=len_list,
+                    method="simpo",
+                    beta=2.0,
+                    gamma=0.5,
+                )
+                gc_t = torch.tensor(step_simpo.grad_chosen, dtype=torch.float32)
+                gr_t = torch.tensor(step_simpo.grad_rejected, dtype=torch.float32)
+                surrogate = (c_lp_t * gc_t + r_lp_t * gr_t).mean()
+                surrogate.backward()
+                pref_opt.step()
+
+            with torch.no_grad():
+                fin_c_list = [
+                    float(x) for x in _seq_logps(pref_model, t_chosen).tolist()
+                ]
+                fin_r_list = [
+                    float(x) for x in _seq_logps(pref_model, t_rejected).tolist()
+                ]
+                pref_dsq = sum(
+                    float(
+                        torch.sum(
+                            (p.detach() - base_state[name]).to(torch.float64) ** 2
+                        ).item()
+                    )
+                    for name, p in pref_model.named_parameters()
+                )
+            pref_delta = round(math.sqrt(pref_dsq), 6)
+
+            fin_simpo = compute_preference_batch(
+                fin_c_list,
+                fin_r_list,
+                chosen_lengths=len_list,
+                rejected_lengths=len_list,
+                method="simpo",
+                beta=2.0,
+                gamma=0.5,
+            )
+            fin_dpo = compute_preference_batch(
+                fin_c_list,
+                fin_r_list,
+                ref_chosen_logps=ref_c_list,
+                ref_rejected_logps=ref_r_list,
+                method="dpo",
+                beta=0.1,
+            )
+            fin_orpo = compute_preference_batch(
+                fin_c_list,
+                fin_r_list,
+                chosen_lengths=len_list,
+                rejected_lengths=len_list,
+                method="orpo",
+                beta=0.2,
+            )
+            fin_ipo = compute_preference_batch(
+                fin_c_list,
+                fin_r_list,
+                ref_chosen_logps=ref_c_list,
+                ref_rejected_logps=ref_r_list,
+                method="ipo",
+                beta=0.1,
+            )
+
+            # Verifier Ensemble Meta-Judge: 3 trusted judges + 1 adversarial inverted judge
+            judge_names = [
+                "rubric_verifier",
+                "sandbox_checker",
+                "llm_judge_a",
+                "adversarial_judge",
+            ]
+            # 4 clear samples (2 pass, 2 fail) + 1 genuinely ambiguous sample where trusted judges split
+            ens_matrix = [
+                [0.95, 0.92, 0.90, 0.05],  # true pass
+                [0.88, 0.91, 0.86, 0.08],  # true pass
+                [0.10, 0.08, 0.12, 0.94],  # true fail
+                [0.12, 0.10, 0.14, 0.92],  # true fail
+                [0.95, 0.05, 0.50, 0.50],  # genuinely ambiguous -> high std -> abstain
+            ]
+            ens_out = aggregate_verifier_ensemble(
+                ens_matrix,
+                judge_names=judge_names,
+                abstention_std_threshold=0.28,
+                auto_calibrate=True,
+                pass_threshold=0.5,
+            )
+            true_clear = [True, True, False, False]
+            clear_correct = sum(
+                1
+                for idx, truth in enumerate(true_clear)
+                if (ens_out.consensus_scores[idx] >= 0.5) == truth
+            )
+            cons_acc = clear_correct / float(len(true_clear))
+            adv_w = float(ens_out.effective_judge_weights["adversarial_judge"])
+            trusted_mean_w = (
+                sum(
+                    float(ens_out.effective_judge_weights[nm]) for nm in judge_names[:3]
+                )
+                / 3.0
+            )
+            ambig_abstain = bool(ens_out.abstain_mask[4])
+
+            pref_ens_res = PreferenceEnsembleProofResult(
+                initial_simpo_margin=round(init_simpo.mean_margin, 6),
+                final_simpo_margin=round(fin_simpo.mean_margin, 6),
+                simpo_accuracy=round(fin_simpo.accuracy, 4),
+                dpo_accuracy=round(fin_dpo.accuracy, 4),
+                orpo_accuracy=round(fin_orpo.accuracy, 4),
+                ipo_accuracy=round(fin_ipo.accuracy, 4),
+                preference_parameter_l2_delta=pref_delta,
+                adversarial_judge_weight=round(adv_w, 6),
+                trusted_judge_mean_weight=round(trusted_mean_w, 6),
+                flagged_outlier_judges=list(ens_out.flagged_outlier_judges),
+                ensemble_consensus_accuracy=round(cons_acc, 4),
+                ambiguous_abstain_triggered=ambig_abstain,
+                rust_accelerated=bool(
+                    fin_simpo.rust_accelerated and ens_out.rust_accelerated
+                ),
+                proof_passed=(
+                    fin_simpo.mean_margin > init_simpo.mean_margin
+                    and fin_simpo.accuracy >= 0.99
+                    and fin_dpo.accuracy >= 0.99
+                    and fin_orpo.accuracy >= 0.99
+                    and fin_ipo.accuracy >= 0.99
+                    and pref_delta > 0.0
+                    and adv_w < 0.08
+                    and "adversarial_judge" in ens_out.flagged_outlier_judges
+                    and cons_acc >= 0.99
+                    and ambig_abstain
+                ),
+            )
+
+        # 11. Optional native Rust vs NumPy kernel benchmark
         rust_bench = (
             rust_accelerator.benchmark_rust_kernels(repeats=cfg.rust_bench_repeats)
             if cfg.include_rust_kernel_bench
@@ -2349,6 +2606,7 @@ def run_rl_benchmark(
             constrained_pareto_proof=constrained_pareto_res,
             risk_tts_proof=risk_tts_res,
             arena_promotion_proof=arena_promo_res,
+            preference_ensemble_proof=pref_ens_res,
         )
 
         if out_path is not None:
@@ -2377,6 +2635,7 @@ __all__ = [
     "ConstrainedParetoProofResult",
     "RiskTTSProofResult",
     "ArenaPromotionProofResult",
+    "PreferenceEnsembleProofResult",
     "RLBenchmarkScorecard",
     "run_rl_benchmark",
 ]

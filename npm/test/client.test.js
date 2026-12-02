@@ -312,8 +312,25 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
     baseline_scores: [0.55, 0.58, 0.52, 0.56],
     num_resamples: 500,
   });
+  await client.studio.computePreferenceLosses({
+    chosen_logps: [-10.0, -8.5],
+    rejected_logps: [-18.0, -16.0],
+    chosen_lengths: [20, 20],
+    rejected_lengths: [20, 20],
+    method: "simpo",
+    beta: 2.0,
+    gamma: 0.5,
+  });
+  await client.studio.aggregateVerifierEnsemble({
+    judge_scores: [
+      [0.95, 0.92, 0.05],
+      [0.1, 0.12, 0.92],
+    ],
+    judge_names: ["rubric", "sandbox", "adversarial"],
+    auto_calibrate: true,
+  });
 
-  assert.equal(calls.length, 26);
+  assert.equal(calls.length, 28);
   assert.equal(
     calls[0].url,
     "http://127.0.0.1:8765/api/weight-studio/rl/telemetry?limit=25&run_name=gspo-1",
@@ -381,4 +398,10 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
   assert.equal(calls[25].url, "http://127.0.0.1:8765/api/weight-studio/rl/promotion-gate");
   assert.equal(calls[25].method, "POST");
   assert.equal(calls[25].body.num_resamples, 500);
+  assert.equal(calls[26].url, "http://127.0.0.1:8765/api/weight-studio/rl/preference-losses");
+  assert.equal(calls[26].method, "POST");
+  assert.equal(calls[26].body.method, "simpo");
+  assert.equal(calls[27].url, "http://127.0.0.1:8765/api/weight-studio/rl/verifier-ensemble");
+  assert.equal(calls[27].method, "POST");
+  assert.equal(calls[27].body.auto_calibrate, true);
 });

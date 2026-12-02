@@ -1706,6 +1706,7 @@ def studio_rl_benchmark(
     include_constrained_pareto_proof: bool = True,
     include_risk_tts_proof: bool = True,
     include_arena_promotion_proof: bool = True,
+    include_preference_ensemble_proof: bool = True,
 ) -> dict[str, Any]:
     """Run a controlled multi-algorithm RL benchmark scorecard (dr_cispo vs gspo vs dapo vs grpo)."""
     rt = None
@@ -1741,6 +1742,7 @@ def studio_rl_benchmark(
             include_constrained_pareto_proof=bool(include_constrained_pareto_proof),
             include_risk_tts_proof=bool(include_risk_tts_proof),
             include_arena_promotion_proof=bool(include_arena_promotion_proof),
+            include_preference_ensemble_proof=bool(include_preference_ensemble_proof),
         )
         scorecard = run_rl_benchmark(cfg)
         payload = scorecard.to_dict()
@@ -2213,6 +2215,98 @@ def studio_promotion_gate(
         return _studio_err(exc, rt)
 
 
+def studio_preference_losses(
+    chosen_logps: list[float],
+    rejected_logps: list[float],
+    ref_chosen_logps: list[float] | None = None,
+    ref_rejected_logps: list[float] | None = None,
+    chosen_lengths: list[float] | None = None,
+    rejected_lengths: list[float] | None = None,
+    method: str = "dpo",
+    beta: float = 0.1,
+    gamma: float = 0.5,
+    label_smoothing: float = 0.0,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Compute DPO / SimPO / ORPO / IPO preference losses & analytical gradients via Rust v0.10.0."""
+    rt = None
+    try:
+        from stateset_agents.training.preference_alignment import (
+            compute_preference_batch,
+        )
+
+        rt = _get_mcp_studio_runtime(workspace)
+        if (
+            not isinstance(chosen_logps, list)
+            or not isinstance(rejected_logps, list)
+            or not chosen_logps
+        ):
+            raise ValueError("chosen_logps and rejected_logps must be non-empty lists")
+        return compute_preference_batch(
+            [float(x) for x in chosen_logps],
+            [float(x) for x in rejected_logps],
+            ref_chosen_logps=(
+                [float(x) for x in ref_chosen_logps]
+                if isinstance(ref_chosen_logps, list)
+                else None
+            ),
+            ref_rejected_logps=(
+                [float(x) for x in ref_rejected_logps]
+                if isinstance(ref_rejected_logps, list)
+                else None
+            ),
+            chosen_lengths=(
+                [float(x) for x in chosen_lengths]
+                if isinstance(chosen_lengths, list)
+                else None
+            ),
+            rejected_lengths=(
+                [float(x) for x in rejected_lengths]
+                if isinstance(rejected_lengths, list)
+                else None
+            ),
+            method=str(method or "dpo"),
+            beta=float(beta),
+            gamma=float(gamma),
+            label_smoothing=float(label_smoothing),
+        ).to_dict()
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
+def studio_verifier_ensemble(
+    judge_scores: list[list[float]],
+    judge_names: list[str] | None = None,
+    judge_reliabilities: list[float] | None = None,
+    abstention_std_threshold: float = 0.25,
+    auto_calibrate: bool = True,
+    pass_threshold: float = 0.5,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Aggregate multi-judge verifier scores with outlier suppression & abstention via Rust v0.10.0."""
+    rt = None
+    try:
+        from stateset_agents.training.preference_alignment import (
+            aggregate_verifier_ensemble,
+        )
+
+        rt = _get_mcp_studio_runtime(workspace)
+        if not isinstance(judge_scores, list) or not judge_scores:
+            raise ValueError("judge_scores must be a non-empty 2D [N, J] array")
+        return aggregate_verifier_ensemble(
+            judge_scores,
+            judge_names=[str(n) for n in judge_names] if judge_names else None,
+            judge_reliabilities=(
+                [float(w) for w in judge_reliabilities] if judge_reliabilities else None
+            ),
+            abstention_std_threshold=float(abstention_std_threshold),
+            auto_calibrate=bool(auto_calibrate),
+            pass_threshold=float(pass_threshold),
+        ).to_dict()
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
 # ---------------------------------------------------------------------------
 # Live MCP Resources (stateset://studio/*)
 # ---------------------------------------------------------------------------
@@ -2570,6 +2664,8 @@ def create_server(*, workspace: str | Path | None = None) -> Any:
     mcp.tool(annotations=ro)(studio_test_time_scaling)
     mcp.tool(annotations=ro)(studio_arena_ratings)
     mcp.tool(annotations=ro)(studio_promotion_gate)
+    mcp.tool(annotations=ro)(studio_preference_losses)
+    mcp.tool(annotations=ro)(studio_verifier_ensemble)
 
     # Live MCP Resources (8)
     mcp.resource(
