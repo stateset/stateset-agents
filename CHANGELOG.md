@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-02 — PRM Multi-Step Beam Early-Pruning, FP8/MXFP4 Rollout Mismatch Calibration (TIS) & Rust Core v0.11.0 (24 Kernels)
+
 ### Added
 
 - **Process Reward Model (PRM) Multi-Step Beam Scoring & FP8/MXFP4 Rollout-vs-BF16 Trainer Mismatch Calibration (TIS)** (`stateset_agents/training/prm_and_mismatch.py`, `stateset_agents/training/frontier_rl.py`, `stateset_agents/cli_frontier.py`):
