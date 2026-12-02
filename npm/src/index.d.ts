@@ -144,6 +144,33 @@ export interface RlBenchmarkRequest {
   include_dynamic_replay_proof?: boolean;
   include_constrained_pareto_proof?: boolean;
   include_risk_tts_proof?: boolean;
+  include_arena_promotion_proof?: boolean;
+}
+
+export interface ArenaMatchInput {
+  model_a: string;
+  model_b: string;
+  winner?: "a" | "b" | "tie" | string;
+  weight?: number;
+}
+
+export interface ArenaRatingsRequest {
+  model_ids: string[];
+  matches: ArenaMatchInput[];
+  init_elo?: number;
+  max_iters?: number;
+  prior?: number;
+}
+
+export interface PromotionGateRequest {
+  candidate_scores: number[];
+  baseline_scores: number[];
+  num_resamples?: number;
+  alpha?: number;
+  min_lift?: number;
+  max_regression_rate?: number;
+  severe_regression_threshold?: number;
+  seed?: number;
 }
 
 export interface CvarAdvantagesRequest {
@@ -346,6 +373,14 @@ export class WeightStudioClient {
   ): Promise<T>;
   evaluateTestTimeScaling<T = Record<string, unknown>>(
     body: TestTimeScalingRequest,
+    options?: RequestOptions,
+  ): Promise<T>;
+  computeArenaRatings<T = Record<string, unknown>>(
+    body: ArenaRatingsRequest,
+    options?: RequestOptions,
+  ): Promise<T>;
+  evaluatePromotionGate<T = Record<string, unknown>>(
+    body: PromotionGateRequest,
     options?: RequestOptions,
   ): Promise<T>;
 }

@@ -1674,6 +1674,9 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
                     body.get("include_constrained_pareto_proof", True)
                 ),
                 include_risk_tts_proof=bool(body.get("include_risk_tts_proof", True)),
+                include_arena_promotion_proof=bool(
+                    body.get("include_arena_promotion_proof", True)
+                ),
             )
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2303,6 +2306,107 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
             summary=(
                 f"Best-of-N Scaling: Pass@1={payload['mean_pass_at_1']:.3f} → "
                 f"BoN={top_bon:.3f} · ECE={payload['ece']:.3f}"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
+    @api.post("/rl/arena-ratings")
+    async def post_rl_arena_ratings(request: Request) -> dict[str, Any]:
+        from ..training.arena_promotion import compute_arena_ratings
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        model_ids = body.get("model_ids")
+        matches = body.get("matches")
+        if not isinstance(model_ids, list) or not isinstance(matches, list):
+            raise HTTPException(
+                status_code=400,
+                detail="model_ids (list) and matches (list) are required.",
+            )
+        try:
+            payload = compute_arena_ratings(
+                [str(m) for m in model_ids],
+                matches,
+                init_elo=float(body.get("init_elo", 1500.0)),
+                max_iters=int(body.get("max_iters", 200)),
+                prior=float(body.get("prior", 1e-3)),
+            )
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt = _rt()
+        rt.events.publish(
+            "rl_arena_ratings",
+            source="studio_api",
+            tool="studio_arena_ratings",
+            summary=(
+                f"Bradley-Terry Arena: {payload['num_models']} models · "
+                f"champ={payload['champion_id']}"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
+    @api.post("/rl/promotion-gate")
+    async def post_rl_promotion_gate(request: Request) -> dict[str, Any]:
+        from ..training.arena_promotion import (
+            PromotionGateConfig,
+            evaluate_promotion_gate,
+        )
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        cand = body.get("candidate_scores")
+        base = body.get("baseline_scores")
+        if not isinstance(cand, list) or not isinstance(base, list) or not cand:
+            raise HTTPException(
+                status_code=400,
+                detail="candidate_scores and baseline_scores must be non-empty lists.",
+            )
+        try:
+            cfg = PromotionGateConfig(
+                num_resamples=int(body.get("num_resamples", 2000)),
+                alpha=float(body.get("alpha", 0.05)),
+                min_lift=float(body.get("min_lift", 0.0)),
+                max_regression_rate=float(body.get("max_regression_rate", 0.10)),
+                severe_regression_threshold=float(
+                    body.get("severe_regression_threshold", 0.15)
+                ),
+                seed=int(body.get("seed", 42)),
+            )
+            payload = evaluate_promotion_gate(
+                [float(x) for x in cand],
+                [float(x) for x in base],
+                config=cfg,
+            )
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt = _rt()
+        rt.events.publish(
+            "rl_promotion_gate",
+            source="studio_api",
+            tool="studio_promotion_gate",
+            summary=(
+                f"Bootstrap Gate: {payload['verdict']} · lift={payload['mean_lift']:+.3f} "
+                f"(CI [{payload['ci_low']:+.3f}, {payload['ci_high']:+.3f}])"
             ),
             mutated=False,
             pulse="forward",

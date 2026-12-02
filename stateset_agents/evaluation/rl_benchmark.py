@@ -69,6 +69,7 @@ class RLBenchmarkConfig:
     include_dynamic_replay_proof: bool = True
     include_constrained_pareto_proof: bool = True
     include_risk_tts_proof: bool = True
+    include_arena_promotion_proof: bool = True
 
     def __post_init__(self) -> None:
         if not self.objectives:
@@ -283,6 +284,31 @@ class RiskTTSProofResult:
 
 
 @dataclass
+class ArenaPromotionProofResult:
+    """Head-to-head proof of Bradley-Terry Elo ratings, Paired Bootstrap Gate & Online Domain-Mix."""
+
+    arena_champion_id: str
+    arena_champion_elo: float
+    arena_runner_up_elo: float
+    arena_last_elo: float
+    arena_ci_separated: bool
+    winning_verdict: str
+    winning_mean_lift: float
+    winning_ci_low: float
+    winning_p_value: float
+    regressing_verdict: str
+    regressing_severe_rate: float
+    domain_mix_top_domain: str
+    domain_mix_top_weight: float
+    domain_mix_floor_preserved: bool
+    rust_accelerated: bool
+    proof_passed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class RLBenchmarkScorecard:
     """Tamper-evident multi-algorithm RL benchmark scorecard."""
 
@@ -305,6 +331,7 @@ class RLBenchmarkScorecard:
     dynamic_replay_proof: DynamicReplayEntropyProofResult | None = None
     constrained_pareto_proof: ConstrainedParetoProofResult | None = None
     risk_tts_proof: RiskTTSProofResult | None = None
+    arena_promotion_proof: ArenaPromotionProofResult | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -349,6 +376,11 @@ class RLBenchmarkScorecard:
             "risk_tts_proof": (
                 self.risk_tts_proof.to_dict()
                 if self.risk_tts_proof is not None
+                else None
+            ),
+            "arena_promotion_proof": (
+                self.arena_promotion_proof.to_dict()
+                if self.arena_promotion_proof is not None
                 else None
             ),
             "rust_kernel_benchmark": self.rust_kernel_benchmark,
@@ -612,6 +644,41 @@ class RLBenchmarkScorecard:
                 ]
             )
 
+        if self.arena_promotion_proof is not None:
+            ap = self.arena_promotion_proof
+            sec_ap = (
+                3
+                + (1 if self.turn_credit_ablation is not None else 0)
+                + (1 if self.opd_distillation_proof is not None else 0)
+                + (1 if self.sdpo_branching_proof is not None else 0)
+                + (1 if self.dynamic_replay_proof is not None else 0)
+                + (1 if self.constrained_pareto_proof is not None else 0)
+                + (1 if self.risk_tts_proof is not None else 0)
+            )
+            lines.extend(
+                [
+                    "",
+                    f"## {sec_ap}. Bradley-Terry Elo Arena, Paired Bootstrap Promotion Gate & Online Domain-Mix Proof",
+                    "",
+                    "| Mechanism | Key Measurement | Baseline / Control | Verdict / Allocation | Proof |",
+                    "|---|---|---|---|---|",
+                    (
+                        f"| Bradley-Terry Elo Arena (Rust v0.9.0) | "
+                        f"Champ=`{ap.arena_champion_id}` (`{ap.arena_champion_elo:.1f}` Elo) vs Runner-Up `{ap.arena_runner_up_elo:.1f}` vs Last `{ap.arena_last_elo:.1f}` | "
+                        f"95% Fisher CI separated=`{'YES' if ap.arena_ci_separated else 'NO'}` | "
+                        f"Top domain=`{ap.domain_mix_top_domain}` (`{ap.domain_mix_top_weight:.3f}`, floor=`{'OK' if ap.domain_mix_floor_preserved else 'BREACH'}`) | "
+                        f"{'PASS' if ap.proof_passed else 'FAIL'} |"
+                    ),
+                    (
+                        f"| SplitMix64 Paired Bootstrap Gate (Rust v0.9.0) | "
+                        f"Lift `{ap.winning_mean_lift:+.3f}` (95% CI lo=`{ap.winning_ci_low:+.3f}`, p=`{ap.winning_p_value:.4f}`) | "
+                        f"Regressing severe rate=`{ap.regressing_severe_rate * 100:.0f}%` | "
+                        f"**`{ap.winning_verdict}`** vs **`{ap.regressing_verdict}`** | "
+                        f"{'PASS' if ap.proof_passed else 'FAIL'} |"
+                    ),
+                ]
+            )
+
         if self.rust_kernel_benchmark is not None:
             rb = self.rust_kernel_benchmark
             mode = (
@@ -627,6 +694,7 @@ class RLBenchmarkScorecard:
                 + (1 if self.dynamic_replay_proof is not None else 0)
                 + (1 if self.constrained_pareto_proof is not None else 0)
                 + (1 if self.risk_tts_proof is not None else 0)
+                + (1 if self.arena_promotion_proof is not None else 0)
             )
             lines.extend(
                 [
@@ -2161,7 +2229,91 @@ def run_rl_benchmark(
                 ),
             )
 
-        # 9. Optional native Rust vs NumPy kernel benchmark
+        # 9. Optional Bradley-Terry Elo Arena, Paired Bootstrap Promotion Gate & Online Domain-Mix proof
+        arena_promo_res: ArenaPromotionProofResult | None = None
+        if cfg.include_arena_promotion_proof:
+            from stateset_agents.training.arena_promotion import (
+                ArenaMatch,
+                OnlineDataMixController,
+                PromotionGateConfig,
+                compute_arena_ratings,
+                evaluate_promotion_gate,
+            )
+
+            arena_models = ["ckpt_rl_champ", "ckpt_sft_mid", "ckpt_base_legacy"]
+            arena_matches = [
+                ArenaMatch("ckpt_rl_champ", "ckpt_sft_mid", winner="a", weight=18.0),
+                ArenaMatch("ckpt_rl_champ", "ckpt_sft_mid", winner="b", weight=4.0),
+                ArenaMatch(
+                    "ckpt_rl_champ", "ckpt_base_legacy", winner="a", weight=22.0
+                ),
+                ArenaMatch("ckpt_rl_champ", "ckpt_base_legacy", winner="b", weight=1.0),
+                ArenaMatch("ckpt_sft_mid", "ckpt_base_legacy", winner="a", weight=16.0),
+                ArenaMatch("ckpt_sft_mid", "ckpt_base_legacy", winner="b", weight=5.0),
+            ]
+            arena_out = compute_arena_ratings(arena_models, arena_matches)
+            lb = arena_out["leaderboard"]
+            ci_sep = float(lb[0]["elo_ci_low"]) > float(lb[-1]["elo_ci_high"])
+
+            base_scores = [0.50, 0.54, 0.48, 0.52, 0.51, 0.55, 0.49, 0.53, 0.50, 0.52]
+            win_scores = [0.76, 0.80, 0.72, 0.78, 0.75, 0.81, 0.74, 0.79, 0.77, 0.76]
+            reg_scores = [0.30, 0.34, 0.25, 0.31, 0.28, 0.35, 0.29, 0.32, 0.27, 0.30]
+            promo_cfg = PromotionGateConfig(
+                num_resamples=2000, alpha=0.05, min_lift=0.05, seed=cfg.seed
+            )
+            win_gate = evaluate_promotion_gate(
+                win_scores, base_scores, config=promo_cfg
+            )
+            reg_gate = evaluate_promotion_gate(
+                reg_scores, base_scores, config=promo_cfg
+            )
+
+            mix = OnlineDataMixController(
+                ["legal_matter", "sql_analytics", "commerce_refund"],
+                eta=1.5,
+                min_weight=0.15,
+            )
+            mix.update(
+                {"legal_matter": 0.40, "sql_analytics": 0.60, "commerce_refund": 0.85}
+            )
+            mix.update(
+                {"legal_matter": 0.75, "sql_analytics": 0.62, "commerce_refund": 0.85}
+            )
+            mix_sum = mix.summary()
+            floor_ok = all(float(w) >= 0.15 - 1e-6 for w in mix_sum["weights"].values())
+            top_dom = str(mix_sum["top_domain"])
+            top_w = float(mix_sum["weights"][top_dom])
+
+            arena_promo_res = ArenaPromotionProofResult(
+                arena_champion_id=str(arena_out["champion_id"]),
+                arena_champion_elo=float(lb[0]["elo"]),
+                arena_runner_up_elo=float(lb[1]["elo"]),
+                arena_last_elo=float(lb[-1]["elo"]),
+                arena_ci_separated=ci_sep,
+                winning_verdict=str(win_gate["verdict"]),
+                winning_mean_lift=float(win_gate["mean_lift"]),
+                winning_ci_low=float(win_gate["ci_low"]),
+                winning_p_value=float(win_gate["p_value_greater"]),
+                regressing_verdict=str(reg_gate["verdict"]),
+                regressing_severe_rate=float(reg_gate["severe_regression_rate"]),
+                domain_mix_top_domain=top_dom,
+                domain_mix_top_weight=top_w,
+                domain_mix_floor_preserved=floor_ok,
+                rust_accelerated=bool(
+                    arena_out["rust_accelerated"] and win_gate["rust_accelerated"]
+                ),
+                proof_passed=(
+                    arena_out["champion_id"] == "ckpt_rl_champ"
+                    and float(lb[0]["elo"]) > float(lb[1]["elo"]) > float(lb[-1]["elo"])
+                    and ci_sep
+                    and win_gate["verdict"] == "PROMOTE"
+                    and reg_gate["verdict"] == "ROLLBACK"
+                    and top_dom == "legal_matter"
+                    and floor_ok
+                ),
+            )
+
+        # 10. Optional native Rust vs NumPy kernel benchmark
         rust_bench = (
             rust_accelerator.benchmark_rust_kernels(repeats=cfg.rust_bench_repeats)
             if cfg.include_rust_kernel_bench
@@ -2196,6 +2348,7 @@ def run_rl_benchmark(
             dynamic_replay_proof=dynamic_replay_res,
             constrained_pareto_proof=constrained_pareto_res,
             risk_tts_proof=risk_tts_res,
+            arena_promotion_proof=arena_promo_res,
         )
 
         if out_path is not None:
@@ -2223,6 +2376,7 @@ __all__ = [
     "DynamicReplayEntropyProofResult",
     "ConstrainedParetoProofResult",
     "RiskTTSProofResult",
+    "ArenaPromotionProofResult",
     "RLBenchmarkScorecard",
     "run_rl_benchmark",
 ]

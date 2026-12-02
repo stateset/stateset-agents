@@ -2394,6 +2394,340 @@ def compute_test_time_scaling_metrics(
     }
 
 
+def compute_bradley_terry_ratings(
+    win_matrix: list[list[float]] | np.ndarray,
+    tie_matrix: list[list[float]] | np.ndarray | None = None,
+    *,
+    max_iters: int = 200,
+    tol: float = 1e-9,
+    init_elo: float = 1500.0,
+    prior: float = 1e-3,
+) -> dict[str, Any]:
+    """Compute Bradley-Terry MM MLE Elo ratings & analytical Fisher 95% CIs."""
+    w_arr = np.ascontiguousarray(np.asarray(win_matrix, dtype=np.float64))
+    if w_arr.ndim != 2 or w_arr.shape[0] != w_arr.shape[1]:
+        raise ValueError("win_matrix must be square [M, M]")
+    m = int(w_arr.shape[0])
+    t_arr: np.ndarray | None = None
+    if tie_matrix is not None:
+        t_arr = np.ascontiguousarray(np.asarray(tie_matrix, dtype=np.float64))
+        if t_arr.shape != (m, m):
+            raise ValueError("tie_matrix shape must match win_matrix [M, M]")
+
+    iters = max(1, min(2000, int(max_iters)))
+    tol_v = max(1e-15, float(tol) if math.isfinite(float(tol)) else 1e-9)
+    base_elo = float(init_elo) if math.isfinite(float(init_elo)) else 1500.0
+    pr = max(0.0, float(prior) if math.isfinite(float(prior)) else 1e-3)
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_bradley_terry_ratings"):
+        raw = cast(
+            dict[str, Any],
+            _rust_core.compute_bradley_terry_ratings(
+                w_arr, t_arr, iters, tol_v, base_elo, pr
+            ),
+        )
+        raw["rust_accelerated"] = True
+        return raw
+
+    if m == 0:
+        return {
+            "strengths": [],
+            "elo_ratings": [],
+            "elo_se": [],
+            "elo_ci_low": [],
+            "elo_ci_high": [],
+            "win_rates": [],
+            "total_matches": [],
+            "predicted_win_matrix": np.zeros((0, 0), dtype=np.float64),
+            "ranking_indices": [],
+            "champion_index": 0,
+            "iterations": 0,
+            "converged": True,
+            "num_models": 0,
+            "rust_accelerated": False,
+        }
+    if m == 1:
+        return {
+            "strengths": [1.0],
+            "elo_ratings": [base_elo],
+            "elo_se": [0.0],
+            "elo_ci_low": [base_elo],
+            "elo_ci_high": [base_elo],
+            "win_rates": [0.5],
+            "total_matches": [0.0],
+            "predicted_win_matrix": np.full((1, 1), 0.5, dtype=np.float64),
+            "ranking_indices": [0],
+            "champion_index": 0,
+            "iterations": 0,
+            "converged": True,
+            "num_models": 1,
+            "rust_accelerated": False,
+        }
+
+    w_rows = w_arr.tolist()
+    t_rows = t_arr.tolist() if t_arr is not None else None
+    n_mat = [[0.0] * m for _ in range(m)]
+    w_sum = [0.0] * m
+    raw_w_sum = [0.0] * m
+    raw_n_sum = [0.0] * m
+
+    for i in range(m):
+        for j in range(m):
+            if i == j:
+                continue
+            wij = max(
+                0.0, float(w_rows[i][j]) if math.isfinite(float(w_rows[i][j])) else 0.0
+            )
+            wji = max(
+                0.0, float(w_rows[j][i]) if math.isfinite(float(w_rows[j][i])) else 0.0
+            )
+            if t_rows is not None:
+                tij = max(
+                    0.0,
+                    float(t_rows[i][j]) if math.isfinite(float(t_rows[i][j])) else 0.0,
+                )
+                tji = max(
+                    0.0,
+                    float(t_rows[j][i]) if math.isfinite(float(t_rows[j][i])) else 0.0,
+                )
+                t_sym = 0.5 * (tij + tji)
+            else:
+                t_sym = 0.0
+            raw_w = wij + 0.5 * t_sym
+            raw_n = wij + wji + t_sym
+            raw_w_sum[i] += raw_w
+            raw_n_sum[i] += raw_n
+            ew = raw_w + pr
+            en = raw_n + 2.0 * pr
+            n_mat[i][j] = en
+            w_sum[i] += ew
+
+    p = [1.0] * m
+    converged = False
+    used_iters = 0
+    for it in range(iters):
+        p_next = [1.0] * m
+        for i in range(m):
+            pi = p[i]
+            denom = 0.0
+            for j in range(m):
+                if j == i:
+                    continue
+                nij = n_mat[i][j]
+                if nij > 0.0:
+                    denom += nij / (pi + p[j])
+            p_next[i] = max(1e-12, w_sum[i] / denom) if denom > 1e-18 else 1.0
+        gm = math.exp(sum(math.log(v) for v in p_next) / float(m))
+        max_diff = 0.0
+        for i in range(m):
+            p_next[i] /= gm
+            d = abs(p_next[i] - p[i])
+            if d > max_diff:
+                max_diff = d
+        p = p_next
+        used_iters = it + 1
+        if max_diff < tol_v:
+            converged = True
+            break
+
+    elo_scale = 400.0 / math.log(10.0)
+    z_95 = 1.959963984540054
+    elo_ratings: list[float] = []
+    elo_se: list[float] = []
+    elo_ci_low: list[float] = []
+    elo_ci_high: list[float] = []
+    win_rates: list[float] = []
+    for i in range(m):
+        elo = base_elo + elo_scale * math.log(p[i])
+        fisher_ii = 0.0
+        for j in range(m):
+            if j == i:
+                continue
+            nij = n_mat[i][j]
+            if nij > 0.0:
+                s = p[i] + p[j]
+                fisher_ii += nij * (p[i] * p[j]) / (s * s)
+        se = elo_scale / math.sqrt(max(fisher_ii, 1e-12))
+        elo_ratings.append(elo)
+        elo_se.append(se)
+        elo_ci_low.append(elo - z_95 * se)
+        elo_ci_high.append(elo + z_95 * se)
+        win_rates.append(raw_w_sum[i] / raw_n_sum[i] if raw_n_sum[i] > 0.0 else 0.5)
+
+    pred = np.full((m, m), 0.5, dtype=np.float64)
+    for i in range(m):
+        for j in range(m):
+            if i != j:
+                pred[i, j] = p[i] / (p[i] + p[j])
+
+    ranking_indices = sorted(range(m), key=lambda idx: (-elo_ratings[idx], idx))
+    return {
+        "strengths": p,
+        "elo_ratings": elo_ratings,
+        "elo_se": elo_se,
+        "elo_ci_low": elo_ci_low,
+        "elo_ci_high": elo_ci_high,
+        "win_rates": win_rates,
+        "total_matches": raw_n_sum,
+        "predicted_win_matrix": pred,
+        "ranking_indices": ranking_indices,
+        "champion_index": ranking_indices[0],
+        "iterations": used_iters,
+        "converged": converged,
+        "num_models": m,
+        "rust_accelerated": False,
+    }
+
+
+def compute_paired_bootstrap_promotion(
+    candidate_scores: list[float] | np.ndarray,
+    baseline_scores: list[float] | np.ndarray,
+    *,
+    num_resamples: int = 2000,
+    alpha: float = 0.05,
+    min_lift: float = 0.0,
+    max_regression_rate: float = 0.10,
+    severe_regression_threshold: float = 0.15,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Compute exact deterministic SplitMix64 paired bootstrap promotion gate diagnostics."""
+    c_arr = np.ascontiguousarray(np.asarray(candidate_scores, dtype=np.float64)).ravel()
+    b_arr = np.ascontiguousarray(np.asarray(baseline_scores, dtype=np.float64)).ravel()
+    b_cnt = max(1, min(100_000, int(num_resamples)))
+    a = min(0.5, max(1e-4, float(alpha) if math.isfinite(float(alpha)) else 0.05))
+    ml = float(min_lift) if math.isfinite(float(min_lift)) else 0.0
+    max_reg = min(
+        1.0,
+        max(
+            0.0,
+            (
+                float(max_regression_rate)
+                if math.isfinite(float(max_regression_rate))
+                else 0.10
+            ),
+        ),
+    )
+    sev_t = max(
+        0.0,
+        (
+            float(severe_regression_threshold)
+            if math.isfinite(float(severe_regression_threshold))
+            else 0.15
+        ),
+    )
+    seed_u64 = int(seed) & 0xFFFFFFFFFFFFFFFF
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_paired_bootstrap_promotion"):
+        raw = cast(
+            dict[str, Any],
+            _rust_core.compute_paired_bootstrap_promotion(
+                c_arr, b_arr, b_cnt, a, ml, max_reg, sev_t, seed_u64
+            ),
+        )
+        raw["rust_accelerated"] = True
+        return raw
+
+    n = min(int(c_arr.shape[0]), int(b_arr.shape[0]))
+    if n == 0:
+        return {
+            "mean_lift": 0.0,
+            "std_lift": 0.0,
+            "cohens_d": 0.0,
+            "ci_low": 0.0,
+            "ci_high": 0.0,
+            "p_value_greater": 1.0,
+            "win_rate": 0.0,
+            "tie_rate": 1.0,
+            "loss_rate": 0.0,
+            "severe_regression_rate": 0.0,
+            "verdict": "HOLD",
+            "num_samples": 0,
+            "num_resamples": b_cnt,
+            "rust_accelerated": False,
+        }
+
+    c_list = c_arr[:n].tolist()
+    b_list = b_arr[:n].tolist()
+    diffs: list[float] = []
+    sum_d = 0.0
+    wins = 0
+    losses = 0
+    sev_regs = 0
+    for i in range(n):
+        cv = float(c_list[i]) if math.isfinite(float(c_list[i])) else 0.0
+        bv = float(b_list[i]) if math.isfinite(float(b_list[i])) else 0.0
+        d = cv - bv
+        diffs.append(d)
+        sum_d += d
+        if d > 1e-12:
+            wins += 1
+        elif d < -1e-12:
+            losses += 1
+        if d < -(sev_t + 1e-12):
+            sev_regs += 1
+
+    n_f = float(n)
+    mean_lift = sum_d / n_f
+    std_lift = math.sqrt(sum((d - mean_lift) ** 2 for d in diffs) / n_f)
+    cohens_d = (mean_lift / std_lift) if std_lift > 1e-12 else 0.0
+    win_rate = wins / n_f
+    loss_rate = losses / n_f
+    tie_rate = (n - wins - losses) / n_f
+    severe_regression_rate = sev_regs / n_f
+
+    mask64 = 0xFFFFFFFFFFFFFFFF
+    gamma = 0x9E3779B97F4A7C15
+    mul1 = 0xBF58476D1CE4E5B9
+    mul2 = 0x94D049BB133111EB
+    boot_means: list[float] = []
+    le_cnt = 0
+    for r in range(b_cnt):
+        s = (seed_u64 ^ (((r + 1) * gamma) & mask64)) & mask64
+        acc = 0.0
+        for _ in range(n):
+            s = (s + gamma) & mask64
+            z = s
+            z = ((z ^ (z >> 30)) * mul1) & mask64
+            z = ((z ^ (z >> 27)) * mul2) & mask64
+            z = (z ^ (z >> 31)) & mask64
+            acc += diffs[z % n]
+        bm = acc / n_f
+        boot_means.append(bm)
+        if bm <= ml + 1e-15:
+            le_cnt += 1
+
+    p_value_greater = (le_cnt + 1) / float(b_cnt + 1)
+    boot_means.sort()
+    lo_idx = min(b_cnt - 1, int(math.floor((a * 0.5) * float(b_cnt - 1))))
+    hi_idx = min(b_cnt - 1, int(math.ceil((1.0 - a * 0.5) * float(b_cnt - 1))))
+    ci_low = boot_means[lo_idx]
+    ci_high = boot_means[hi_idx]
+
+    if severe_regression_rate > max_reg + 1e-12 or ci_high < 0.0:
+        verdict = "ROLLBACK"
+    elif ci_low > ml and mean_lift > ml:
+        verdict = "PROMOTE"
+    else:
+        verdict = "HOLD"
+
+    return {
+        "mean_lift": mean_lift,
+        "std_lift": std_lift,
+        "cohens_d": cohens_d,
+        "ci_low": ci_low,
+        "ci_high": ci_high,
+        "p_value_greater": p_value_greater,
+        "win_rate": win_rate,
+        "tie_rate": tie_rate,
+        "loss_rate": loss_rate,
+        "severe_regression_rate": severe_regression_rate,
+        "verdict": verdict,
+        "num_samples": n,
+        "num_resamples": b_cnt,
+        "rust_accelerated": False,
+    }
+
+
 def compute_reward_statistics(rewards: list[float]) -> dict[str, float]:
     """Compute comprehensive reward statistics."""
     if _RUST_AVAILABLE:
@@ -2509,6 +2843,10 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
         np.float64
     )
     tts_ns = np.array([1, 2, 4, 8, 16], dtype=np.int64)
+    bt_wins = rng.integers(0, 20, size=(32, 32)).astype(np.float64)
+    np.fill_diagonal(bt_wins, 0.0)
+    boot_base = rng.normal(0.55, 0.15, size=(256,)).astype(np.float64)
+    boot_cand = boot_base + rng.normal(0.08, 0.08, size=(256,)).astype(np.float64)
 
     workloads: list[tuple[str, Any, Any]] = [
         (
@@ -2762,6 +3100,35 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
                 )
             ),
         ),
+        (
+            "compute_bradley_terry_ratings",
+            lambda: compute_bradley_terry_ratings(bt_wins, max_iters=150),
+            lambda a, b: float(
+                max(
+                    max(
+                        abs(x - y)
+                        for x, y in zip(a["elo_ratings"], b["elo_ratings"], strict=True)
+                    ),
+                    max(
+                        abs(x - y)
+                        for x, y in zip(a["elo_se"], b["elo_se"], strict=True)
+                    ),
+                )
+            ),
+        ),
+        (
+            "compute_paired_bootstrap_promotion",
+            lambda: compute_paired_bootstrap_promotion(
+                boot_cand, boot_base, num_resamples=1000, seed=42
+            ),
+            lambda a, b: float(
+                max(
+                    abs(float(a["ci_low"]) - float(b["ci_low"])),
+                    abs(float(a["ci_high"]) - float(b["ci_high"])),
+                    abs(float(a["p_value_greater"]) - float(b["p_value_greater"])),
+                )
+            ),
+        ),
     ]
 
     kernels: dict[str, dict[str, float]] = {}
@@ -2803,6 +3170,8 @@ __all__ = [
     "compute_pareto_frontier_ranks",
     "compute_cvar_risk_advantages",
     "compute_test_time_scaling_metrics",
+    "compute_bradley_terry_ratings",
+    "compute_paired_bootstrap_promotion",
     "compute_gae",
     "batch_compute_gae",
     "normalize_rewards",

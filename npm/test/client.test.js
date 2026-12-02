@@ -303,8 +303,17 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
     ns: [1, 2, 4],
     num_bins: 5,
   });
+  await client.studio.computeArenaRatings({
+    model_ids: ["champ", "base"],
+    matches: [{ model_a: "champ", model_b: "base", winner: "a", weight: 12 }],
+  });
+  await client.studio.evaluatePromotionGate({
+    candidate_scores: [0.8, 0.82, 0.79, 0.81],
+    baseline_scores: [0.55, 0.58, 0.52, 0.56],
+    num_resamples: 500,
+  });
 
-  assert.equal(calls.length, 24);
+  assert.equal(calls.length, 26);
   assert.equal(
     calls[0].url,
     "http://127.0.0.1:8765/api/weight-studio/rl/telemetry?limit=25&run_name=gspo-1",
@@ -366,4 +375,10 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
   assert.equal(calls[23].url, "http://127.0.0.1:8765/api/weight-studio/rl/test-time-scaling");
   assert.equal(calls[23].method, "POST");
   assert.deepEqual(calls[23].body.ns, [1, 2, 4]);
+  assert.equal(calls[24].url, "http://127.0.0.1:8765/api/weight-studio/rl/arena-ratings");
+  assert.equal(calls[24].method, "POST");
+  assert.deepEqual(calls[24].body.model_ids, ["champ", "base"]);
+  assert.equal(calls[25].url, "http://127.0.0.1:8765/api/weight-studio/rl/promotion-gate");
+  assert.equal(calls[25].method, "POST");
+  assert.equal(calls[25].body.num_resamples, 500);
 });

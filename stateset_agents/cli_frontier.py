@@ -268,6 +268,17 @@ def frontier_rl(
         "--adaptive-kl-target",
         help="Optional target k3 KL divergence for AdaptiveKLController.",
     ),
+    domain_mix: bool = typer.Option(
+        False,
+        "--domain-mix/--no-domain-mix",
+        help="Enable OnlineDataMixController multiplicative-weights domain balancing.",
+    ),
+    domain_mix_eta: float = typer.Option(
+        0.5,
+        "--domain-mix-eta",
+        min=0.0,
+        help="Learning rate for online domain-mix weight updates.",
+    ),
 ) -> None:
     """Preview, export cluster launch bundles, or execute rank-64 Dr. GRPO + CISPO RL."""
     from stateset_agents.core.client_matter_sandbox import load_client_matter_tasks
@@ -382,6 +393,8 @@ def frontier_rl(
                 cvar_alpha=cvar_alpha,
                 cvar_risk_weight=cvar_risk_weight,
                 adaptive_kl_target=adaptive_kl_target,
+                enable_domain_mix=domain_mix,
+                domain_mix_eta=domain_mix_eta,
             )
             typer.echo(json.dumps(result.to_dict(), indent=2))
             return
@@ -729,6 +742,11 @@ def benchmark_rl(
         "--risk-tts-proof/--no-risk-tts-proof",
         help="Include CVaR tail-safe RL, Adaptive KL control, and Best-of-N test-time scaling calibration proof.",
     ),
+    arena_promotion_proof: bool = typer.Option(
+        True,
+        "--arena-promotion-proof/--no-arena-promotion-proof",
+        help="Include Bradley-Terry Elo arena, paired bootstrap promotion gate, and online domain-mix proof.",
+    ),
 ) -> None:
     """Run a controlled multi-algorithm RL benchmark scorecard (dr_cispo vs gspo vs dapo vs grpo)."""
     from stateset_agents.evaluation.rl_benchmark import (
@@ -753,6 +771,7 @@ def benchmark_rl(
             include_dynamic_replay_proof=dynamic_replay_proof,
             include_constrained_pareto_proof=constrained_pareto_proof,
             include_risk_tts_proof=risk_tts_proof,
+            include_arena_promotion_proof=arena_promotion_proof,
         )
         scorecard = run_rl_benchmark(cfg, output_dir=output_dir)
         if as_markdown:

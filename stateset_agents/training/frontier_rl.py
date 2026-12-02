@@ -527,6 +527,8 @@ class FrontierRLRoundSummary:
     dual_lambdas: dict[str, float] = field(default_factory=dict)
     cvar_tail_reward: float = 0.0
     adaptive_kl_coef: float = 0.0
+    promotion_verdict: str = "HOLD"
+    domain_mix_weights: dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1746,6 +1748,10 @@ class FrontierRLRunner:
         adaptive_kl_target: float | None = None,
         adaptive_kl_min: float = 1e-4,
         adaptive_kl_max: float = 1.0,
+        enable_domain_mix: bool = False,
+        domain_mix_eta: float = 0.5,
+        domain_mix_min_weight: float = 0.10,
+        promotion_baseline_scores: Sequence[float] | None = None,
     ) -> FrontierRLResult:
         """Execute multi-round rank-64 RL over StateSet Client Matter Sandboxes."""
         if rounds < 1:
@@ -1941,6 +1947,21 @@ class FrontierRLRunner:
             from stateset_agents.training.risk_and_tts import CVaRConfig
 
             CVaRConfig(alpha=float(cvar_alpha), risk_weight=float(cvar_risk_weight))
+        domain_mix_controller = None
+        if enable_domain_mix:
+            from stateset_agents.training.arena_promotion import (
+                OnlineDataMixController,
+            )
+
+            unique_domains = sorted({t.domain for t in active_tasks})
+            safe_floor = min(
+                float(domain_mix_min_weight), 1.0 / float(max(len(unique_domains), 1))
+            )
+            domain_mix_controller = OnlineDataMixController(
+                unique_domains,
+                eta=float(domain_mix_eta),
+                min_weight=safe_floor,
+            )
         curriculum = None
         task_registry: dict[str, ClientMatterTask] = {
             t.matter_id: t for t in active_tasks
@@ -1993,6 +2014,7 @@ class FrontierRLRunner:
             round_entropies: list[float] = []
             round_feasible_fracs: list[float] = []
             round_cvar_tails: list[float] = []
+            round_domain_rewards: dict[str, list[float]] = {}
             entropy_severity = {
                 "HEALTHY": 0,
                 "CLIP_SATURATED": 1,
@@ -2062,6 +2084,7 @@ class FrontierRLRunner:
                     group_samples.append(sample)
                     group_rewards.append(reward)
                     round_rewards.append(reward)
+                    round_domain_rewards.setdefault(task.domain, []).append(reward)
                     round_crit.append(crit_rate)
                     round_grp.append(grp_rate)
                     round_all_pass.append(1.0 if all_ok else 0.0)
@@ -2352,6 +2375,27 @@ class FrontierRLRunner:
             round_kl_k3 = sum(kl_k3s) / len(kl_k3s) if kl_k3s else 0.0
             if kl_controller is not None:
                 kl_controller.update(round_kl_k3)
+            round_mix_weights: dict[str, float] = {}
+            if domain_mix_controller is not None:
+                dom_means = {
+                    dom: sum(vals) / float(len(vals))
+                    for dom, vals in round_domain_rewards.items()
+                    if vals
+                }
+                updated_mix = domain_mix_controller.update(dom_means)
+                round_mix_weights = {
+                    dom: round(val, 6) for dom, val in updated_mix.items()
+                }
+            round_promo_verdict = "HOLD"
+            if promotion_baseline_scores is not None and round_rewards:
+                from stateset_agents.training.arena_promotion import (
+                    evaluate_promotion_gate,
+                )
+
+                promo_res = evaluate_promotion_gate(
+                    round_rewards, promotion_baseline_scores
+                )
+                round_promo_verdict = str(promo_res["verdict"])
             round_ckpt_path: str | None = None
             synced_adapter_name: str | None = None
             summary = FrontierRLRoundSummary(
@@ -2447,6 +2491,8 @@ class FrontierRLRunner:
                     if kl_controller is not None
                     else round(float(self.config.kl_coef), 6)
                 ),
+                promotion_verdict=round_promo_verdict,
+                domain_mix_weights=round_mix_weights,
             )
             round_summaries.append(summary)
 

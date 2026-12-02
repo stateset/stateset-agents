@@ -749,6 +749,20 @@ export function initAutopilotAndMcpPanel({
         `ECE=${Number(rt.calibrated_ece ?? 0).toFixed(3)}`;
       bodyEl.appendChild(rtCard);
     }
+
+    if (sc.arena_promotion_proof) {
+      const ap = sc.arena_promotion_proof;
+      const apCard = document.createElement('div');
+      apCard.style.cssText =
+        'padding:5px 6px;border-radius:5px;background:rgba(236,72,153,0.16);margin-top:4px;font-size:10px;';
+      apCard.className = 'mono';
+      const apBadge = ap.proof_passed ? '🏆 ARENA+GATE PASS' : '⚠️ ARENA+GATE CHECK';
+      apCard.textContent =
+        `${apBadge} · Elo ${ap.arena_champion_id ?? '-'}=${Number(ap.arena_champion_elo ?? 1500).toFixed(0)} · ` +
+        `gate=${ap.winning_verdict ?? '-'} vs ${ap.regressing_verdict ?? '-'} · ` +
+        `mix=${ap.domain_mix_top_domain ?? '-'} (${Number(ap.domain_mix_top_weight ?? 0).toFixed(2)})`;
+      bodyEl.appendChild(apCard);
+    }
   };
 
   const loadRlBenchmark = async () => {

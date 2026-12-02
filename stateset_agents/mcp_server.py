@@ -1705,6 +1705,7 @@ def studio_rl_benchmark(
     include_dynamic_replay_proof: bool = True,
     include_constrained_pareto_proof: bool = True,
     include_risk_tts_proof: bool = True,
+    include_arena_promotion_proof: bool = True,
 ) -> dict[str, Any]:
     """Run a controlled multi-algorithm RL benchmark scorecard (dr_cispo vs gspo vs dapo vs grpo)."""
     rt = None
@@ -1739,6 +1740,7 @@ def studio_rl_benchmark(
             include_dynamic_replay_proof=bool(include_dynamic_replay_proof),
             include_constrained_pareto_proof=bool(include_constrained_pareto_proof),
             include_risk_tts_proof=bool(include_risk_tts_proof),
+            include_arena_promotion_proof=bool(include_arena_promotion_proof),
         )
         scorecard = run_rl_benchmark(cfg)
         payload = scorecard.to_dict()
@@ -2139,6 +2141,78 @@ def studio_test_time_scaling(
         return _studio_err(exc, rt)
 
 
+def studio_arena_ratings(
+    model_ids: list[str],
+    matches: list[dict[str, Any]],
+    init_elo: float = 1500.0,
+    max_iters: int = 200,
+    prior: float = 1e-3,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Compute Bradley-Terry Elo arena ratings & 95% Fisher CIs via Rust v0.9.0."""
+    rt = None
+    try:
+        from stateset_agents.training.arena_promotion import compute_arena_ratings
+
+        rt = _get_mcp_studio_runtime(workspace)
+        if not isinstance(model_ids, list) or not isinstance(matches, list):
+            raise ValueError("model_ids (list) and matches (list) are required")
+        return compute_arena_ratings(
+            [str(m) for m in model_ids],
+            matches,
+            init_elo=float(init_elo),
+            max_iters=int(max_iters),
+            prior=float(prior),
+        )
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
+def studio_promotion_gate(
+    candidate_scores: list[float],
+    baseline_scores: list[float],
+    num_resamples: int = 2000,
+    alpha: float = 0.05,
+    min_lift: float = 0.0,
+    max_regression_rate: float = 0.10,
+    severe_regression_threshold: float = 0.15,
+    seed: int = 42,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Run deterministic SplitMix64 paired bootstrap promotion gate via Rust v0.9.0."""
+    rt = None
+    try:
+        from stateset_agents.training.arena_promotion import (
+            PromotionGateConfig,
+            evaluate_promotion_gate,
+        )
+
+        rt = _get_mcp_studio_runtime(workspace)
+        if (
+            not isinstance(candidate_scores, list)
+            or not isinstance(baseline_scores, list)
+            or not candidate_scores
+        ):
+            raise ValueError(
+                "candidate_scores and baseline_scores must be non-empty lists"
+            )
+        cfg = PromotionGateConfig(
+            num_resamples=int(num_resamples),
+            alpha=float(alpha),
+            min_lift=float(min_lift),
+            max_regression_rate=float(max_regression_rate),
+            severe_regression_threshold=float(severe_regression_threshold),
+            seed=int(seed),
+        )
+        return evaluate_promotion_gate(
+            [float(x) for x in candidate_scores],
+            [float(x) for x in baseline_scores],
+            config=cfg,
+        )
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
 # ---------------------------------------------------------------------------
 # Live MCP Resources (stateset://studio/*)
 # ---------------------------------------------------------------------------
@@ -2494,6 +2568,8 @@ def create_server(*, workspace: str | Path | None = None) -> Any:
     mcp.tool(annotations=ro)(studio_pareto_frontier)
     mcp.tool(annotations=ro)(studio_cvar_advantages)
     mcp.tool(annotations=ro)(studio_test_time_scaling)
+    mcp.tool(annotations=ro)(studio_arena_ratings)
+    mcp.tool(annotations=ro)(studio_promotion_gate)
 
     # Live MCP Resources (8)
     mcp.resource(

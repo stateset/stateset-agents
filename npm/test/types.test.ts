@@ -54,6 +54,7 @@ void client.studio.runRlBenchmark({
   include_turn_credit_ablation: true,
   include_constrained_pareto_proof: true,
   include_risk_tts_proof: true,
+  include_arena_promotion_proof: true,
 });
 void client.studio.auditTurnCredit({
   episodes: [
@@ -132,6 +133,15 @@ void client.studio.evaluateTestTimeScaling({
   verifier_labels: [[0.0, 0.0, 1.0, 1.0]],
   ns: [1, 2, 4],
   num_bins: 5,
+});
+void client.studio.computeArenaRatings({
+  model_ids: ["champ", "base"],
+  matches: [{ model_a: "champ", model_b: "base", winner: "a", weight: 12 }],
+});
+void client.studio.evaluatePromotionGate({
+  candidate_scores: [0.8, 0.82, 0.79, 0.81],
+  baseline_scores: [0.55, 0.58, 0.52, 0.56],
+  num_resamples: 500,
 });
 void client.mcp.listTools();
 void client.mcp.callTool("studio_list_models", {});

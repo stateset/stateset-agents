@@ -1552,6 +1552,131 @@ fn compute_test_time_scaling_metrics<'py>(
     Ok(out)
 }
 
+/// Compute Bradley-Terry MLE strengths, Elo ratings, and analytical Fisher 95% CIs.
+#[pyfunction]
+#[pyo3(signature = (win_matrix, tie_matrix=None, max_iters=200, tol=1e-9, init_elo=1500.0, prior=1e-3))]
+fn compute_bradley_terry_ratings<'py>(
+    py: Python<'py>,
+    win_matrix: PyReadonlyArray2<'py, f64>,
+    tie_matrix: Option<PyReadonlyArray2<'py, f64>>,
+    max_iters: usize,
+    tol: f64,
+    init_elo: f64,
+    prior: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let w_arr = win_matrix.as_array();
+    let (m, cols) = w_arr.dim();
+    if m != cols {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "win_matrix must be square [M, M]",
+        ));
+    }
+    let w_vec: Vec<f64> = if let Some(sl) = w_arr.as_slice() {
+        sl.to_vec()
+    } else {
+        w_arr.iter().copied().collect()
+    };
+    let t_vec: Vec<f64> = match tie_matrix {
+        Some(tm) => {
+            let ta = tm.as_array();
+            if ta.dim() != (m, m) {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "tie_matrix shape must match win_matrix [M, M]",
+                ));
+            }
+            if let Some(sl) = ta.as_slice() {
+                sl.to_vec()
+            } else {
+                ta.iter().copied().collect()
+            }
+        }
+        None => vec![],
+    };
+
+    let res = py.detach(|| {
+        advantage::compute_bradley_terry_ratings_internal(
+            &w_vec, &t_vec, m, max_iters, tol, init_elo, prior,
+        )
+    });
+
+    let pred_mat = Array2::from_shape_vec((m, m), res.predicted_win_matrix)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+
+    let out = PyDict::new(py);
+    out.set_item("strengths", res.strengths)?;
+    out.set_item("elo_ratings", res.elo_ratings)?;
+    out.set_item("elo_se", res.elo_se)?;
+    out.set_item("elo_ci_low", res.elo_ci_low)?;
+    out.set_item("elo_ci_high", res.elo_ci_high)?;
+    out.set_item("win_rates", res.win_rates)?;
+    out.set_item("total_matches", res.total_matches)?;
+    out.set_item("predicted_win_matrix", pred_mat.to_pyarray(py))?;
+    out.set_item("ranking_indices", res.ranking_indices)?;
+    out.set_item("champion_index", res.champion_index)?;
+    out.set_item("iterations", res.iterations)?;
+    out.set_item("converged", res.converged)?;
+    out.set_item("num_models", res.num_models)?;
+    Ok(out)
+}
+
+/// Compute exact deterministic SplitMix64 paired bootstrap promotion gate diagnostics.
+#[pyfunction]
+#[pyo3(signature = (candidate_scores, baseline_scores, num_resamples=2000, alpha=0.05, min_lift=0.0, max_regression_rate=0.10, severe_regression_threshold=0.15, seed=42))]
+#[allow(clippy::too_many_arguments)]
+fn compute_paired_bootstrap_promotion<'py>(
+    py: Python<'py>,
+    candidate_scores: PyReadonlyArray1<'py, f64>,
+    baseline_scores: PyReadonlyArray1<'py, f64>,
+    num_resamples: usize,
+    alpha: f64,
+    min_lift: f64,
+    max_regression_rate: f64,
+    severe_regression_threshold: f64,
+    seed: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let c_arr = candidate_scores.as_array();
+    let b_arr = baseline_scores.as_array();
+    let c_vec: Vec<f64> = if let Some(sl) = c_arr.as_slice() {
+        sl.to_vec()
+    } else {
+        c_arr.iter().copied().collect()
+    };
+    let b_vec: Vec<f64> = if let Some(sl) = b_arr.as_slice() {
+        sl.to_vec()
+    } else {
+        b_arr.iter().copied().collect()
+    };
+
+    let res = py.detach(|| {
+        advantage::compute_paired_bootstrap_promotion_internal(
+            &c_vec,
+            &b_vec,
+            num_resamples,
+            alpha,
+            min_lift,
+            max_regression_rate,
+            severe_regression_threshold,
+            seed,
+        )
+    });
+
+    let out = PyDict::new(py);
+    out.set_item("mean_lift", res.mean_lift)?;
+    out.set_item("std_lift", res.std_lift)?;
+    out.set_item("cohens_d", res.cohens_d)?;
+    out.set_item("ci_low", res.ci_low)?;
+    out.set_item("ci_high", res.ci_high)?;
+    out.set_item("p_value_greater", res.p_value_greater)?;
+    out.set_item("win_rate", res.win_rate)?;
+    out.set_item("tie_rate", res.tie_rate)?;
+    out.set_item("loss_rate", res.loss_rate)?;
+    out.set_item("severe_regression_rate", res.severe_regression_rate)?;
+    out.set_item("verdict", res.verdict)?;
+    out.set_item("num_samples", res.num_samples)?;
+    out.set_item("num_resamples", res.num_resamples)?;
+    Ok(out)
+}
+
 /// Python module definition
 #[pymodule]
 fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -1569,6 +1694,8 @@ fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_pareto_frontier_ranks, m)?)?;
     m.add_function(wrap_pyfunction!(compute_cvar_risk_advantages, m)?)?;
     m.add_function(wrap_pyfunction!(compute_test_time_scaling_metrics, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_bradley_terry_ratings, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_paired_bootstrap_promotion, m)?)?;
     m.add_function(wrap_pyfunction!(compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(batch_compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(normalize_rewards, m)?)?;

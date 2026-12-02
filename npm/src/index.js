@@ -525,6 +525,22 @@ export class WeightStudioClient {
       ...options,
     });
   }
+
+  computeArenaRatings(body, options) {
+    return this._client.request("/api/weight-studio/rl/arena-ratings", {
+      method: "POST",
+      body,
+      ...options,
+    });
+  }
+
+  evaluatePromotionGate(body, options) {
+    return this._client.request("/api/weight-studio/rl/promotion-gate", {
+      method: "POST",
+      body,
+      ...options,
+    });
+  }
 }
 
 /** Typed JSON-RPC 2.0 client for the Streamable HTTP MCP endpoint. */

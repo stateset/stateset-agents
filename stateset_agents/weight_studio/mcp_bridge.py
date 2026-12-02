@@ -583,7 +583,7 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "studio_rust_bench",
-        "Benchmark native Rust stateset_rl_core v0.8.0 kernels (18 Rayon-parallel kernels including CVaR tail-risk advantages, Best-of-N test-time scaling + calibration, Primal-Dual Lagrangian, Pareto Frontier, DAPO overlong/entropy, SDPO/TreeRPO/pass@k, GiGPO, OPD, and Dr. GRPO/CISPO) against bit-exact NumPy fallbacks.",
+        "Benchmark native Rust stateset_rl_core v0.9.0 kernels (20 Rayon-parallel kernels including Bradley-Terry Elo arena, SplitMix64 paired bootstrap promotion gate, CVaR tail-risk advantages, Best-of-N test-time scaling + calibration, Primal-Dual Lagrangian, Pareto Frontier, DAPO overlong/entropy, SDPO/TreeRPO/pass@k, GiGPO, OPD, and Dr. GRPO/CISPO) against bit-exact NumPy fallbacks.",
         {
             "repeats": {"type": "integer", "default": 2},
         },
@@ -609,7 +609,7 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "studio_rl_benchmark",
-        "Run a controlled 9-section multi-algorithm RL benchmark scorecard comparing dr_cispo, gspo, dapo, grpo, cispo, and dr_grpo from identical initial weights on compiled verifiable sandboxes with Rust v0.8.0 kernels, poisoned stale-batch stress testing, GiGPO credit, OPD, Zero-Teacher SDPO + TreeRPO, DAPO Replay + Entropy Watchdog, Primal-Dual Lagrangian + Pareto + Goodhart drift, and CVaR tail-safe RL + Best-of-N test-time scaling proofs.",
+        "Run a controlled 10-section multi-algorithm RL benchmark scorecard comparing dr_cispo, gspo, dapo, grpo, cispo, and dr_grpo from identical initial weights on compiled verifiable sandboxes with Rust v0.9.0 20-kernel suite, poisoned stale-batch stress testing, GiGPO credit, OPD, Zero-Teacher SDPO + TreeRPO, DAPO Replay + Entropy Watchdog, Primal-Dual Lagrangian + Pareto + Goodhart drift, CVaR + Best-of-N scaling, and Bradley-Terry Elo + Paired Bootstrap promotion proofs.",
         {
             "objectives": {"type": "array", "items": {"type": "string"}},
             "rounds": {"type": "integer", "default": 2},
@@ -624,6 +624,7 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
             "include_dynamic_replay_proof": {"type": "boolean", "default": True},
             "include_constrained_pareto_proof": {"type": "boolean", "default": True},
             "include_risk_tts_proof": {"type": "boolean", "default": True},
+            "include_arena_promotion_proof": {"type": "boolean", "default": True},
         },
         [],
         read_only=True,
@@ -820,6 +821,35 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
             "num_bins": {"type": "integer", "default": 10},
         },
         ["candidate_scores", "verifier_labels"],
+        read_only=True,
+    ),
+    _tool_spec(
+        "studio_arena_ratings",
+        "Compute Bradley-Terry MM MLE Elo arena ratings with analytical 95% Fisher confidence intervals over pairwise matches via Rust v0.9.0.",
+        {
+            "model_ids": {"type": "array", "items": {"type": "string"}},
+            "matches": {"type": "array", "items": {"type": "object"}},
+            "init_elo": {"type": "number", "default": 1500.0},
+            "max_iters": {"type": "integer", "default": 200},
+            "prior": {"type": "number", "default": 0.001},
+        },
+        ["model_ids", "matches"],
+        read_only=True,
+    ),
+    _tool_spec(
+        "studio_promotion_gate",
+        "Run deterministic SplitMix64 paired nonparametric bootstrap promotion gating (95% CI, p-value, Cohen's d, severe regression rate -> PROMOTE/HOLD/ROLLBACK) via Rust v0.9.0.",
+        {
+            "candidate_scores": {"type": "array", "items": {"type": "number"}},
+            "baseline_scores": {"type": "array", "items": {"type": "number"}},
+            "num_resamples": {"type": "integer", "default": 2000},
+            "alpha": {"type": "number", "default": 0.05},
+            "min_lift": {"type": "number", "default": 0.0},
+            "max_regression_rate": {"type": "number", "default": 0.1},
+            "severe_regression_threshold": {"type": "number", "default": 0.15},
+            "seed": {"type": "integer", "default": 42},
+        },
+        ["candidate_scores", "baseline_scores"],
         read_only=True,
     ),
 ]
@@ -1952,6 +1982,9 @@ def _dispatch_studio_tool(
                 args.get("include_constrained_pareto_proof", True)
             ),
             include_risk_tts_proof=bool(args.get("include_risk_tts_proof", True)),
+            include_arena_promotion_proof=bool(
+                args.get("include_arena_promotion_proof", True)
+            ),
         )
         scorecard = run_rl_benchmark(bench_cfg)
         payload = scorecard.to_dict()
@@ -2328,6 +2361,67 @@ def _dispatch_studio_tool(
             False,
             "forward",
             f"Best-of-N Scaling: Pass@1={tts_payload['mean_pass_at_1']:.3f} → BoN={top_bon:.3f} (ECE={tts_payload['ece']:.3f})",
+        )
+
+    if name == "studio_arena_ratings":
+        from ..training.arena_promotion import compute_arena_ratings
+
+        arena_models_in = args.get("model_ids")
+        arena_matches_in = args.get("matches")
+        if not isinstance(arena_models_in, list) or not isinstance(
+            arena_matches_in, list
+        ):
+            raise ValueError("model_ids (list) and matches (list) are required")
+        arena_payload = compute_arena_ratings(
+            [str(m) for m in arena_models_in],
+            arena_matches_in,
+            init_elo=float(args.get("init_elo", 1500.0)),
+            max_iters=int(args.get("max_iters", 200)),
+            prior=float(args.get("prior", 1e-3)),
+        )
+        return (
+            arena_payload,
+            False,
+            "forward",
+            f"Bradley-Terry Arena: {arena_payload['num_models']} models (champ={arena_payload['champion_id']})",
+        )
+
+    if name == "studio_promotion_gate":
+        from ..training.arena_promotion import (
+            PromotionGateConfig,
+            evaluate_promotion_gate,
+        )
+
+        promo_cand = args.get("candidate_scores")
+        promo_base = args.get("baseline_scores")
+        if (
+            not isinstance(promo_cand, list)
+            or not isinstance(promo_base, list)
+            or not promo_cand
+        ):
+            raise ValueError(
+                "candidate_scores and baseline_scores must be non-empty lists"
+            )
+        promo_cfg = PromotionGateConfig(
+            num_resamples=int(args.get("num_resamples", 2000)),
+            alpha=float(args.get("alpha", 0.05)),
+            min_lift=float(args.get("min_lift", 0.0)),
+            max_regression_rate=float(args.get("max_regression_rate", 0.10)),
+            severe_regression_threshold=float(
+                args.get("severe_regression_threshold", 0.15)
+            ),
+            seed=int(args.get("seed", 42)),
+        )
+        promo_payload = evaluate_promotion_gate(
+            [float(x) for x in promo_cand],
+            [float(x) for x in promo_base],
+            config=promo_cfg,
+        )
+        return (
+            promo_payload,
+            False,
+            "forward",
+            f"Bootstrap Gate: {promo_payload['verdict']} (lift={promo_payload['mean_lift']:+.3f})",
         )
 
     raise KeyError(f"Unknown MCP tool: {name}")

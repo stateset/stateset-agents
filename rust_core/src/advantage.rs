@@ -2127,6 +2127,387 @@ pub fn compute_test_time_scaling_metrics_internal(
     }
 }
 
+/// Output of Bradley-Terry MM maximum-likelihood Elo arena rating with analytical Fisher CIs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BradleyTerryResult {
+    pub strengths: Vec<f64>,
+    pub elo_ratings: Vec<f64>,
+    pub elo_se: Vec<f64>,
+    pub elo_ci_low: Vec<f64>,
+    pub elo_ci_high: Vec<f64>,
+    pub win_rates: Vec<f64>,
+    pub total_matches: Vec<f64>,
+    pub predicted_win_matrix: Vec<f64>,
+    pub ranking_indices: Vec<usize>,
+    pub champion_index: usize,
+    pub iterations: usize,
+    pub converged: bool,
+    pub num_models: usize,
+}
+
+/// Compute Bradley-Terry MLE strengths and Elo ratings with analytical Fisher-information
+/// 95% confidence intervals via Hunter's (2004) Minorization-Maximization algorithm.
+pub fn compute_bradley_terry_ratings_internal(
+    win_matrix: &[f64],
+    tie_matrix: &[f64],
+    num_models: usize,
+    max_iters: usize,
+    tol: f64,
+    init_elo: f64,
+    prior: f64,
+) -> BradleyTerryResult {
+    if num_models == 0 {
+        return BradleyTerryResult {
+            strengths: vec![],
+            elo_ratings: vec![],
+            elo_se: vec![],
+            elo_ci_low: vec![],
+            elo_ci_high: vec![],
+            win_rates: vec![],
+            total_matches: vec![],
+            predicted_win_matrix: vec![],
+            ranking_indices: vec![],
+            champion_index: 0,
+            iterations: 0,
+            converged: true,
+            num_models: 0,
+        };
+    }
+    if num_models == 1 {
+        return BradleyTerryResult {
+            strengths: vec![1.0],
+            elo_ratings: vec![sanitize_f64(init_elo)],
+            elo_se: vec![0.0],
+            elo_ci_low: vec![sanitize_f64(init_elo)],
+            elo_ci_high: vec![sanitize_f64(init_elo)],
+            win_rates: vec![0.5],
+            total_matches: vec![0.0],
+            predicted_win_matrix: vec![0.5],
+            ranking_indices: vec![0],
+            champion_index: 0,
+            iterations: 0,
+            converged: true,
+            num_models: 1,
+        };
+    }
+
+    let m = num_models;
+    let iters = max_iters.clamp(1, 2_000);
+    let tol_v = sanitize_f64(tol).max(1e-15);
+    let base_elo = sanitize_f64(init_elo);
+    let pr = sanitize_f64(prior).max(0.0);
+    let has_ties = tie_matrix.len() >= m * m;
+
+    let mut eff_w = vec![0.0_f64; m * m];
+    let mut n_mat = vec![0.0_f64; m * m];
+    let mut w_sum = vec![0.0_f64; m];
+    let mut raw_w_sum = vec![0.0_f64; m];
+    let mut raw_n_sum = vec![0.0_f64; m];
+
+    for i in 0..m {
+        for j in 0..m {
+            if i == j {
+                continue;
+            }
+            let wij = sanitize_f64(*win_matrix.get(i * m + j).unwrap_or(&0.0)).max(0.0);
+            let wji = sanitize_f64(*win_matrix.get(j * m + i).unwrap_or(&0.0)).max(0.0);
+            let t_sym = if has_ties {
+                let tij = sanitize_f64(tie_matrix[i * m + j]).max(0.0);
+                let tji = sanitize_f64(tie_matrix[j * m + i]).max(0.0);
+                0.5 * (tij + tji)
+            } else {
+                0.0
+            };
+            let raw_w = wij + 0.5 * t_sym;
+            let raw_n = wij + wji + t_sym;
+            raw_w_sum[i] += raw_w;
+            raw_n_sum[i] += raw_n;
+
+            let ew = raw_w + pr;
+            let en = raw_n + 2.0 * pr;
+            eff_w[i * m + j] = ew;
+            n_mat[i * m + j] = en;
+            w_sum[i] += ew;
+        }
+    }
+
+    let mut p = vec![1.0_f64; m];
+    let mut p_next = vec![1.0_f64; m];
+    let mut converged = false;
+    let mut used_iters = 0usize;
+
+    for it in 0..iters {
+        let step_model = |i: usize| -> f64 {
+            let row_n = &n_mat[i * m..(i + 1) * m];
+            let pi = p[i];
+            let mut denom = 0.0_f64;
+            for j in 0..m {
+                if j == i {
+                    continue;
+                }
+                let nij = row_n[j];
+                if nij > 0.0 {
+                    denom += nij / (pi + p[j]);
+                }
+            }
+            if denom > 1e-18 {
+                (w_sum[i] / denom).max(1e-12)
+            } else {
+                1.0
+            }
+        };
+
+        if m >= 256 {
+            p_next
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(i, dst)| *dst = step_model(i));
+        } else {
+            for (i, dst) in p_next.iter_mut().enumerate() {
+                *dst = step_model(i);
+            }
+        }
+
+        let log_mean: f64 = p_next.iter().map(|v| v.ln()).sum::<f64>() / (m as f64);
+        let gm = log_mean.exp();
+        let mut max_diff = 0.0_f64;
+        for i in 0..m {
+            p_next[i] /= gm;
+            let d = (p_next[i] - p[i]).abs();
+            if d > max_diff {
+                max_diff = d;
+            }
+        }
+        std::mem::swap(&mut p, &mut p_next);
+        used_iters = it + 1;
+        if max_diff < tol_v {
+            converged = true;
+            break;
+        }
+    }
+
+    let elo_scale = 400.0_f64 / 10.0_f64.ln();
+    let z_95 = 1.959963984540054_f64;
+
+    let mut elo_ratings = Vec::with_capacity(m);
+    let mut elo_se = Vec::with_capacity(m);
+    let mut elo_ci_low = Vec::with_capacity(m);
+    let mut elo_ci_high = Vec::with_capacity(m);
+    let mut win_rates = Vec::with_capacity(m);
+
+    for i in 0..m {
+        let elo = base_elo + elo_scale * p[i].ln();
+        let mut fisher_ii = 0.0_f64;
+        for j in 0..m {
+            if j == i {
+                continue;
+            }
+            let nij = n_mat[i * m + j];
+            if nij > 0.0 {
+                let s = p[i] + p[j];
+                fisher_ii += nij * (p[i] * p[j]) / (s * s);
+            }
+        }
+        let se = elo_scale / fisher_ii.max(1e-12).sqrt();
+        elo_ratings.push(elo);
+        elo_se.push(se);
+        elo_ci_low.push(elo - z_95 * se);
+        elo_ci_high.push(elo + z_95 * se);
+        win_rates.push(if raw_n_sum[i] > 0.0 {
+            raw_w_sum[i] / raw_n_sum[i]
+        } else {
+            0.5
+        });
+    }
+
+    let mut predicted_win_matrix = vec![0.5_f64; m * m];
+    for i in 0..m {
+        for j in 0..m {
+            if i != j {
+                predicted_win_matrix[i * m + j] = p[i] / (p[i] + p[j]);
+            }
+        }
+    }
+
+    let mut ranking_indices: Vec<usize> = (0..m).collect();
+    ranking_indices.sort_by(|&a, &b| {
+        elo_ratings[b]
+            .partial_cmp(&elo_ratings[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.cmp(&b))
+    });
+    let champion_index = ranking_indices[0];
+
+    BradleyTerryResult {
+        strengths: p,
+        elo_ratings,
+        elo_se,
+        elo_ci_low,
+        elo_ci_high,
+        win_rates,
+        total_matches: raw_n_sum,
+        predicted_win_matrix,
+        ranking_indices,
+        champion_index,
+        iterations: used_iters,
+        converged,
+        num_models: m,
+    }
+}
+
+/// Output of deterministic Rayon-parallel paired nonparametric bootstrap promotion gate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PairedBootstrapPromotionResult {
+    pub mean_lift: f64,
+    pub std_lift: f64,
+    pub cohens_d: f64,
+    pub ci_low: f64,
+    pub ci_high: f64,
+    pub p_value_greater: f64,
+    pub win_rate: f64,
+    pub tie_rate: f64,
+    pub loss_rate: f64,
+    pub severe_regression_rate: f64,
+    pub verdict: String,
+    pub num_samples: usize,
+    pub num_resamples: usize,
+}
+
+/// Compute exact deterministic SplitMix64 paired bootstrap confidence intervals,
+/// one-sided p-value, Cohen's d, win/tie/loss, severe regression rate, and fail-closed
+/// ``PROMOTE`` / ``HOLD`` / ``ROLLBACK`` deployment verdict.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_paired_bootstrap_promotion_internal(
+    candidate_scores: &[f64],
+    baseline_scores: &[f64],
+    num_resamples: usize,
+    alpha: f64,
+    min_lift: f64,
+    max_regression_rate: f64,
+    severe_regression_threshold: f64,
+    seed: u64,
+) -> PairedBootstrapPromotionResult {
+    let n = candidate_scores.len().min(baseline_scores.len());
+    let b_cnt = num_resamples.clamp(1, 100_000);
+    if n == 0 {
+        return PairedBootstrapPromotionResult {
+            mean_lift: 0.0,
+            std_lift: 0.0,
+            cohens_d: 0.0,
+            ci_low: 0.0,
+            ci_high: 0.0,
+            p_value_greater: 1.0,
+            win_rate: 0.0,
+            tie_rate: 1.0,
+            loss_rate: 0.0,
+            severe_regression_rate: 0.0,
+            verdict: "HOLD".to_string(),
+            num_samples: 0,
+            num_resamples: b_cnt,
+        };
+    }
+
+    let a = sanitize_f64(alpha).clamp(1e-4, 0.5);
+    let ml = sanitize_f64(min_lift);
+    let max_reg = sanitize_f64(max_regression_rate).clamp(0.0, 1.0);
+    let sev_thresh = sanitize_f64(severe_regression_threshold).max(0.0);
+
+    let mut diffs = Vec::with_capacity(n);
+    let mut sum_d = 0.0_f64;
+    let mut wins = 0usize;
+    let mut losses = 0usize;
+    let mut sev_regs = 0usize;
+    for i in 0..n {
+        let d = sanitize_f64(candidate_scores[i]) - sanitize_f64(baseline_scores[i]);
+        diffs.push(d);
+        sum_d += d;
+        if d > 1e-12 {
+            wins += 1;
+        } else if d < -1e-12 {
+            losses += 1;
+        }
+        if d < -(sev_thresh + 1e-12) {
+            sev_regs += 1;
+        }
+    }
+
+    let n_f = n as f64;
+    let mean_lift = sum_d / n_f;
+    let var = diffs
+        .iter()
+        .map(|&d| {
+            let e = d - mean_lift;
+            e * e
+        })
+        .sum::<f64>()
+        / n_f;
+    let std_lift = var.sqrt();
+    let cohens_d = if std_lift > 1e-12 {
+        mean_lift / std_lift
+    } else {
+        0.0
+    };
+    let win_rate = (wins as f64) / n_f;
+    let loss_rate = (losses as f64) / n_f;
+    let tie_rate = ((n - wins - losses) as f64) / n_f;
+    let severe_regression_rate = (sev_regs as f64) / n_f;
+
+    let n_u64 = n as u64;
+    let eval_resample = |r: usize| -> f64 {
+        let mut s = seed ^ ((r as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut acc = 0.0_f64;
+        for _ in 0..n {
+            s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            let idx = (z % n_u64) as usize;
+            acc += diffs[idx];
+        }
+        acc / n_f
+    };
+
+    let mut boot_means: Vec<f64> = if b_cnt >= 256 {
+        (0..b_cnt).into_par_iter().map(eval_resample).collect()
+    } else {
+        (0..b_cnt).map(eval_resample).collect()
+    };
+
+    let le_cnt = boot_means.iter().filter(|&&m| m <= ml + 1e-15).count();
+    let p_value_greater = ((le_cnt + 1) as f64) / ((b_cnt + 1) as f64);
+
+    boot_means.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    let lo_idx = (((a * 0.5) * ((b_cnt - 1) as f64)).floor() as usize).min(b_cnt - 1);
+    let hi_idx = (((1.0 - a * 0.5) * ((b_cnt - 1) as f64)).ceil() as usize).min(b_cnt - 1);
+    let ci_low = boot_means[lo_idx];
+    let ci_high = boot_means[hi_idx];
+
+    let verdict = if severe_regression_rate > max_reg + 1e-12 || ci_high < 0.0 {
+        "ROLLBACK"
+    } else if ci_low > ml && mean_lift > ml {
+        "PROMOTE"
+    } else {
+        "HOLD"
+    };
+
+    PairedBootstrapPromotionResult {
+        mean_lift,
+        std_lift,
+        cohens_d,
+        ci_low,
+        ci_high,
+        p_value_greater,
+        win_rate,
+        tie_rate,
+        loss_rate,
+        severe_regression_rate,
+        verdict: verdict.to_string(),
+        num_samples: n,
+        num_resamples: b_cnt,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2604,5 +2985,43 @@ mod tests {
         assert!(res.reranker_lifts[2] > 0.49);
         assert!(res.brier_score < 0.05);
         assert!(res.aurc < 0.25);
+    }
+
+    #[test]
+    fn test_bradley_terry_ratings_recovers_skill_order_and_cis() {
+        // 3 models: 0 >> 1 >> 2
+        let wins = vec![
+            0.0, 16.0, 20.0, // model 0 beats 1 (16-4) and 2 (20-0)
+            4.0, 0.0, 15.0,  // model 1 beats 2 (15-5)
+            0.0, 5.0, 0.0,   // model 2
+        ];
+        let res = compute_bradley_terry_ratings_internal(&wins, &[], 3, 200, 1e-9, 1500.0, 1e-3);
+        assert!(res.converged);
+        assert_eq!(res.ranking_indices, vec![0, 1, 2]);
+        assert_eq!(res.champion_index, 0);
+        assert!(res.elo_ratings[0] > res.elo_ratings[1]);
+        assert!(res.elo_ratings[1] > res.elo_ratings[2]);
+        assert!(res.elo_ci_low[0] > res.elo_ci_high[2]);
+        assert!(res.predicted_win_matrix[1] > 0.70); // P(0 beats 1) ~ 0.80
+    }
+
+    #[test]
+    fn test_paired_bootstrap_promotion_promote_hold_and_rollback() {
+        let base = vec![0.50, 0.55, 0.48, 0.52, 0.50, 0.54, 0.49, 0.51];
+        let good = vec![0.75, 0.78, 0.72, 0.76, 0.74, 0.79, 0.73, 0.77];
+        let bad = vec![0.30, 0.35, 0.25, 0.32, 0.28, 0.34, 0.29, 0.31];
+
+        let p_res = compute_paired_bootstrap_promotion_internal(
+            &good, &base, 1000, 0.05, 0.02, 0.10, 0.15, 42,
+        );
+        assert_eq!(p_res.verdict, "PROMOTE");
+        assert!(p_res.ci_low > 0.20);
+        assert!(p_res.p_value_greater < 0.01);
+
+        let r_res = compute_paired_bootstrap_promotion_internal(
+            &bad, &base, 1000, 0.05, 0.0, 0.10, 0.15, 42,
+        );
+        assert_eq!(r_res.verdict, "ROLLBACK");
+        assert!(r_res.severe_regression_rate > 0.9);
     }
 }
