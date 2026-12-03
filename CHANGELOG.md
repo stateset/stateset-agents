@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-02 — Adaptive Reasoning-Budget Controller, Speculative Draft-Verify Rollout Gate & Rust Core v0.13.0 (28 Kernels)
+
 ### Added
 
 - **Adaptive Reasoning-Budget / Thinking-Token Controller & Speculative Draft-Verify Rollout Gate** (`stateset_agents/training/reasoning_and_speculative.py`, `stateset_agents/training/frontier_rl.py`, `stateset_agents/cli_frontier.py`):
