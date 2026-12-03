@@ -146,7 +146,7 @@ and retained evidence lives in the [proof ledger](docs/PROOFS.md).
   CoreWeave, and Nebius reports now carry the exact clean harness commit and
   framework version. Historical schema-v1 or unrelated fresh canaries cannot
   satisfy the A+ gate.
-- **Current Python release:** `stateset-agents==1.10.0`, published from the
+- **Current Python release:** `stateset-agents==1.11.0`, published from the
   annotated release tag with build attestation and an isolated wheel smoke test.
 - **Node client:** the typed, zero-runtime-dependency `@stateset/agents`
   package is tested and release-wired in [`npm/`](npm/). Its first registry
@@ -402,7 +402,11 @@ coverage, live hardware attempts, and successful inference by provider.
 
 ## What's new
 
-**v1.10.0 (latest release; publication triggered by tag):**
+**v1.11.0 (latest release; publication triggered by tag):**
+
+Adds zero-eager-torch disaggregated async policy-lag and sequence-KL exponential staleness decay with hard lag dropping, retained Kish ESS diagnostics, and fail-closed FRESH/STALE_WARN/SYNC_REQUIRED gating (apply_async_staleness_decay) plus Switch-Transformer/DeepSeek MoE expert router load-balancing auxiliary loss, normalized load entropy, exact Gini inequality, dead-expert detection, and BALANCED/IMBALANCED_WARN/EXPERT_COLLAPSE gating (assess_moe_router_health). Ships Rust Core stateset_rl_core v0.12.0 with 26 Rayon-parallel native kernels (compute_async_staleness_weights at 23.66x and compute_moe_router_health at 44.37x, 45/45 Cargo tests), a 13-section tamper-evident benchmark-rl scorecard (Section 12 proving staleness-weighted PyTorch updates and live 8-expert MoE router recovery from EXPERT_COLLAPSE with 6 dead experts to BALANCED with 0 dead experts), Weight Studio Live Cockpit v1.11 REST/card parity, 62 Stdio / 55 HTTP annotated MCP tools, @stateset/agents@1.11.0 SDK parity, and 434/434 strict mypy coverage.
+
+**v1.10.0:**
 
 Adds zero-eager-torch Process Reward Model (PRM) multi-step beam aggregation with online early-pruning compute savings (score_prm_beam: product, min, geomean, last, discounted) and FP8/MXFP4 rollout-vs-BF16 trainer log-probability mismatch calibration with Truncated Importance Sampling (TIS) weights, clipped Kish ESS, forward/reverse k3 KL asymmetry, and fail-closed ALIGNED/MISMATCH_WARN/FALLBACK_BF16_ROLLOUT gating (assess_rollout_mismatch). Ships Rust Core stateset_rl_core v0.11.0 with 24 Rayon-parallel native kernels (compute_prm_beam_scores at 101.65x and compute_rollout_mismatch_calibration at 23.78x, 43/43 Cargo tests), a 12-section tamper-evident benchmark-rl scorecard (Section 11 proving 50.0% PRM step compute savings and live TIS-weighted PyTorch updates), Weight Studio Live Cockpit v1.10 REST/card parity, 60 Stdio / 53 HTTP annotated MCP tools, @stateset/agents@1.10.0 SDK parity, and 433/433 strict mypy coverage.
 
@@ -1546,8 +1550,8 @@ asyncio.run(main())
 ### Core (lightweight, stub‑ready)
 
 ```bash
-pip install "stateset-agents==1.10.0" # current stable release
-pip install "stateset-agents @ git+https://github.com/stateset/stateset-agents.git@v1.10.0"
+pip install "stateset-agents==1.11.0" # current stable release
+pip install "stateset-agents @ git+https://github.com/stateset/stateset-agents.git@v1.11.0"
 ```
 
 That's enough for the [five-minute demo](#the-improvement-loop), the stub
@@ -2398,7 +2402,7 @@ For complex runs prefer the Python API and the examples folder.
 - [`docs/COOKBOOK.md`](docs/COOKBOOK.md) — copy-paste recipes for 8 common workflows (look up what you need).
 - [`notebooks/README.md`](notebooks/README.md) — a map of the **ten bundled Colab notebooks**: which to open when.
 - [`benchmark_results/whitepaper_v1/`](benchmark_results/whitepaper_v1/) — first-party result artifacts including the §11.7 canonical positive result.
-- [`CHANGELOG.md`](CHANGELOG.md) — what changed in each release (latest release `v1.10.0`).
+- [`CHANGELOG.md`](CHANGELOG.md) — what changed in each release (latest release `v1.11.0`).
 - [`docs/RELEASE_EVIDENCE.md`](docs/RELEASE_EVIDENCE.md) — exact test,
   provider, GPU, cleanup, and publication claims for the current release.
 

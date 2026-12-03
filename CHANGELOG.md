@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-02 — Disaggregated Async Policy-Lag Staleness Decay, MoE Router Collapse Guard & Rust Core v0.12.0 (26 Kernels)
+
 ### Added
 
 - **Disaggregated Async Policy-Lag Staleness Decay & MoE Expert Router Load-Balancing Collapse Guard** (`stateset_agents/training/async_and_moe.py`, `stateset_agents/training/frontier_rl.py`, `stateset_agents/cli_frontier.py`):
