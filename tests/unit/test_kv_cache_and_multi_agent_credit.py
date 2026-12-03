@@ -291,7 +291,7 @@ def test_weight_studio_rest_and_mcp_kv_schedule_and_multi_agent_credit(
     )
     from stateset_agents.weight_studio.router import create_studio_app
 
-    assert len(STUDIO_MCP_TOOLS) == 61
+    assert len(STUDIO_MCP_TOOLS) == 63
     assert is_tool_read_only("studio_kv_cache_schedule") is True
     assert is_tool_read_only("studio_multi_agent_credit") is True
 

@@ -845,6 +845,19 @@ export function initAutopilotAndMcpPanel({
         `LoRA ${cl.lora_healthy_verdict ?? '-'}→${cl.lora_forgetting_verdict ?? '-'} (lr=${Number(cl.lora_recommended_lr_scale ?? 1).toFixed(2)}x)`;
       bodyEl.appendChild(clCard);
     }
+
+    if (sc.reward_hacking_sla_proof) {
+      const rh = sc.reward_hacking_sla_proof;
+      const rhCard = document.createElement('div');
+      rhCard.style.cssText =
+        'padding:5px 6px;border-radius:5px;background:rgba(244,63,94,0.16);margin-top:4px;font-size:10px;';
+      rhCard.className = 'mono';
+      const rhBadge = rh.proof_passed ? '🛡️ HACK+SLA PASS' : '⚠️ HACK+SLA CHECK';
+      rhCard.textContent =
+        `${rhBadge} · reward ${rh.clean_verdict ?? '-'} vs ${rh.hijacked_verdict ?? '-'} (scale=${Number(rh.hijacked_grad_scale ?? 0).toFixed(2)}x) · ` +
+        `SLA ${rh.sla_healthy_verdict ?? '-'}→${rh.sla_circuit_open_verdict ?? '-'} (open=${JSON.stringify(rh.sla_open_circuits ?? [])})`;
+      bodyEl.appendChild(rhCard);
+    }
   };
 
   const loadRlBenchmark = async () => {

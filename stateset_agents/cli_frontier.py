@@ -355,6 +355,19 @@ def frontier_rl(
         min=0.001,
         help="Optional max anchor-weighted LoRA forgetting drift threshold for spectral plasticity auditing.",
     ),
+    reward_hacking_max_length_corr: float | None = typer.Option(
+        None,
+        "--reward-hacking-max-length-corr",
+        min=0.05,
+        max=1.0,
+        help="Optional max Pearson/Spearman length-vs-reward correlation before flagging reward hacking.",
+    ),
+    tool_sla_p95_ms: float | None = typer.Option(
+        None,
+        "--tool-sla-p95-ms",
+        min=1.0,
+        help="Optional p95 latency SLA ceiling in milliseconds for MCP/sandbox tool circuit-breaker auditing.",
+    ),
 ) -> None:
     """Preview, export cluster launch bundles, or execute rank-64 Dr. GRPO + CISPO RL."""
     from stateset_agents.core.client_matter_sandbox import load_client_matter_tasks
@@ -484,6 +497,8 @@ def frontier_rl(
                 kv_bytes_per_token=kv_bytes_per_token,
                 context_budget_tokens=context_budget_tokens,
                 lora_max_forgetting_drift=lora_max_forgetting_drift,
+                reward_hacking_max_length_corr=reward_hacking_max_length_corr,
+                tool_sla_p95_ms=tool_sla_p95_ms,
             )
             typer.echo(json.dumps(result.to_dict(), indent=2))
             return
@@ -866,6 +881,11 @@ def benchmark_rl(
         "--context-lora-proof/--no-context-lora-proof",
         help="Include context-window compaction auditor and LoRA spectral plasticity / forgetting guard proof.",
     ),
+    reward_hacking_sla_proof: bool = typer.Option(
+        True,
+        "--reward-hacking-sla-proof/--no-reward-hacking-sla-proof",
+        help="Include verifier reward-hacking auditor and tool-call latency/cost SLA circuit-breaker proof.",
+    ),
 ) -> None:
     """Run a controlled multi-algorithm RL benchmark scorecard (dr_cispo vs gspo vs dapo vs grpo)."""
     from stateset_agents.evaluation.rl_benchmark import (
@@ -897,6 +917,7 @@ def benchmark_rl(
             include_reasoning_spec_proof=reasoning_spec_proof,
             include_kv_multi_agent_proof=kv_multi_agent_proof,
             include_context_lora_proof=context_lora_proof,
+            include_reward_hacking_sla_proof=reward_hacking_sla_proof,
         )
         scorecard = run_rl_benchmark(cfg, output_dir=output_dir)
         if as_markdown:

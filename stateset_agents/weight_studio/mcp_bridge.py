@@ -631,6 +631,7 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
             "include_reasoning_spec_proof": {"type": "boolean", "default": True},
             "include_kv_multi_agent_proof": {"type": "boolean", "default": True},
             "include_context_lora_proof": {"type": "boolean", "default": True},
+            "include_reward_hacking_sla_proof": {"type": "boolean", "default": True},
         },
         [],
         read_only=True,
@@ -1042,6 +1043,36 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
             "max_forgetting_drift": {"type": "number", "default": 0.20},
         },
         ["singular_values"],
+        read_only=True,
+    ),
+    _tool_spec(
+        "studio_reward_hacking_audit",
+        "Audit RL batch rewards for verbosity/length gaming (Pearson & Spearman correlation), proxy-vs-gold Goodhart divergence, and boilerplate repetition, returning fail-closed grad scaling and REWARD_CLEAN/HACKING_WARN/REWARD_HIJACKED verdict via Rust v0.16.0.",
+        {
+            "proxy_rewards": {"type": "array", "items": {"type": "number"}},
+            "response_lengths": {"type": "array", "items": {"type": "number"}},
+            "gold_rewards": {"type": "array", "items": {"type": "number"}},
+            "repetition_ratios": {"type": "array", "items": {"type": "number"}},
+            "max_length_corr": {"type": "number", "default": 0.45},
+            "max_goodhart_gap": {"type": "number", "default": 0.20},
+            "max_repetition_rate": {"type": "number", "default": 0.35},
+        },
+        ["proxy_rewards", "response_lengths"],
+        read_only=True,
+    ),
+    _tool_spec(
+        "studio_tool_sla_routing",
+        "Evaluate per-tool p95 latencies, error/timeout rates, reward-per-USD efficiency, circuit-breaker states (CLOSED/HALF_OPEN/OPEN), and SLA-aware routing weights returning SLA_HEALTHY/DEGRADE_TOOLS/CIRCUIT_OPEN verdict via Rust v0.16.0.",
+        {
+            "tool_latencies_ms": {"type": "array"},
+            "tool_success_flags": {"type": "array"},
+            "tool_costs_usd": {"type": "array", "items": {"type": "number"}},
+            "tool_reward_lifts": {"type": "array", "items": {"type": "number"}},
+            "sla_p95_ms": {"type": "number", "default": 1500.0},
+            "max_error_rate": {"type": "number", "default": 0.15},
+            "budget_usd_per_episode": {"type": "number", "default": 0.10},
+        },
+        ["tool_latencies_ms"],
         read_only=True,
     ),
 ]
@@ -2193,6 +2224,9 @@ def _dispatch_studio_tool(
             include_context_lora_proof=bool(
                 args.get("include_context_lora_proof", True)
             ),
+            include_reward_hacking_sla_proof=bool(
+                args.get("include_reward_hacking_sla_proof", True)
+            ),
         )
         scorecard = run_rl_benchmark(bench_cfg)
         payload = scorecard.to_dict()
@@ -3012,6 +3046,66 @@ def _dispatch_studio_tool(
             False,
             "forward",
             f"LoRA Plasticity ({lora_payload['num_layers']} layers): {lora_payload['verdict']} (drift={lora_payload['forgetting_risk_score']:.3f})",
+        )
+
+    if name == "studio_reward_hacking_audit":
+        from ..training.reward_hacking_and_tool_sla import audit_reward_hacking
+
+        p_in = args.get("proxy_rewards")
+        l_in = args.get("response_lengths")
+        if not isinstance(p_in, list) or not isinstance(l_in, list) or not p_in:
+            raise ValueError(
+                "proxy_rewards and response_lengths must be non-empty lists"
+            )
+        g_in = args.get("gold_rewards")
+        r_in = args.get("repetition_ratios")
+        rh_out = audit_reward_hacking(
+            [float(x) for x in p_in],
+            [float(x) for x in l_in],
+            gold_rewards=[float(x) for x in g_in] if isinstance(g_in, list) else None,
+            repetition_ratios=(
+                [float(x) for x in r_in] if isinstance(r_in, list) else None
+            ),
+            max_length_corr=float(args.get("max_length_corr", 0.45)),
+            max_goodhart_gap=float(args.get("max_goodhart_gap", 0.20)),
+            max_repetition_rate=float(args.get("max_repetition_rate", 0.35)),
+        )
+        rh_payload = rh_out.to_dict()
+        return (
+            rh_payload,
+            False,
+            "forward",
+            f"Reward Hacking Audit ({rh_payload['num_samples']} samples): {rh_payload['verdict']} (scale={rh_payload['recommended_grad_scale']:.2f}x)",
+        )
+
+    if name == "studio_tool_sla_routing":
+        from ..training.reward_hacking_and_tool_sla import route_tool_sla_budget
+
+        lat_in = args.get("tool_latencies_ms")
+        if not isinstance(lat_in, list) or not lat_in:
+            raise ValueError("tool_latencies_ms must be a non-empty 2D list")
+        succ_in = args.get("tool_success_flags")
+        cost_in = args.get("tool_costs_usd")
+        lift_in = args.get("tool_reward_lifts")
+        sla_out = route_tool_sla_budget(
+            lat_in,
+            tool_success_flags=succ_in if isinstance(succ_in, list) else None,
+            tool_costs_usd=(
+                [float(x) for x in cost_in] if isinstance(cost_in, list) else None
+            ),
+            tool_reward_lifts=(
+                [float(x) for x in lift_in] if isinstance(lift_in, list) else None
+            ),
+            sla_p95_ms=float(args.get("sla_p95_ms", 1500.0)),
+            max_error_rate=float(args.get("max_error_rate", 0.15)),
+            budget_usd_per_episode=float(args.get("budget_usd_per_episode", 0.10)),
+        )
+        sla_payload = sla_out.to_dict()
+        return (
+            sla_payload,
+            False,
+            "forward",
+            f"Tool SLA Routing ({sla_payload['num_tools']} tools): {sla_payload['verdict']} (open={sla_payload['open_circuit_indices']})",
         )
 
     raise KeyError(f"Unknown MCP tool: {name}")

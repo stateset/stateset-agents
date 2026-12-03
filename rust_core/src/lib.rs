@@ -2599,6 +2599,175 @@ fn compute_lora_plasticity_audit<'py>(
     Ok(out)
 }
 
+/// Audit RL batch for verbosity reward hacking, proxy-vs-gold Goodhart divergence,
+/// and repetition gaming before policy gradient updates.
+#[pyfunction]
+#[pyo3(signature = (proxy_rewards, response_lengths, gold_rewards=None, repetition_ratios=None, max_length_corr=0.45, max_goodhart_gap=0.20, max_repetition_rate=0.35))]
+#[allow(clippy::too_many_arguments)]
+fn compute_reward_hacking_audit<'py>(
+    py: Python<'py>,
+    proxy_rewards: PyReadonlyArray1<'py, f64>,
+    response_lengths: PyReadonlyArray1<'py, f64>,
+    gold_rewards: Option<PyReadonlyArray1<'py, f64>>,
+    repetition_ratios: Option<PyReadonlyArray1<'py, f64>>,
+    max_length_corr: f64,
+    max_goodhart_gap: f64,
+    max_repetition_rate: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let to_vec_f = |arr: ndarray::ArrayView1<'_, f64>| -> Vec<f64> {
+        if let Some(sl) = arr.as_slice() {
+            sl.to_vec()
+        } else {
+            arr.iter().copied().collect()
+        }
+    };
+    let p_vec = to_vec_f(proxy_rewards.as_array());
+    let l_vec = to_vec_f(response_lengths.as_array());
+    let g_vec = match gold_rewards {
+        Some(v) => to_vec_f(v.as_array()),
+        None => vec![],
+    };
+    let rep_vec = match repetition_ratios {
+        Some(v) => to_vec_f(v.as_array()),
+        None => vec![],
+    };
+
+    let res = py.detach(|| {
+        advantage::compute_reward_hacking_audit_internal(
+            &p_vec,
+            &l_vec,
+            &g_vec,
+            &rep_vec,
+            max_length_corr,
+            max_goodhart_gap,
+            max_repetition_rate,
+        )
+    });
+
+    let out = PyDict::new(py);
+    out.set_item(
+        "sample_hacking_scores",
+        Array1::from(res.sample_hacking_scores).to_pyarray(py),
+    )?;
+    out.set_item(
+        "goodhart_gaps",
+        Array1::from(res.goodhart_gaps).to_pyarray(py),
+    )?;
+    out.set_item("flagged_sample_indices", res.flagged_sample_indices)?;
+    out.set_item("pearson_length_corr", res.pearson_length_corr)?;
+    out.set_item("spearman_length_corr", res.spearman_length_corr)?;
+    out.set_item("mean_goodhart_gap", res.mean_goodhart_gap)?;
+    out.set_item("max_goodhart_gap_observed", res.max_goodhart_gap_observed)?;
+    out.set_item("proxy_gold_agreement", res.proxy_gold_agreement)?;
+    out.set_item("mean_repetition_ratio", res.mean_repetition_ratio)?;
+    out.set_item("flagged_fraction", res.flagged_fraction)?;
+    out.set_item("recommended_grad_scale", res.recommended_grad_scale)?;
+    out.set_item("verdict", res.verdict)?;
+    out.set_item("num_samples", res.num_samples)?;
+    Ok(out)
+}
+
+/// Evaluate per-tool p95 latencies, error rates, reward-per-USD efficiency,
+/// circuit-breaker states, and normalized traffic routing weights.
+#[pyfunction]
+#[pyo3(signature = (tool_latencies_ms, tool_success_flags=None, tool_costs_usd=None, tool_reward_lifts=None, sla_p95_ms=1500.0, max_error_rate=0.15, budget_usd_per_episode=0.10))]
+#[allow(clippy::too_many_arguments)]
+fn compute_tool_sla_routing<'py>(
+    py: Python<'py>,
+    tool_latencies_ms: PyReadonlyArray2<'py, f64>,
+    tool_success_flags: Option<PyReadonlyArray2<'py, f64>>,
+    tool_costs_usd: Option<PyReadonlyArray1<'py, f64>>,
+    tool_reward_lifts: Option<PyReadonlyArray1<'py, f64>>,
+    sla_p95_ms: f64,
+    max_error_rate: f64,
+    budget_usd_per_episode: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let to_vec_f = |arr: ndarray::ArrayView1<'_, f64>| -> Vec<f64> {
+        if let Some(sl) = arr.as_slice() {
+            sl.to_vec()
+        } else {
+            arr.iter().copied().collect()
+        }
+    };
+    let lat_arr = tool_latencies_ms.as_array();
+    let (num_tools, num_calls) = lat_arr.dim();
+    let lat_vec: Vec<f64> = if let Some(sl) = lat_arr.as_slice() {
+        sl.to_vec()
+    } else {
+        lat_arr.iter().copied().collect()
+    };
+    let succ_vec: Vec<f64> = match tool_success_flags {
+        Some(v) => {
+            let sa = v.as_array();
+            if sa.dim() != (num_tools, num_calls) {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "tool_success_flags shape must match tool_latencies_ms",
+                ));
+            }
+            if let Some(sl) = sa.as_slice() {
+                sl.to_vec()
+            } else {
+                sa.iter().copied().collect()
+            }
+        }
+        None => vec![],
+    };
+    let cost_vec = match tool_costs_usd {
+        Some(v) => to_vec_f(v.as_array()),
+        None => vec![],
+    };
+    let lift_vec = match tool_reward_lifts {
+        Some(v) => to_vec_f(v.as_array()),
+        None => vec![],
+    };
+
+    let res = py.detach(|| {
+        advantage::compute_tool_sla_routing_internal(
+            &lat_vec,
+            &succ_vec,
+            &cost_vec,
+            &lift_vec,
+            num_tools,
+            num_calls,
+            sla_p95_ms,
+            max_error_rate,
+            budget_usd_per_episode,
+        )
+    });
+
+    let out = PyDict::new(py);
+    out.set_item("tool_p95_ms", Array1::from(res.tool_p95_ms).to_pyarray(py))?;
+    out.set_item(
+        "tool_mean_ms",
+        Array1::from(res.tool_mean_ms).to_pyarray(py),
+    )?;
+    out.set_item(
+        "tool_error_rates",
+        Array1::from(res.tool_error_rates).to_pyarray(py),
+    )?;
+    out.set_item(
+        "reward_per_usd",
+        Array1::from(res.reward_per_usd).to_pyarray(py),
+    )?;
+    out.set_item("circuit_states", res.circuit_states)?;
+    out.set_item(
+        "routing_weights",
+        Array1::from(res.routing_weights).to_pyarray(py),
+    )?;
+    out.set_item("open_circuit_indices", res.open_circuit_indices)?;
+    out.set_item("degraded_tool_indices", res.degraded_tool_indices)?;
+    out.set_item("fleet_error_rate", res.fleet_error_rate)?;
+    out.set_item("fleet_p95_ms", res.fleet_p95_ms)?;
+    out.set_item(
+        "estimated_episode_cost_usd",
+        res.estimated_episode_cost_usd,
+    )?;
+    out.set_item("best_value_tool_index", res.best_value_tool_index)?;
+    out.set_item("verdict", res.verdict)?;
+    out.set_item("num_tools", res.num_tools)?;
+    Ok(out)
+}
+
 /// Python module definition
 #[pymodule]
 fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -2630,6 +2799,8 @@ fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_multi_agent_credit, m)?)?;
     m.add_function(wrap_pyfunction!(compute_context_compaction_plan, m)?)?;
     m.add_function(wrap_pyfunction!(compute_lora_plasticity_audit, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_reward_hacking_audit, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_tool_sla_routing, m)?)?;
     m.add_function(wrap_pyfunction!(compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(batch_compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(normalize_rewards, m)?)?;

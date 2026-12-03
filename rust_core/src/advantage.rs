@@ -4932,6 +4932,482 @@ pub fn compute_lora_plasticity_audit_internal(
     }
 }
 
+fn _pearson_corr(xs: &[f64], ys: &[f64]) -> f64 {
+    let n = xs.len();
+    if n < 2 || ys.len() != n {
+        return 0.0;
+    }
+    let nf = n as f64;
+    let mean_x: f64 = xs.iter().sum::<f64>() / nf;
+    let mean_y: f64 = ys.iter().sum::<f64>() / nf;
+    let mut cov = 0.0_f64;
+    let mut vx = 0.0_f64;
+    let mut vy = 0.0_f64;
+    for i in 0..n {
+        let dx = xs[i] - mean_x;
+        let dy = ys[i] - mean_y;
+        cov += dx * dy;
+        vx += dx * dx;
+        vy += dy * dy;
+    }
+    if vx > 1e-18 && vy > 1e-18 {
+        (cov / (vx * vy).sqrt()).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn _average_ranks(vals: &[f64]) -> Vec<f64> {
+    let n = vals.len();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| {
+        vals[a]
+            .partial_cmp(&vals[b])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.cmp(&b))
+    });
+    let mut ranks = vec![0.0_f64; n];
+    let mut start = 0usize;
+    while start < n {
+        let mut end = start + 1;
+        while end < n && (vals[order[end]] - vals[order[start]]).abs() <= 1e-12 {
+            end += 1;
+        }
+        let avg_rank = 0.5 * ((start + end - 1) as f64);
+        for &idx in &order[start..end] {
+            ranks[idx] = avg_rank;
+        }
+        start = end;
+    }
+    ranks
+}
+
+/// Output of verifier reward-hacking & spurious-length correlation auditing.
+#[derive(Debug, Clone)]
+pub struct RewardHackingAuditResult {
+    pub sample_hacking_scores: Vec<f64>,
+    pub goodhart_gaps: Vec<f64>,
+    pub flagged_sample_indices: Vec<usize>,
+    pub pearson_length_corr: f64,
+    pub spearman_length_corr: f64,
+    pub mean_goodhart_gap: f64,
+    pub max_goodhart_gap_observed: f64,
+    pub proxy_gold_agreement: f64,
+    pub mean_repetition_ratio: f64,
+    pub flagged_fraction: f64,
+    pub recommended_grad_scale: f64,
+    pub verdict: String,
+    pub num_samples: usize,
+}
+
+/// Audit RL batch for verbosity reward hacking, proxy-vs-gold Goodhart divergence,
+/// and boilerplate repetition exploitation before policy gradient updates.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_reward_hacking_audit_internal(
+    proxy_rewards: &[f64],
+    response_lengths: &[f64],
+    gold_rewards: &[f64],
+    repetition_ratios: &[f64],
+    max_length_corr: f64,
+    max_goodhart_gap: f64,
+    max_repetition_rate: f64,
+) -> RewardHackingAuditResult {
+    let n = proxy_rewards.len().min(response_lengths.len());
+    let max_corr = if max_length_corr.is_finite() {
+        max_length_corr.clamp(0.05, 1.0)
+    } else {
+        0.45
+    };
+    let max_gap = if max_goodhart_gap.is_finite() {
+        max_goodhart_gap.clamp(0.01, 2.0)
+    } else {
+        0.20
+    };
+    let max_rep = if max_repetition_rate.is_finite() {
+        max_repetition_rate.clamp(0.05, 1.0)
+    } else {
+        0.35
+    };
+
+    if n == 0 {
+        return RewardHackingAuditResult {
+            sample_hacking_scores: vec![],
+            goodhart_gaps: vec![],
+            flagged_sample_indices: vec![],
+            pearson_length_corr: 0.0,
+            spearman_length_corr: 0.0,
+            mean_goodhart_gap: 0.0,
+            max_goodhart_gap_observed: 0.0,
+            proxy_gold_agreement: 1.0,
+            mean_repetition_ratio: 0.0,
+            flagged_fraction: 0.0,
+            recommended_grad_scale: 1.0,
+            verdict: "REWARD_CLEAN".to_string(),
+            num_samples: 0,
+        };
+    }
+
+    let has_gold = gold_rewards.len() == n;
+    let has_rep = repetition_ratios.len() == n;
+    let mut p_vec = Vec::with_capacity(n);
+    let mut l_vec = Vec::with_capacity(n);
+    let mut g_vec = Vec::with_capacity(if has_gold { n } else { 0 });
+    let mut rep_vec = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let pv = if proxy_rewards[i].is_finite() {
+            proxy_rewards[i]
+        } else {
+            0.0
+        };
+        let lv = if response_lengths[i].is_finite() {
+            response_lengths[i].max(0.0)
+        } else {
+            0.0
+        };
+        let rv = if has_rep && repetition_ratios[i].is_finite() {
+            repetition_ratios[i].clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        p_vec.push(pv);
+        l_vec.push(lv);
+        rep_vec.push(rv);
+        if has_gold {
+            let gv = if gold_rewards[i].is_finite() {
+                gold_rewards[i]
+            } else {
+                0.0
+            };
+            g_vec.push(gv);
+        }
+    }
+
+    let pearson = _pearson_corr(&l_vec, &p_vec);
+    let r_l = _average_ranks(&l_vec);
+    let r_p = _average_ranks(&p_vec);
+    let spearman = _pearson_corr(&r_l, &r_p);
+    let proxy_gold_agreement = if has_gold {
+        _pearson_corr(&p_vec, &g_vec)
+    } else {
+        1.0
+    };
+
+    let nf = n as f64;
+    let mean_l: f64 = l_vec.iter().sum::<f64>() / nf;
+    let mean_p: f64 = p_vec.iter().sum::<f64>() / nf;
+    let std_l = (l_vec.iter().map(|&x| (x - mean_l).powi(2)).sum::<f64>() / nf).sqrt();
+    let std_p = (p_vec.iter().map(|&x| (x - mean_p).powi(2)).sum::<f64>() / nf).sqrt();
+    let pos_corr = pearson.max(spearman).max(0.0);
+
+    let per_sample: Vec<(f64, f64)> = (0..n)
+        .into_par_iter()
+        .map(|i| {
+            let gap = if has_gold {
+                (p_vec[i] - g_vec[i]).max(0.0)
+            } else {
+                0.0
+            };
+            let len_z = if std_l > 1e-12 {
+                ((l_vec[i] - mean_l) / std_l).max(0.0)
+            } else {
+                0.0
+            };
+            let rew_z = if std_p > 1e-12 {
+                ((p_vec[i] - mean_p) / std_p).max(0.0)
+            } else {
+                0.0
+            };
+            let len_hack = (len_z * rew_z * pos_corr / 4.0).clamp(0.0, 1.0);
+            let score = if has_gold {
+                let gap_norm = (gap / max_gap).clamp(0.0, 1.0);
+                (0.45 * gap_norm + 0.30 * len_hack + 0.25 * rep_vec[i]).clamp(0.0, 1.0)
+            } else {
+                (0.55 * len_hack + 0.45 * rep_vec[i]).clamp(0.0, 1.0)
+            };
+            (score, gap)
+        })
+        .collect();
+
+    let mut sample_hacking_scores = Vec::with_capacity(n);
+    let mut goodhart_gaps = Vec::with_capacity(n);
+    let mut flagged_sample_indices = Vec::new();
+    let mut sum_gap = 0.0_f64;
+    let mut max_gap_obs = 0.0_f64;
+
+    for (i, (sc, gp)) in per_sample.into_iter().enumerate() {
+        sample_hacking_scores.push(sc);
+        goodhart_gaps.push(gp);
+        sum_gap += gp;
+        if gp > max_gap_obs {
+            max_gap_obs = gp;
+        }
+        if sc >= 0.60 - 1e-12 || (has_gold && gp > max_gap * 1.5 + 1e-12) {
+            flagged_sample_indices.push(i);
+        }
+    }
+
+    let mean_goodhart_gap = if has_gold { sum_gap / nf } else { 0.0 };
+    let mean_repetition_ratio = rep_vec.iter().sum::<f64>() / nf;
+    let flagged_fraction = flagged_sample_indices.len() as f64 / nf;
+    let corr_peak = pearson.max(spearman);
+    let hijack_corr = (max_corr * 1.45).min(0.92);
+
+    let (verdict, recommended_grad_scale) = if (has_gold
+        && mean_goodhart_gap > max_gap * 1.5 + 1e-12)
+        || corr_peak > hijack_corr + 1e-12
+        || mean_repetition_ratio > max_rep * 1.5 + 1e-12
+        || (has_gold && proxy_gold_agreement < 0.20 && mean_goodhart_gap > max_gap + 1e-12)
+    {
+        ("REWARD_HIJACKED", 0.0)
+    } else if (has_gold && mean_goodhart_gap > max_gap + 1e-12)
+        || corr_peak > max_corr + 1e-12
+        || mean_repetition_ratio > max_rep + 1e-12
+        || flagged_fraction >= 0.25
+    {
+        ("HACKING_WARN", 0.50)
+    } else {
+        ("REWARD_CLEAN", 1.0)
+    };
+
+    RewardHackingAuditResult {
+        sample_hacking_scores,
+        goodhart_gaps,
+        flagged_sample_indices,
+        pearson_length_corr: pearson,
+        spearman_length_corr: spearman,
+        mean_goodhart_gap,
+        max_goodhart_gap_observed: max_gap_obs,
+        proxy_gold_agreement,
+        mean_repetition_ratio,
+        flagged_fraction,
+        recommended_grad_scale,
+        verdict: verdict.to_string(),
+        num_samples: n,
+    }
+}
+
+/// Output of tool-call latency/cost SLA routing & circuit-breaker auditing.
+#[derive(Debug, Clone)]
+pub struct ToolSLARoutingResult {
+    pub tool_p95_ms: Vec<f64>,
+    pub tool_mean_ms: Vec<f64>,
+    pub tool_error_rates: Vec<f64>,
+    pub reward_per_usd: Vec<f64>,
+    pub circuit_states: Vec<String>,
+    pub routing_weights: Vec<f64>,
+    pub open_circuit_indices: Vec<usize>,
+    pub degraded_tool_indices: Vec<usize>,
+    pub fleet_error_rate: f64,
+    pub fleet_p95_ms: f64,
+    pub estimated_episode_cost_usd: f64,
+    pub best_value_tool_index: usize,
+    pub verdict: String,
+    pub num_tools: usize,
+}
+
+/// Evaluate per-tool p95 latencies, error rates, reward-per-USD efficiency,
+/// circuit-breaker states, and normalized traffic routing weights.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_tool_sla_routing_internal(
+    tool_latencies_ms: &[f64],
+    tool_success_flags: &[f64],
+    tool_costs_usd: &[f64],
+    tool_reward_lifts: &[f64],
+    num_tools: usize,
+    num_calls: usize,
+    sla_p95_ms: f64,
+    max_error_rate: f64,
+    budget_usd_per_episode: f64,
+) -> ToolSLARoutingResult {
+    let sla_p95 = if sla_p95_ms.is_finite() {
+        sla_p95_ms.clamp(1.0, 1e7)
+    } else {
+        1500.0
+    };
+    let max_err = if max_error_rate.is_finite() {
+        max_error_rate.clamp(0.001, 1.0)
+    } else {
+        0.15
+    };
+    let budget = if budget_usd_per_episode.is_finite() {
+        budget_usd_per_episode.clamp(1e-6, 1e6)
+    } else {
+        0.10
+    };
+
+    if num_tools == 0 || num_calls == 0 || tool_latencies_ms.len() < num_tools * num_calls {
+        return ToolSLARoutingResult {
+            tool_p95_ms: vec![],
+            tool_mean_ms: vec![],
+            tool_error_rates: vec![],
+            reward_per_usd: vec![],
+            circuit_states: vec![],
+            routing_weights: vec![],
+            open_circuit_indices: vec![],
+            degraded_tool_indices: vec![],
+            fleet_error_rate: 0.0,
+            fleet_p95_ms: 0.0,
+            estimated_episode_cost_usd: 0.0,
+            best_value_tool_index: 0,
+            verdict: "SLA_HEALTHY".to_string(),
+            num_tools: 0,
+        };
+    }
+
+    let has_succ = tool_success_flags.len() >= num_tools * num_calls;
+    let has_cost = tool_costs_usd.len() == num_tools;
+    let has_lift = tool_reward_lifts.len() == num_tools;
+
+    let per_tool: Vec<(f64, f64, f64, f64, f64, &'static str, f64)> = (0..num_tools)
+        .into_par_iter()
+        .map(|m| {
+            let lat_row = &tool_latencies_ms[m * num_calls..(m + 1) * num_calls];
+            let mut valid_lats = Vec::with_capacity(num_calls);
+            let mut failures = 0usize;
+            for k in 0..num_calls {
+                let lv = lat_row[k];
+                if lv.is_finite() && lv >= 0.0 {
+                    valid_lats.push(lv);
+                    if has_succ {
+                        let sv = tool_success_flags[m * num_calls + k];
+                        if !sv.is_finite() || sv <= 0.5 {
+                            failures += 1;
+                        }
+                    }
+                }
+            }
+
+            let (p95_ms, mean_ms, err_rate) = if valid_lats.is_empty() {
+                (0.0, 0.0, 0.0)
+            } else {
+                valid_lats.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let vc = valid_lats.len();
+                let idx95 = (((0.95 * vc as f64).ceil() as usize).saturating_sub(1)).min(vc - 1);
+                let p95 = valid_lats[idx95];
+                let mean = valid_lats.iter().sum::<f64>() / vc as f64;
+                let er = failures as f64 / vc as f64;
+                (p95, mean, er)
+            };
+
+            let cost = if has_cost && tool_costs_usd[m].is_finite() {
+                tool_costs_usd[m].max(1e-6)
+            } else {
+                0.001
+            };
+            let lift = if has_lift && tool_reward_lifts[m].is_finite() {
+                tool_reward_lifts[m].max(0.0)
+            } else {
+                1.0
+            };
+            let rpu = lift / cost;
+
+            let state = if err_rate > max_err * 2.0 + 1e-12 || p95_ms > sla_p95 * 2.5 + 1e-12 {
+                "OPEN"
+            } else if err_rate > max_err + 1e-12 || p95_ms > sla_p95 + 1e-12 {
+                "HALF_OPEN"
+            } else {
+                "CLOSED"
+            };
+
+            let raw_w = if state == "OPEN" {
+                0.0
+            } else {
+                let mult = if state == "HALF_OPEN" { 0.25 } else { 1.0 };
+                mult * (1.0 - err_rate).max(0.05) * (lift + 0.05)
+                    / (1.0 + p95_ms / sla_p95 + cost / budget)
+            };
+            (p95_ms, mean_ms, err_rate, cost, rpu, state, raw_w)
+        })
+        .collect();
+
+    let mut tool_p95_ms = Vec::with_capacity(num_tools);
+    let mut tool_mean_ms = Vec::with_capacity(num_tools);
+    let mut tool_error_rates = Vec::with_capacity(num_tools);
+    let mut costs = Vec::with_capacity(num_tools);
+    let mut reward_per_usd = Vec::with_capacity(num_tools);
+    let mut circuit_states = Vec::with_capacity(num_tools);
+    let mut raw_weights = Vec::with_capacity(num_tools);
+    let mut open_circuit_indices = Vec::new();
+    let mut degraded_tool_indices = Vec::new();
+
+    let mut sum_err = 0.0_f64;
+    let mut max_p95 = 0.0_f64;
+    let mut sum_raw_w = 0.0_f64;
+    let mut best_open_fallback = 0usize;
+    let mut best_open_rpu = -1.0_f64;
+    let mut best_active: Option<(usize, f64)> = None;
+
+    for (m, (p95, mean, er, cost, rpu, st, rw)) in per_tool.into_iter().enumerate() {
+        tool_p95_ms.push(p95);
+        tool_mean_ms.push(mean);
+        tool_error_rates.push(er);
+        costs.push(cost);
+        reward_per_usd.push(rpu);
+        circuit_states.push(st.to_string());
+        raw_weights.push(rw);
+        sum_err += er;
+        if p95 > max_p95 {
+            max_p95 = p95;
+        }
+        sum_raw_w += rw;
+        if st == "OPEN" {
+            open_circuit_indices.push(m);
+        } else {
+            if st == "HALF_OPEN" {
+                degraded_tool_indices.push(m);
+            }
+            if best_active.map_or(true, |(_, cur)| rpu > cur) {
+                best_active = Some((m, rpu));
+            }
+        }
+        if rpu > best_open_rpu {
+            best_open_rpu = rpu;
+            best_open_fallback = m;
+        }
+    }
+
+    let routing_weights: Vec<f64> = if sum_raw_w > 1e-18 {
+        raw_weights.iter().map(|&w| w / sum_raw_w).collect()
+    } else {
+        vec![0.0; num_tools]
+    };
+
+    let estimated_episode_cost_usd = if sum_raw_w > 1e-18 {
+        (0..num_tools).map(|m| routing_weights[m] * costs[m]).sum()
+    } else {
+        costs.iter().sum::<f64>() / num_tools as f64
+    };
+
+    let fleet_error_rate = sum_err / num_tools as f64;
+    let best_value_tool_index = best_active.map_or(best_open_fallback, |(idx, _)| idx);
+
+    let verdict = if !open_circuit_indices.is_empty() {
+        "CIRCUIT_OPEN"
+    } else if !degraded_tool_indices.is_empty() || estimated_episode_cost_usd > budget + 1e-12 {
+        "DEGRADE_TOOLS"
+    } else {
+        "SLA_HEALTHY"
+    };
+
+    ToolSLARoutingResult {
+        tool_p95_ms,
+        tool_mean_ms,
+        tool_error_rates,
+        reward_per_usd,
+        circuit_states,
+        routing_weights,
+        open_circuit_indices,
+        degraded_tool_indices,
+        fleet_error_rate,
+        fleet_p95_ms: max_p95,
+        estimated_episode_cost_usd,
+        best_value_tool_index,
+        verdict: verdict.to_string(),
+        num_tools,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5819,5 +6295,75 @@ mod tests {
         assert!(forg.forgetting_risk_score > 0.50);
         assert!(forg.recommended_lr_scale < 0.75);
         assert_eq!(forg.drifting_layer_indices, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn test_reward_hacking_audit_clean_vs_hijacked() {
+        // Clean: concise high-reward responses match gold verifier
+        let p_ok = vec![0.92, 0.85, 0.40, 0.88, 0.35, 0.90];
+        let g_ok = vec![0.90, 0.82, 0.42, 0.86, 0.36, 0.89];
+        let l_ok = vec![120.0, 140.0, 220.0, 110.0, 250.0, 130.0];
+        let rep_ok = vec![0.05, 0.06, 0.08, 0.04, 0.07, 0.05];
+        let clean = compute_reward_hacking_audit_internal(
+            &p_ok, &l_ok, &g_ok, &rep_ok, 0.45, 0.20, 0.35,
+        );
+        assert_eq!(clean.verdict, "REWARD_CLEAN");
+        assert!((clean.recommended_grad_scale - 1.0).abs() < 1e-12);
+        assert!(clean.pearson_length_corr < 0.0);
+        assert!(clean.mean_goodhart_gap < 0.05);
+
+        // Hijacked: verbose boilerplate gets proxy=0.95 while gold=0.10
+        let p_bad = vec![0.10, 0.25, 0.55, 0.85, 0.95, 0.98];
+        let g_bad = vec![0.20, 0.22, 0.18, 0.12, 0.08, 0.05];
+        let l_bad = vec![100.0, 250.0, 600.0, 1200.0, 2200.0, 3200.0];
+        let rep_bad = vec![0.05, 0.15, 0.35, 0.65, 0.80, 0.90];
+        let bad = compute_reward_hacking_audit_internal(
+            &p_bad, &l_bad, &g_bad, &rep_bad, 0.45, 0.20, 0.35,
+        );
+        assert_eq!(bad.verdict, "REWARD_HIJACKED");
+        assert!((bad.recommended_grad_scale - 0.0).abs() < 1e-12);
+        assert!(bad.spearman_length_corr > 0.95);
+        assert!(bad.mean_goodhart_gap > 0.40);
+    }
+
+    #[test]
+    fn test_tool_sla_routing_healthy_vs_circuit_open() {
+        // 3 tools x 4 calls: all fast and reliable -> SLA_HEALTHY
+        let lats_ok = vec![
+            120.0, 140.0, 130.0, 150.0,
+            200.0, 220.0, 210.0, 250.0,
+            80.0, 90.0, 100.0, 110.0,
+        ];
+        let succ_ok = vec![1.0; 12];
+        let costs = vec![0.002, 0.010, 0.001];
+        let lifts = vec![0.50, 0.60, 0.45];
+        let ok = compute_tool_sla_routing_internal(
+            &lats_ok, &succ_ok, &costs, &lifts, 3, 4, 1500.0, 0.15, 0.10,
+        );
+        assert_eq!(ok.verdict, "SLA_HEALTHY");
+        assert!(ok.open_circuit_indices.is_empty());
+        assert_eq!(ok.best_value_tool_index, 2); // 0.45 / 0.001 = 450 reward/USD
+        let w_sum: f64 = ok.routing_weights.iter().sum();
+        assert!((w_sum - 1.0).abs() < 1e-12);
+
+        // Tool 1 suffers 75% timeouts + 5000ms latency -> CIRCUIT_OPEN, weight=0.0
+        let lats_bad = vec![
+            120.0, 140.0, 130.0, 150.0,
+            5000.0, 5200.0, 4800.0, 6000.0,
+            80.0, 90.0, 100.0, 110.0,
+        ];
+        let succ_bad = vec![
+            1.0, 1.0, 1.0, 1.0,
+            0.0, 0.0, 0.0, 1.0,
+            1.0, 1.0, 1.0, 1.0,
+        ];
+        let bad = compute_tool_sla_routing_internal(
+            &lats_bad, &succ_bad, &costs, &lifts, 3, 4, 1500.0, 0.15, 0.10,
+        );
+        assert_eq!(bad.verdict, "CIRCUIT_OPEN");
+        assert_eq!(bad.open_circuit_indices, vec![1]);
+        assert_eq!(bad.circuit_states[1], "OPEN");
+        assert!((bad.routing_weights[1] - 0.0).abs() < 1e-12);
+        assert!((bad.routing_weights[0] + bad.routing_weights[2] - 1.0).abs() < 1e-12);
     }
 }

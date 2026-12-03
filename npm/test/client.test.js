@@ -392,8 +392,20 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
     base_norms: [28.0, 28.0],
     max_forgetting_drift: 0.2,
   });
+  await client.studio.auditRewardHacking({
+    proxy_rewards: [0.92, 0.85, 0.4, 0.88],
+    response_lengths: [120, 140, 220, 110],
+    max_length_corr: 0.45,
+  });
+  await client.studio.routeToolSlaBudget({
+    tool_latencies_ms: [
+      [120, 140, 130],
+      [200, 220, 210],
+    ],
+    sla_p95_ms: 1500,
+  });
 
-  assert.equal(calls.length, 38);
+  assert.equal(calls.length, 40);
   assert.equal(
     calls[0].url,
     "http://127.0.0.1:8765/api/weight-studio/rl/telemetry?limit=25&run_name=gspo-1",
@@ -497,4 +509,10 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
   assert.equal(calls[37].url, "http://127.0.0.1:8765/api/weight-studio/rl/lora-plasticity");
   assert.equal(calls[37].method, "POST");
   assert.equal(calls[37].body.max_forgetting_drift, 0.2);
+  assert.equal(calls[38].url, "http://127.0.0.1:8765/api/weight-studio/rl/reward-hacking-audit");
+  assert.equal(calls[38].method, "POST");
+  assert.equal(calls[38].body.max_length_corr, 0.45);
+  assert.equal(calls[39].url, "http://127.0.0.1:8765/api/weight-studio/rl/tool-sla-routing");
+  assert.equal(calls[39].method, "POST");
+  assert.equal(calls[39].body.sla_p95_ms, 1500);
 });

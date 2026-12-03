@@ -77,7 +77,7 @@ def test_rl_benchmark_determinism_stress_test_and_artifacts(tmp_path: Path) -> N
 
     # Rust kernel benchmark embedded with all 26 kernels
     assert sc_a.rust_kernel_benchmark is not None
-    assert len(sc_a.rust_kernel_benchmark["kernels"]) == 32
+    assert len(sc_a.rust_kernel_benchmark["kernels"]) == 34
 
     # Written artifacts exist and parse cleanly
     assert sc_a.json_path is not None and Path(sc_a.json_path).is_file()

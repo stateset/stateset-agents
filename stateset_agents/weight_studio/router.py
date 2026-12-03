@@ -1693,6 +1693,9 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
                 include_context_lora_proof=bool(
                     body.get("include_context_lora_proof", True)
                 ),
+                include_reward_hacking_sla_proof=bool(
+                    body.get("include_reward_hacking_sla_proof", True)
+                ),
             )
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -3091,6 +3094,119 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
                 f"LoRA Plasticity ({payload['num_layers']} layers): {payload['verdict']} · "
                 f"drift={payload['forgetting_risk_score']:.3f} · "
                 f"lr_scale={payload['recommended_lr_scale']:.2f}x"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
+    @api.post("/rl/reward-hacking-audit")
+    async def post_rl_reward_hacking_audit(request: Request) -> dict[str, Any]:
+        from ..training.reward_hacking_and_tool_sla import audit_reward_hacking
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        proxy_r = body.get("proxy_rewards")
+        resp_l = body.get("response_lengths")
+        if not isinstance(proxy_r, list) or not isinstance(resp_l, list) or not proxy_r:
+            raise HTTPException(
+                status_code=400,
+                detail="proxy_rewards and response_lengths must be non-empty lists.",
+            )
+        raw_gold = body.get("gold_rewards")
+        raw_rep = body.get("repetition_ratios")
+        try:
+            res = audit_reward_hacking(
+                [float(x) for x in proxy_r],
+                [float(x) for x in resp_l],
+                gold_rewards=(
+                    [float(x) for x in raw_gold] if isinstance(raw_gold, list) else None
+                ),
+                repetition_ratios=(
+                    [float(x) for x in raw_rep] if isinstance(raw_rep, list) else None
+                ),
+                max_length_corr=float(body.get("max_length_corr", 0.45)),
+                max_goodhart_gap=float(body.get("max_goodhart_gap", 0.20)),
+                max_repetition_rate=float(body.get("max_repetition_rate", 0.35)),
+            )
+            payload = res.to_dict()
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt = _rt()
+        rt.events.publish(
+            "rl_reward_hacking_audit",
+            source="studio_api",
+            tool="studio_reward_hacking_audit",
+            summary=(
+                f"Reward Hacking Audit ({payload['num_samples']} samples): {payload['verdict']} · "
+                f"len_corr={payload['spearman_length_corr']:.3f} · "
+                f"grad_scale={payload['recommended_grad_scale']:.2f}x"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
+    @api.post("/rl/tool-sla-routing")
+    async def post_rl_tool_sla_routing(request: Request) -> dict[str, Any]:
+        from ..training.reward_hacking_and_tool_sla import route_tool_sla_budget
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        lats = body.get("tool_latencies_ms")
+        if not isinstance(lats, list) or not lats:
+            raise HTTPException(
+                status_code=400,
+                detail="tool_latencies_ms must be a non-empty 2D list.",
+            )
+        raw_succ = body.get("tool_success_flags")
+        raw_costs = body.get("tool_costs_usd")
+        raw_lifts = body.get("tool_reward_lifts")
+        try:
+            res = route_tool_sla_budget(
+                lats,
+                tool_success_flags=raw_succ if isinstance(raw_succ, list) else None,
+                tool_costs_usd=(
+                    [float(x) for x in raw_costs]
+                    if isinstance(raw_costs, list)
+                    else None
+                ),
+                tool_reward_lifts=(
+                    [float(x) for x in raw_lifts]
+                    if isinstance(raw_lifts, list)
+                    else None
+                ),
+                sla_p95_ms=float(body.get("sla_p95_ms", 1500.0)),
+                max_error_rate=float(body.get("max_error_rate", 0.15)),
+                budget_usd_per_episode=float(body.get("budget_usd_per_episode", 0.10)),
+            )
+            payload = res.to_dict()
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt = _rt()
+        rt.events.publish(
+            "rl_tool_sla_routing",
+            source="studio_api",
+            tool="studio_tool_sla_routing",
+            summary=(
+                f"Tool SLA Routing ({payload['num_tools']} tools): {payload['verdict']} · "
+                f"open={payload['open_circuit_indices']} · best=#{payload['best_value_tool_index']}"
             ),
             mutated=False,
             pulse="forward",

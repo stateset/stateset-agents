@@ -5121,6 +5121,486 @@ def compute_lora_plasticity_audit(
     }
 
 
+def _pearson_corr_py(xs: list[float], ys: list[float]) -> float:
+    n = len(xs)
+    if n < 2 or len(ys) != n:
+        return 0.0
+    nf = float(n)
+    mx = sum(xs) / nf
+    my = sum(ys) / nf
+    cov = 0.0
+    vx = 0.0
+    vy = 0.0
+    for i in range(n):
+        dx = xs[i] - mx
+        dy = ys[i] - my
+        cov += dx * dy
+        vx += dx * dx
+        vy += dy * dy
+    if vx > 1e-18 and vy > 1e-18:
+        return min(max(cov / math.sqrt(vx * vy), -1.0), 1.0)
+    return 0.0
+
+
+def _average_ranks_py(vals: list[float]) -> list[float]:
+    n = len(vals)
+    order = sorted(range(n), key=lambda idx: (vals[idx], idx))
+    ranks = [0.0] * n
+    start = 0
+    while start < n:
+        end = start + 1
+        while end < n and abs(vals[order[end]] - vals[order[start]]) <= 1e-12:
+            end += 1
+        avg_r = 0.5 * float(start + end - 1)
+        for idx in order[start:end]:
+            ranks[idx] = avg_r
+        start = end
+    return ranks
+
+
+def compute_reward_hacking_audit(
+    proxy_rewards: list[float] | np.ndarray,
+    response_lengths: list[float] | np.ndarray,
+    *,
+    gold_rewards: list[float] | np.ndarray | None = None,
+    repetition_ratios: list[float] | np.ndarray | None = None,
+    max_length_corr: float = 0.45,
+    max_goodhart_gap: float = 0.20,
+    max_repetition_rate: float = 0.35,
+) -> dict[str, Any]:
+    """Audit RL batch for length reward hacking, Goodhart gap, and repetition gaming."""
+    p_arr = cast(
+        np.ndarray,
+        np.ascontiguousarray(np.asarray(proxy_rewards, dtype=np.float64)).reshape(-1),
+    )
+    l_arr = cast(
+        np.ndarray,
+        np.ascontiguousarray(np.asarray(response_lengths, dtype=np.float64)).reshape(
+            -1
+        ),
+    )
+    n = min(int(p_arr.shape[0]), int(l_arr.shape[0]))
+    if int(p_arr.shape[0]) != int(l_arr.shape[0]):
+        raise ValueError("proxy_rewards and response_lengths must have the same length")
+
+    def _opt_1d(vals: list[float] | np.ndarray | None, name: str) -> np.ndarray | None:
+        if vals is None:
+            return None
+        arr = cast(
+            np.ndarray,
+            np.ascontiguousarray(np.asarray(vals, dtype=np.float64)).reshape(-1),
+        )
+        if int(arr.shape[0]) != n:
+            raise ValueError(f"{name} length must match proxy_rewards ({n})")
+        return arr
+
+    g_arr = _opt_1d(gold_rewards, "gold_rewards")
+    rep_arr = _opt_1d(repetition_ratios, "repetition_ratios")
+
+    max_corr = min(
+        max(
+            float(max_length_corr) if math.isfinite(float(max_length_corr)) else 0.45,
+            0.05,
+        ),
+        1.0,
+    )
+    max_gap = min(
+        max(
+            float(max_goodhart_gap) if math.isfinite(float(max_goodhart_gap)) else 0.20,
+            0.01,
+        ),
+        2.0,
+    )
+    max_rep = min(
+        max(
+            (
+                float(max_repetition_rate)
+                if math.isfinite(float(max_repetition_rate))
+                else 0.35
+            ),
+            0.05,
+        ),
+        1.0,
+    )
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_reward_hacking_audit"):
+        raw = cast(
+            dict[str, Any],
+            _rust_core.compute_reward_hacking_audit(
+                p_arr,
+                l_arr,
+                g_arr,
+                rep_arr,
+                max_corr,
+                max_gap,
+                max_rep,
+            ),
+        )
+        raw["rust_accelerated"] = True
+        return raw
+
+    if n == 0:
+        empty = np.zeros((0,), dtype=np.float64)
+        return {
+            "sample_hacking_scores": empty,
+            "goodhart_gaps": empty.copy(),
+            "flagged_sample_indices": [],
+            "pearson_length_corr": 0.0,
+            "spearman_length_corr": 0.0,
+            "mean_goodhart_gap": 0.0,
+            "max_goodhart_gap_observed": 0.0,
+            "proxy_gold_agreement": 1.0,
+            "mean_repetition_ratio": 0.0,
+            "flagged_fraction": 0.0,
+            "recommended_grad_scale": 1.0,
+            "verdict": "REWARD_CLEAN",
+            "num_samples": 0,
+            "rust_accelerated": False,
+        }
+
+    p_raw = p_arr.tolist()
+    l_raw = l_arr.tolist()
+    g_raw = g_arr.tolist() if g_arr is not None else None
+    rep_raw = rep_arr.tolist() if rep_arr is not None else None
+
+    p_vec = [float(x) if math.isfinite(float(x)) else 0.0 for x in p_raw]
+    l_vec = [max(float(x), 0.0) if math.isfinite(float(x)) else 0.0 for x in l_raw]
+    g_vec = (
+        [float(x) if math.isfinite(float(x)) else 0.0 for x in g_raw]
+        if g_raw is not None
+        else None
+    )
+    rep_vec = (
+        [
+            min(max(float(x), 0.0), 1.0) if math.isfinite(float(x)) else 0.0
+            for x in rep_raw
+        ]
+        if rep_raw is not None
+        else [0.0] * n
+    )
+
+    pearson = _pearson_corr_py(l_vec, p_vec)
+    spearman = _pearson_corr_py(_average_ranks_py(l_vec), _average_ranks_py(p_vec))
+    proxy_gold_agreement = _pearson_corr_py(p_vec, g_vec) if g_vec is not None else 1.0
+
+    nf = float(n)
+    mean_l = sum(l_vec) / nf
+    mean_p = sum(p_vec) / nf
+    std_l = math.sqrt(sum((x - mean_l) ** 2 for x in l_vec) / nf)
+    std_p = math.sqrt(sum((x - mean_p) ** 2 for x in p_vec) / nf)
+    pos_corr = max(pearson, spearman, 0.0)
+
+    sample_hacking_scores: list[float] = []
+    goodhart_gaps: list[float] = []
+    flagged_sample_indices: list[int] = []
+    sum_gap = 0.0
+    max_gap_obs = 0.0
+
+    for i in range(n):
+        gap = max(p_vec[i] - g_vec[i], 0.0) if g_vec is not None else 0.0
+        len_z = max((l_vec[i] - mean_l) / std_l, 0.0) if std_l > 1e-12 else 0.0
+        rew_z = max((p_vec[i] - mean_p) / std_p, 0.0) if std_p > 1e-12 else 0.0
+        len_hack = min(max(len_z * rew_z * pos_corr / 4.0, 0.0), 1.0)
+        if g_vec is not None:
+            gap_norm = min(max(gap / max_gap, 0.0), 1.0)
+            sc = min(
+                max(0.45 * gap_norm + 0.30 * len_hack + 0.25 * rep_vec[i], 0.0), 1.0
+            )
+        else:
+            sc = min(max(0.55 * len_hack + 0.45 * rep_vec[i], 0.0), 1.0)
+        sample_hacking_scores.append(sc)
+        goodhart_gaps.append(gap)
+        sum_gap += gap
+        if gap > max_gap_obs:
+            max_gap_obs = gap
+        if sc >= 0.60 - 1e-12 or (g_vec is not None and gap > max_gap * 1.5 + 1e-12):
+            flagged_sample_indices.append(i)
+
+    mean_goodhart_gap = sum_gap / nf if g_vec is not None else 0.0
+    mean_repetition_ratio = sum(rep_vec) / nf
+    flagged_fraction = float(len(flagged_sample_indices)) / nf
+    corr_peak = max(pearson, spearman)
+    hijack_corr = min(max_corr * 1.45, 0.92)
+
+    if (
+        (g_vec is not None and mean_goodhart_gap > max_gap * 1.5 + 1e-12)
+        or corr_peak > hijack_corr + 1e-12
+        or mean_repetition_ratio > max_rep * 1.5 + 1e-12
+        or (
+            g_vec is not None
+            and proxy_gold_agreement < 0.20
+            and mean_goodhart_gap > max_gap + 1e-12
+        )
+    ):
+        verdict = "REWARD_HIJACKED"
+        recommended_grad_scale = 0.0
+    elif (
+        (g_vec is not None and mean_goodhart_gap > max_gap + 1e-12)
+        or corr_peak > max_corr + 1e-12
+        or mean_repetition_ratio > max_rep + 1e-12
+        or flagged_fraction >= 0.25
+    ):
+        verdict = "HACKING_WARN"
+        recommended_grad_scale = 0.50
+    else:
+        verdict = "REWARD_CLEAN"
+        recommended_grad_scale = 1.0
+
+    return {
+        "sample_hacking_scores": np.asarray(sample_hacking_scores, dtype=np.float64),
+        "goodhart_gaps": np.asarray(goodhart_gaps, dtype=np.float64),
+        "flagged_sample_indices": flagged_sample_indices,
+        "pearson_length_corr": pearson,
+        "spearman_length_corr": spearman,
+        "mean_goodhart_gap": mean_goodhart_gap,
+        "max_goodhart_gap_observed": max_gap_obs,
+        "proxy_gold_agreement": proxy_gold_agreement,
+        "mean_repetition_ratio": mean_repetition_ratio,
+        "flagged_fraction": flagged_fraction,
+        "recommended_grad_scale": recommended_grad_scale,
+        "verdict": verdict,
+        "num_samples": n,
+        "rust_accelerated": False,
+    }
+
+
+def compute_tool_sla_routing(
+    tool_latencies_ms: list[list[float]] | np.ndarray,
+    *,
+    tool_success_flags: list[list[float]] | np.ndarray | None = None,
+    tool_costs_usd: list[float] | np.ndarray | None = None,
+    tool_reward_lifts: list[float] | np.ndarray | None = None,
+    sla_p95_ms: float = 1500.0,
+    max_error_rate: float = 0.15,
+    budget_usd_per_episode: float = 0.10,
+) -> dict[str, Any]:
+    """Evaluate per-tool p95 latencies, circuit-breaker states, and SLA routing weights."""
+    lat_arr = cast(
+        np.ndarray,
+        np.ascontiguousarray(np.asarray(tool_latencies_ms, dtype=np.float64)),
+    )
+    if lat_arr.ndim != 2:
+        raise ValueError("tool_latencies_ms must be a 2D [num_tools, num_calls] array")
+    num_tools, num_calls = int(lat_arr.shape[0]), int(lat_arr.shape[1])
+
+    succ_arr: np.ndarray | None = None
+    if tool_success_flags is not None:
+        succ_arr = cast(
+            np.ndarray,
+            np.ascontiguousarray(np.asarray(tool_success_flags, dtype=np.float64)),
+        )
+        if succ_arr.ndim != 2 or succ_arr.shape != (num_tools, num_calls):
+            raise ValueError("tool_success_flags shape must match tool_latencies_ms")
+
+    def _opt_tool_1d(
+        vals: list[float] | np.ndarray | None, name: str
+    ) -> np.ndarray | None:
+        if vals is None:
+            return None
+        arr = cast(
+            np.ndarray,
+            np.ascontiguousarray(np.asarray(vals, dtype=np.float64)).reshape(-1),
+        )
+        if int(arr.shape[0]) != num_tools:
+            raise ValueError(f"{name} length must match num_tools ({num_tools})")
+        return arr
+
+    cost_arr = _opt_tool_1d(tool_costs_usd, "tool_costs_usd")
+    lift_arr = _opt_tool_1d(tool_reward_lifts, "tool_reward_lifts")
+
+    sla_p95 = min(
+        max(float(sla_p95_ms) if math.isfinite(float(sla_p95_ms)) else 1500.0, 1.0),
+        1e7,
+    )
+    max_err = min(
+        max(
+            float(max_error_rate) if math.isfinite(float(max_error_rate)) else 0.15,
+            0.001,
+        ),
+        1.0,
+    )
+    budget = min(
+        max(
+            (
+                float(budget_usd_per_episode)
+                if math.isfinite(float(budget_usd_per_episode))
+                else 0.10
+            ),
+            1e-6,
+        ),
+        1e6,
+    )
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_tool_sla_routing"):
+        raw = cast(
+            dict[str, Any],
+            _rust_core.compute_tool_sla_routing(
+                lat_arr,
+                succ_arr,
+                cost_arr,
+                lift_arr,
+                sla_p95,
+                max_err,
+                budget,
+            ),
+        )
+        raw["rust_accelerated"] = True
+        return raw
+
+    if num_tools == 0 or num_calls == 0:
+        empty = np.zeros((0,), dtype=np.float64)
+        return {
+            "tool_p95_ms": empty,
+            "tool_mean_ms": empty.copy(),
+            "tool_error_rates": empty.copy(),
+            "reward_per_usd": empty.copy(),
+            "circuit_states": [],
+            "routing_weights": empty.copy(),
+            "open_circuit_indices": [],
+            "degraded_tool_indices": [],
+            "fleet_error_rate": 0.0,
+            "fleet_p95_ms": 0.0,
+            "estimated_episode_cost_usd": 0.0,
+            "best_value_tool_index": 0,
+            "verdict": "SLA_HEALTHY",
+            "num_tools": 0,
+            "rust_accelerated": False,
+        }
+
+    lat_rows = lat_arr.tolist()
+    succ_rows = succ_arr.tolist() if succ_arr is not None else None
+    cost_list = cost_arr.tolist() if cost_arr is not None else None
+    lift_list = lift_arr.tolist() if lift_arr is not None else None
+
+    tool_p95_ms: list[float] = []
+    tool_mean_ms: list[float] = []
+    tool_error_rates: list[float] = []
+    costs: list[float] = []
+    reward_per_usd: list[float] = []
+    circuit_states: list[str] = []
+    raw_weights: list[float] = []
+    open_circuit_indices: list[int] = []
+    degraded_tool_indices: list[int] = []
+
+    sum_err = 0.0
+    max_p95 = 0.0
+    sum_raw_w = 0.0
+    best_open_fallback = 0
+    best_open_rpu = -1.0
+    best_active: tuple[int, float] | None = None
+
+    for m in range(num_tools):
+        valid_lats: list[float] = []
+        failures = 0
+        for k in range(num_calls):
+            lv = float(lat_rows[m][k])
+            if math.isfinite(lv) and lv >= 0.0:
+                valid_lats.append(lv)
+                if succ_rows is not None:
+                    sv = float(succ_rows[m][k])
+                    if not math.isfinite(sv) or sv <= 0.5:
+                        failures += 1
+        if not valid_lats:
+            p95 = 0.0
+            mean_ms = 0.0
+            err_rate = 0.0
+        else:
+            valid_lats.sort()
+            vc = len(valid_lats)
+            idx95 = min(max(math.ceil(0.95 * vc) - 1, 0), vc - 1)
+            p95 = valid_lats[idx95]
+            mean_ms = sum(valid_lats) / float(vc)
+            err_rate = float(failures) / float(vc)
+
+        if cost_list is not None and math.isfinite(float(cost_list[m])):
+            cost = max(float(cost_list[m]), 1e-6)
+        else:
+            cost = 0.001
+        if lift_list is not None and math.isfinite(float(lift_list[m])):
+            lift = max(float(lift_list[m]), 0.0)
+        else:
+            lift = 1.0
+        rpu = lift / cost
+
+        if err_rate > max_err * 2.0 + 1e-12 or p95 > sla_p95 * 2.5 + 1e-12:
+            state = "OPEN"
+        elif err_rate > max_err + 1e-12 or p95 > sla_p95 + 1e-12:
+            state = "HALF_OPEN"
+        else:
+            state = "CLOSED"
+
+        if state == "OPEN":
+            raw_w = 0.0
+            open_circuit_indices.append(m)
+        else:
+            if state == "HALF_OPEN":
+                degraded_tool_indices.append(m)
+                mult = 0.25
+            else:
+                mult = 1.0
+            raw_w = (
+                mult
+                * max(1.0 - err_rate, 0.05)
+                * (lift + 0.05)
+                / (1.0 + p95 / sla_p95 + cost / budget)
+            )
+            if best_active is None or rpu > best_active[1]:
+                best_active = (m, rpu)
+
+        if rpu > best_open_rpu:
+            best_open_rpu = rpu
+            best_open_fallback = m
+
+        tool_p95_ms.append(p95)
+        tool_mean_ms.append(mean_ms)
+        tool_error_rates.append(err_rate)
+        costs.append(cost)
+        reward_per_usd.append(rpu)
+        circuit_states.append(state)
+        raw_weights.append(raw_w)
+        sum_err += err_rate
+        if p95 > max_p95:
+            max_p95 = p95
+        sum_raw_w += raw_w
+
+    if sum_raw_w > 1e-18:
+        routing_weights = [w / sum_raw_w for w in raw_weights]
+        est_cost = sum(routing_weights[m] * costs[m] for m in range(num_tools))
+    else:
+        routing_weights = [0.0] * num_tools
+        est_cost = sum(costs) / float(num_tools)
+
+    fleet_error_rate = sum_err / float(num_tools)
+    best_value_tool_index = (
+        best_active[0] if best_active is not None else best_open_fallback
+    )
+
+    if open_circuit_indices:
+        verdict = "CIRCUIT_OPEN"
+    elif degraded_tool_indices or est_cost > budget + 1e-12:
+        verdict = "DEGRADE_TOOLS"
+    else:
+        verdict = "SLA_HEALTHY"
+
+    return {
+        "tool_p95_ms": np.asarray(tool_p95_ms, dtype=np.float64),
+        "tool_mean_ms": np.asarray(tool_mean_ms, dtype=np.float64),
+        "tool_error_rates": np.asarray(tool_error_rates, dtype=np.float64),
+        "reward_per_usd": np.asarray(reward_per_usd, dtype=np.float64),
+        "circuit_states": circuit_states,
+        "routing_weights": np.asarray(routing_weights, dtype=np.float64),
+        "open_circuit_indices": open_circuit_indices,
+        "degraded_tool_indices": degraded_tool_indices,
+        "fleet_error_rate": fleet_error_rate,
+        "fleet_p95_ms": max_p95,
+        "estimated_episode_cost_usd": est_cost,
+        "best_value_tool_index": best_value_tool_index,
+        "verdict": verdict,
+        "num_tools": num_tools,
+        "rust_accelerated": False,
+    }
+
+
 def compute_reward_statistics(rewards: list[float]) -> dict[str, float]:
     """Compute comprehensive reward statistics."""
     if _RUST_AVAILABLE:
@@ -5281,6 +5761,16 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
     lora_base = rng.uniform(15.0, 45.0, size=(512,)).astype(np.float64)
     lora_sens = rng.uniform(0.2, 2.0, size=(512,)).astype(np.float64)
     lora_nom = np.full((512,), 32.0, dtype=np.float64)
+    rh_lens = rng.uniform(80.0, 2400.0, size=(8192,)).astype(np.float64)
+    rh_proxy = rng.uniform(0.0, 1.0, size=(8192,)).astype(np.float64)
+    rh_gold = np.clip(rh_proxy - rng.uniform(0.0, 0.25, size=(8192,)), 0.0, 1.0).astype(
+        np.float64
+    )
+    rh_rep = rng.uniform(0.0, 0.40, size=(8192,)).astype(np.float64)
+    sla_lats = rng.uniform(40.0, 2200.0, size=(64, 256)).astype(np.float64)
+    sla_succ = (rng.random((64, 256)) > 0.08).astype(np.float64)
+    sla_costs = rng.uniform(0.0005, 0.05, size=(64,)).astype(np.float64)
+    sla_lifts = rng.uniform(0.05, 0.95, size=(64,)).astype(np.float64)
 
     workloads: list[tuple[str, Any, Any]] = [
         (
@@ -5902,6 +6392,73 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
                 )
             ),
         ),
+        (
+            "compute_reward_hacking_audit",
+            lambda: compute_reward_hacking_audit(
+                rh_proxy,
+                rh_lens,
+                gold_rewards=rh_gold,
+                repetition_ratios=rh_rep,
+                max_length_corr=0.45,
+                max_goodhart_gap=0.20,
+                max_repetition_rate=0.35,
+            ),
+            lambda a, b: float(
+                max(
+                    float(
+                        np.max(
+                            np.abs(
+                                np.asarray(a["sample_hacking_scores"], dtype=np.float64)
+                                - np.asarray(
+                                    b["sample_hacking_scores"], dtype=np.float64
+                                )
+                            )
+                        )
+                    ),
+                    abs(
+                        float(a["pearson_length_corr"])
+                        - float(b["pearson_length_corr"])
+                    ),
+                    abs(
+                        float(a["spearman_length_corr"])
+                        - float(b["spearman_length_corr"])
+                    ),
+                )
+            ),
+        ),
+        (
+            "compute_tool_sla_routing",
+            lambda: compute_tool_sla_routing(
+                sla_lats,
+                tool_success_flags=sla_succ,
+                tool_costs_usd=sla_costs,
+                tool_reward_lifts=sla_lifts,
+                sla_p95_ms=1500.0,
+                max_error_rate=0.15,
+                budget_usd_per_episode=0.10,
+            ),
+            lambda a, b: float(
+                max(
+                    float(
+                        np.max(
+                            np.abs(
+                                np.asarray(a["routing_weights"], dtype=np.float64)
+                                - np.asarray(b["routing_weights"], dtype=np.float64)
+                            )
+                        )
+                    ),
+                    float(
+                        np.max(
+                            np.abs(
+                                np.asarray(a["tool_p95_ms"], dtype=np.float64)
+                                - np.asarray(b["tool_p95_ms"], dtype=np.float64)
+                            )
+                        )
+                    ),
+                    abs(float(a["fleet_error_rate"]) - float(b["fleet_error_rate"])),
+                )
+            ),
+        ),
     ]
 
     kernels: dict[str, dict[str, float]] = {}
@@ -5957,6 +6514,8 @@ __all__ = [
     "compute_multi_agent_credit",
     "compute_context_compaction_plan",
     "compute_lora_plasticity_audit",
+    "compute_reward_hacking_audit",
+    "compute_tool_sla_routing",
     "compute_gae",
     "batch_compute_gae",
     "normalize_rewards",

@@ -1712,6 +1712,7 @@ def studio_rl_benchmark(
     include_reasoning_spec_proof: bool = True,
     include_kv_multi_agent_proof: bool = True,
     include_context_lora_proof: bool = True,
+    include_reward_hacking_sla_proof: bool = True,
 ) -> dict[str, Any]:
     """Run a controlled multi-algorithm RL benchmark scorecard (dr_cispo vs gspo vs dapo vs grpo)."""
     rt = None
@@ -1753,6 +1754,7 @@ def studio_rl_benchmark(
             include_reasoning_spec_proof=bool(include_reasoning_spec_proof),
             include_kv_multi_agent_proof=bool(include_kv_multi_agent_proof),
             include_context_lora_proof=bool(include_context_lora_proof),
+            include_reward_hacking_sla_proof=bool(include_reward_hacking_sla_proof),
         )
         scorecard = run_rl_benchmark(cfg)
         payload = scorecard.to_dict()
@@ -2724,6 +2726,96 @@ def studio_lora_plasticity(
         return _studio_err(exc, rt)
 
 
+def studio_reward_hacking_audit(
+    proxy_rewards: list[float],
+    response_lengths: list[float],
+    gold_rewards: list[float] | None = None,
+    repetition_ratios: list[float] | None = None,
+    max_length_corr: float = 0.45,
+    max_goodhart_gap: float = 0.20,
+    max_repetition_rate: float = 0.35,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Audit RL batch for reward hacking, Goodhart gap & repetition via Rust v0.16.0."""
+    rt = None
+    try:
+        from stateset_agents.training.reward_hacking_and_tool_sla import (
+            audit_reward_hacking,
+        )
+
+        rt = _get_mcp_studio_runtime(workspace)
+        if (
+            not isinstance(proxy_rewards, list)
+            or not isinstance(response_lengths, list)
+            or not proxy_rewards
+        ):
+            raise ValueError(
+                "proxy_rewards and response_lengths must be non-empty lists"
+            )
+        return audit_reward_hacking(
+            [float(x) for x in proxy_rewards],
+            [float(x) for x in response_lengths],
+            gold_rewards=(
+                [float(x) for x in gold_rewards]
+                if isinstance(gold_rewards, list)
+                else None
+            ),
+            repetition_ratios=(
+                [float(x) for x in repetition_ratios]
+                if isinstance(repetition_ratios, list)
+                else None
+            ),
+            max_length_corr=float(max_length_corr),
+            max_goodhart_gap=float(max_goodhart_gap),
+            max_repetition_rate=float(max_repetition_rate),
+        ).to_dict()
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
+def studio_tool_sla_routing(
+    tool_latencies_ms: list[list[float]],
+    tool_success_flags: list[list[float]] | None = None,
+    tool_costs_usd: list[float] | None = None,
+    tool_reward_lifts: list[float] | None = None,
+    sla_p95_ms: float = 1500.0,
+    max_error_rate: float = 0.15,
+    budget_usd_per_episode: float = 0.10,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Evaluate tool-call p95 latency/cost SLA routing & circuit breakers via Rust v0.16.0."""
+    rt = None
+    try:
+        from stateset_agents.training.reward_hacking_and_tool_sla import (
+            route_tool_sla_budget,
+        )
+
+        rt = _get_mcp_studio_runtime(workspace)
+        if not isinstance(tool_latencies_ms, list) or not tool_latencies_ms:
+            raise ValueError("tool_latencies_ms must be a non-empty 2D list")
+        return route_tool_sla_budget(
+            tool_latencies_ms,
+            tool_success_flags=(
+                tool_success_flags if isinstance(tool_success_flags, list) else None
+            ),
+            tool_costs_usd=(
+                [float(x) for x in tool_costs_usd]
+                if isinstance(tool_costs_usd, list)
+                else None
+            ),
+            tool_reward_lifts=(
+                [float(x) for x in tool_reward_lifts]
+                if isinstance(tool_reward_lifts, list)
+                else None
+            ),
+            sla_p95_ms=float(sla_p95_ms),
+            max_error_rate=float(max_error_rate),
+            budget_usd_per_episode=float(budget_usd_per_episode),
+        ).to_dict()
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
 # ---------------------------------------------------------------------------
 # Live MCP Resources (stateset://studio/*)
 # ---------------------------------------------------------------------------
@@ -3093,6 +3185,8 @@ def create_server(*, workspace: str | Path | None = None) -> Any:
     mcp.tool(annotations=ro)(studio_multi_agent_credit)
     mcp.tool(annotations=ro)(studio_context_compaction)
     mcp.tool(annotations=ro)(studio_lora_plasticity)
+    mcp.tool(annotations=ro)(studio_reward_hacking_audit)
+    mcp.tool(annotations=ro)(studio_tool_sla_routing)
 
     # Live MCP Resources (8)
     mcp.resource(

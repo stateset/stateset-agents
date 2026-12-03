@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Verifier Reward-Hacking Auditor & Tool-Call Latency/Cost SLA Router / Circuit Breaker** (`stateset_agents/training/reward_hacking_and_tool_sla.py`, `stateset_agents/training/frontier_rl.py`, `stateset_agents/cli_frontier.py`):
+  - Added zero-eager-`torch` `RewardHackingConfig`, `RewardHackingReport`, `audit_reward_hacking` (exact Pearson & Spearman length-vs-reward correlation, proxy-vs-gold Goodhart divergence gap, boilerplate repetition gaming score, per-sample flagging, fail-closed gradient scaling `1.0x / 0.5x / 0.0x`, and `REWARD_CLEAN` / `HACKING_WARN` / `REWARD_HIJACKED` verdicts), and `ToolSLAConfig`, `ToolSLARoutingReport`, `route_tool_sla_budget` (exact per-tool p95 latency, timeout/failure rate, marginal reward-per-USD value, `CLOSED` / `HALF_OPEN` / `OPEN` circuit-breaker states, normalized SLA-aware routing weights, and `SLA_HEALTHY` / `DEGRADE_TOOLS` / `CIRCUIT_OPEN` fleet verdicts).
+  - Wired per-round `reward_hacking_verdict`, `reward_hacking_length_corr`, and `tool_sla_verdict` telemetry on `FrontierRLRoundSummary`, keyword-only `reward_hacking_max_length_corr` and `tool_sla_p95_ms` into `FrontierRLRunner.train_client_matters`, and `--reward-hacking-max-length-corr`, `--tool-sla-p95-ms`, and `--reward-hacking-sla-proof` CLI flags.
+- **Rust Core `stateset_rl_core` v0.16.0 — 34 Rayon-Parallel Native Kernels** (`rust_core/`, `stateset_agents/core/rust_accelerator.py`):
+  - Added zero-copy `compute_reward_hacking_audit` (**27.92x** vs. NumPy fallback, `1.11e-16` max abs error) and `compute_tool_sla_routing` (**12.85x** vs. NumPy fallback, `0.00e+00` max abs error) with bit-exact Python/NumPy fallbacks — **53/53** native Cargo tests passing and all **34** kernels benchmarked in `stateset-agents rl --rust-bench`.
+- **17-Section Tamper-Evident `benchmark-rl` Scorecard** (`stateset_agents/evaluation/rl_benchmark.py`, `stateset_agents/cli_frontier.py`, `benchmark_results/controlled_frontier_rl/v1_15_reward_hacking_sla_scorecard/`):
+  - Added deterministic Section 16 (`RewardHackingSLAProofResult`, `--reward-hacking-sla-proof`), shifting the 34-kernel Rust micro-benchmark to Section 17: Verifier Reward-Hacking Auditor blocks a hijacked verbose batch (`REWARD_HIJACKED`, Spearman `ρ=1.000`, Goodhart gap `0.4883`, fail-closed `grad_scale=0.0x`, Param Δ L2 `0.000000`) while passing a clean concise batch (`REWARD_CLEAN`, `r=-0.983`, live PyTorch Param Δ L2 `0.438216`), and Tool-Call SLA Routing separates `SLA_HEALTHY` (best value tool `#2`) from `CIRCUIT_OPEN` (tripping failing tool `[1]` to `0.000` routed weight).
+- **3D Weight Studio Live RL Cockpit v1.15, 70 Stdio / 63 HTTP MCP Tools & `@stateset/agents@1.15.0` Parity** (`stateset_agents/weight_studio/{router,mcp_bridge}.py`, `static/js/autopilot_panel.js`, `stateset_agents/mcp_server.py`, `npm/`):
+  - Added `POST /api/weight-studio/rl/reward-hacking-audit`, `POST /api/weight-studio/rl/tool-sla-routing`, Live Cockpit v1.15 `HACK+SLA PASS` proof badge card, read-only `studio_reward_hacking_audit` and `studio_tool_sla_routing` across HTTP MCP (**63** canonical tools) & Stdio MCP (**70** annotated tools), and typed `auditRewardHacking` / `routeToolSlaBudget` methods plus `include_reward_hacking_sla_proof` support in `@stateset/agents@1.15.0`.
+  - Ratcheted strict `mypy` allowlist coverage to **438/438** packaged Python modules (`ALLOWLIST_FLOOR = 438`).
+
 ## [1.14.0] - 2026-12-02 — Context-Window Compaction Auditor, LoRA Spectral Plasticity / Forgetting Guard & Rust Core v0.15.0 (32 Kernels)
 
 ### Added

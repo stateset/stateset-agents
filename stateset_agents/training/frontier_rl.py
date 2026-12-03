@@ -547,6 +547,9 @@ class FrontierRLRoundSummary:
     context_compression_ratio: float = 0.0
     lora_plasticity_verdict: str = "PLASTICITY_HEALTHY"
     lora_forgetting_risk: float = 0.0
+    reward_hacking_verdict: str = "REWARD_CLEAN"
+    reward_hacking_length_corr: float = 0.0
+    tool_sla_verdict: str = "SLA_HEALTHY"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1802,6 +1805,8 @@ class FrontierRLRunner:
         kv_bytes_per_token: float = 131072.0,
         context_budget_tokens: float | None = None,
         lora_max_forgetting_drift: float | None = None,
+        reward_hacking_max_length_corr: float | None = None,
+        tool_sla_p95_ms: float | None = None,
     ) -> FrontierRLResult:
         """Execute multi-round rank-64 RL over StateSet Client Matter Sandboxes."""
         if rounds < 1:
@@ -2124,6 +2129,15 @@ class FrontierRLRunner:
                 "OVERFLOW_DROP": 2,
             }
             worst_ctx_verdict = "CONTEXT_FITS"
+            round_hacking_corrs: list[float] = []
+            hacking_severity = {
+                "REWARD_CLEAN": 0,
+                "HACKING_WARN": 1,
+                "REWARD_HIJACKED": 2,
+            }
+            worst_hacking_verdict = "REWARD_CLEAN"
+            round_tool_latencies: list[float] = []
+            round_tool_successes: list[float] = []
             entropy_severity = {
                 "HEALTHY": 0,
                 "CLIP_SATURATED": 1,
@@ -2398,6 +2412,41 @@ class FrontierRLRunner:
                         worst_ctx_verdict, 0
                     ):
                         worst_ctx_verdict = ctx_rep.verdict
+
+                if (
+                    reward_hacking_max_length_corr is not None
+                    and float(reward_hacking_max_length_corr) > 0.0
+                ):
+                    from stateset_agents.training.reward_hacking_and_tool_sla import (
+                        audit_reward_hacking,
+                    )
+
+                    rh_resp_lens = [
+                        float(sum(1 for m in s.response_mask if float(m) > 0.0))
+                        for s in group_samples
+                    ]
+                    rh_rep = audit_reward_hacking(
+                        group_rewards,
+                        rh_resp_lens,
+                        max_length_corr=float(reward_hacking_max_length_corr),
+                    )
+                    round_hacking_corrs.append(
+                        max(
+                            float(rh_rep.pearson_length_corr),
+                            float(rh_rep.spearman_length_corr),
+                        )
+                    )
+                    if hacking_severity.get(rh_rep.verdict, 0) > hacking_severity.get(
+                        worst_hacking_verdict, 0
+                    ):
+                        worst_hacking_verdict = rh_rep.verdict
+
+                if tool_sla_p95_ms is not None and float(tool_sla_p95_ms) > 0.0:
+                    for s in group_samples:
+                        round_tool_latencies.append(float(len(s.input_ids)) * 5.0)
+                        round_tool_successes.append(
+                            1.0 if float(s.reward or 0.0) > 0.0 else 0.0
+                        )
 
                 (
                     advantages,
@@ -2730,6 +2779,23 @@ class FrontierRLRunner:
                 )
                 round_lora_verdict = lora_rep.verdict
                 round_lora_forgetting_risk = float(lora_rep.forgetting_risk_score)
+
+            round_tool_sla_verdict = "SLA_HEALTHY"
+            if (
+                tool_sla_p95_ms is not None
+                and float(tool_sla_p95_ms) > 0.0
+                and round_tool_latencies
+            ):
+                from stateset_agents.training.reward_hacking_and_tool_sla import (
+                    route_tool_sla_budget,
+                )
+
+                sla_rep = route_tool_sla_budget(
+                    [round_tool_latencies],
+                    tool_success_flags=[round_tool_successes],
+                    sla_p95_ms=float(tool_sla_p95_ms),
+                )
+                round_tool_sla_verdict = sla_rep.verdict
             round_ckpt_path: str | None = None
             synced_adapter_name: str | None = None
             summary = FrontierRLRoundSummary(
@@ -2883,6 +2949,11 @@ class FrontierRLRunner:
                 ),
                 lora_plasticity_verdict=round_lora_verdict,
                 lora_forgetting_risk=round(round_lora_forgetting_risk, 6),
+                reward_hacking_verdict=worst_hacking_verdict,
+                reward_hacking_length_corr=(
+                    round(max(round_hacking_corrs), 6) if round_hacking_corrs else 0.0
+                ),
+                tool_sla_verdict=round_tool_sla_verdict,
             )
             round_summaries.append(summary)
 

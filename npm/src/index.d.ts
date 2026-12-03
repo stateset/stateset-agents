@@ -151,6 +151,27 @@ export interface RlBenchmarkRequest {
   include_reasoning_spec_proof?: boolean;
   include_kv_multi_agent_proof?: boolean;
   include_context_lora_proof?: boolean;
+  include_reward_hacking_sla_proof?: boolean;
+}
+
+export interface RewardHackingAuditRequest {
+  proxy_rewards: number[];
+  response_lengths: number[];
+  gold_rewards?: number[];
+  repetition_ratios?: number[];
+  max_length_corr?: number;
+  max_goodhart_gap?: number;
+  max_repetition_rate?: number;
+}
+
+export interface ToolSlaRoutingRequest {
+  tool_latencies_ms: number[][];
+  tool_success_flags?: number[][];
+  tool_costs_usd?: number[];
+  tool_reward_lifts?: number[];
+  sla_p95_ms?: number;
+  max_error_rate?: number;
+  budget_usd_per_episode?: number;
 }
 
 export interface ContextCompactionRequest {
@@ -561,6 +582,14 @@ export class WeightStudioClient {
   ): Promise<T>;
   auditLoraPlasticity<T = Record<string, unknown>>(
     body: LoraPlasticityRequest,
+    options?: RequestOptions,
+  ): Promise<T>;
+  auditRewardHacking<T = Record<string, unknown>>(
+    body: RewardHackingAuditRequest,
+    options?: RequestOptions,
+  ): Promise<T>;
+  routeToolSlaBudget<T = Record<string, unknown>>(
+    body: ToolSlaRoutingRequest,
     options?: RequestOptions,
   ): Promise<T>;
 }

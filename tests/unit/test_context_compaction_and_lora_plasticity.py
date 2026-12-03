@@ -198,7 +198,7 @@ def test_lora_plasticity_rust_vs_python_exact_parity() -> None:
 
 def test_benchmark_rust_kernels_includes_32_kernels() -> None:
     bench = rust_accelerator.benchmark_rust_kernels(repeats=1)
-    assert len(bench["kernels"]) == 32
+    assert len(bench["kernels"]) == 34
     assert "compute_context_compaction_plan" in bench["kernels"]
     assert "compute_lora_plasticity_audit" in bench["kernels"]
     assert bench["kernels"]["compute_context_compaction_plan"]["max_abs_err"] < 1e-11
@@ -327,7 +327,7 @@ def test_weight_studio_rest_mcp_and_cli_context_lora(tmp_path) -> None:
     )
     from stateset_agents.weight_studio.router import create_studio_app
 
-    assert len(STUDIO_MCP_TOOLS) == 61
+    assert len(STUDIO_MCP_TOOLS) == 63
     assert is_tool_read_only("studio_context_compaction") is True
     assert is_tool_read_only("studio_lora_plasticity") is True
 

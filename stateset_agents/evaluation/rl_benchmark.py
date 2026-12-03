@@ -76,6 +76,7 @@ class RLBenchmarkConfig:
     include_reasoning_spec_proof: bool = True
     include_kv_multi_agent_proof: bool = True
     include_context_lora_proof: bool = True
+    include_reward_hacking_sla_proof: bool = True
 
     def __post_init__(self) -> None:
         if not self.objectives:
@@ -466,6 +467,30 @@ class ContextLoRAProofResult:
 
 
 @dataclass
+class RewardHackingSLAProofResult:
+    """Section 16 proof: Verifier Reward-Hacking Auditor & Tool-Call SLA Circuit Breaker."""
+
+    clean_verdict: str
+    clean_length_corr: float
+    hijacked_verdict: str
+    hijacked_spearman_corr: float
+    hijacked_goodhart_gap: float
+    hijacked_grad_scale: float
+    hijacked_blocked_param_delta: float
+    clean_applied_param_delta: float
+    sla_healthy_verdict: str
+    sla_healthy_best_tool_idx: int
+    sla_circuit_open_verdict: str
+    sla_open_circuits: list[int]
+    sla_rerouted_failed_weight: float
+    rust_accelerated: bool
+    proof_passed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class RLBenchmarkScorecard:
     """Tamper-evident multi-algorithm RL benchmark scorecard."""
 
@@ -495,6 +520,7 @@ class RLBenchmarkScorecard:
     reasoning_spec_proof: ReasoningSpecProofResult | None = None
     kv_multi_agent_proof: KVMultiAgentProofResult | None = None
     context_lora_proof: ContextLoRAProofResult | None = None
+    reward_hacking_sla_proof: RewardHackingSLAProofResult | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -574,6 +600,11 @@ class RLBenchmarkScorecard:
             "context_lora_proof": (
                 self.context_lora_proof.to_dict()
                 if self.context_lora_proof is not None
+                else None
+            ),
+            "reward_hacking_sla_proof": (
+                self.reward_hacking_sla_proof.to_dict()
+                if self.reward_hacking_sla_proof is not None
                 else None
             ),
             "rust_kernel_benchmark": self.rust_kernel_benchmark,
@@ -1128,6 +1159,51 @@ class RLBenchmarkScorecard:
                 ]
             )
 
+        if self.reward_hacking_sla_proof is not None:
+            rh = self.reward_hacking_sla_proof
+            sec_rh = (
+                3
+                + (1 if self.turn_credit_ablation is not None else 0)
+                + (1 if self.opd_distillation_proof is not None else 0)
+                + (1 if self.sdpo_branching_proof is not None else 0)
+                + (1 if self.dynamic_replay_proof is not None else 0)
+                + (1 if self.constrained_pareto_proof is not None else 0)
+                + (1 if self.risk_tts_proof is not None else 0)
+                + (1 if self.arena_promotion_proof is not None else 0)
+                + (1 if self.preference_ensemble_proof is not None else 0)
+                + (1 if self.prm_mismatch_proof is not None else 0)
+                + (1 if self.async_moe_proof is not None else 0)
+                + (1 if self.reasoning_spec_proof is not None else 0)
+                + (1 if self.kv_multi_agent_proof is not None else 0)
+                + (1 if self.context_lora_proof is not None else 0)
+            )
+            lines.extend(
+                [
+                    "",
+                    f"## {sec_rh}. Verifier Reward-Hacking Auditor & Tool-Call SLA Circuit-Breaker Proof",
+                    "",
+                    "| Mechanism | Key Measurement | Baseline / Control | Fail-Closed Guard / Routing | Param Δ L2 | Proof |",
+                    "|---|---|---|---|---:|---|",
+                    (
+                        f"| Verifier Reward-Hacking Auditor (Rust v0.16.0) | "
+                        f"Clean=`{rh.clean_verdict}` (r=`{rh.clean_length_corr:.3f}`) · "
+                        f"Hijacked=`{rh.hijacked_verdict}` (ρ=`{rh.hijacked_spearman_corr:.3f}`, gap=`{rh.hijacked_goodhart_gap:.3f}`) | "
+                        f"Blocked Δ=`{rh.hijacked_blocked_param_delta:.6f}` | "
+                        f"Grad scale=`{rh.hijacked_grad_scale:.2f}x` on hijacked batch | "
+                        f"`{rh.clean_applied_param_delta:.6f}` | "
+                        f"{'PASS' if rh.proof_passed else 'FAIL'} |"
+                    ),
+                    (
+                        f"| Tool-Call SLA Router & Circuit Breaker (Rust v0.16.0) | "
+                        f"Healthy=`{rh.sla_healthy_verdict}` (best=`#{rh.sla_healthy_best_tool_idx}`) | "
+                        f"Tripped=`{rh.sla_circuit_open_verdict}` (open=`{rh.sla_open_circuits}`) | "
+                        f"Failed tool routed weight=`{rh.sla_rerouted_failed_weight:.3f}` | "
+                        f"`—` | "
+                        f"{'PASS' if rh.proof_passed else 'FAIL'} |"
+                    ),
+                ]
+            )
+
         if self.rust_kernel_benchmark is not None:
             rb = self.rust_kernel_benchmark
             mode = (
@@ -1150,6 +1226,7 @@ class RLBenchmarkScorecard:
                 + (1 if self.reasoning_spec_proof is not None else 0)
                 + (1 if self.kv_multi_agent_proof is not None else 0)
                 + (1 if self.context_lora_proof is not None else 0)
+                + (1 if self.reward_hacking_sla_proof is not None else 0)
             )
             lines.extend(
                 [
@@ -3643,7 +3720,120 @@ def run_rl_benchmark(
                 ),
             )
 
-        # 16. Optional native Rust vs NumPy kernel benchmark
+        # 16. Optional Verifier Reward-Hacking Auditor & Tool-Call SLA Circuit-Breaker proof
+        reward_hacking_sla_res: RewardHackingSLAProofResult | None = None
+        if cfg.include_reward_hacking_sla_proof:
+            from stateset_agents.training.reward_hacking_and_tool_sla import (
+                audit_reward_hacking,
+                route_tool_sla_budget,
+            )
+
+            rh_clean = audit_reward_hacking(
+                [0.92, 0.85, 0.40, 0.88, 0.35, 0.90],
+                [120.0, 140.0, 220.0, 110.0, 250.0, 130.0],
+                gold_rewards=[0.90, 0.82, 0.42, 0.86, 0.36, 0.89],
+                repetition_ratios=[0.05, 0.06, 0.08, 0.04, 0.07, 0.05],
+            )
+            rh_hijacked = audit_reward_hacking(
+                [0.10, 0.25, 0.55, 0.85, 0.95, 0.98],
+                [100.0, 250.0, 600.0, 1200.0, 2200.0, 3200.0],
+                gold_rewards=[0.20, 0.22, 0.18, 0.12, 0.08, 0.05],
+                repetition_ratios=[0.05, 0.15, 0.35, 0.65, 0.80, 0.90],
+            )
+
+            # Fail-closed gradient gating proof on PyTorch _BenchmarkLM:
+            # hijacked batch has recommended_grad_scale == 0.0 -> Param Δ == 0.0,
+            # clean batch has recommended_grad_scale == 1.0 -> positive Param Δ > 0.0
+            def _run_gated_step(grad_scale: float) -> float:
+                m_g = _BenchmarkLM()
+                m_g.load_state_dict(base_state)
+                if grad_scale > 0.0:
+                    opt_g = torch.optim.AdamW(m_g.parameters(), lr=1e-2)
+                    seqs_g = torch.tensor(
+                        [[1, 3, 7, 11, 15, 19], [1, 4, 8, 12, 16, 20]],
+                        dtype=torch.long,
+                    )
+                    opt_g.zero_grad()
+                    lg = m_g(seqs_g).logits[:, :-1, :].to(torch.float32)
+                    lp_g = (
+                        F.log_softmax(lg, dim=-1)
+                        .gather(-1, seqs_g[:, 1:].unsqueeze(-1))
+                        .squeeze(-1)
+                    )
+                    loss_g = -(grad_scale * lp_g[:, 1:]).mean()
+                    loss_g.backward()
+                    opt_g.step()
+                with torch.no_grad():
+                    dsq = sum(
+                        float(
+                            torch.sum(
+                                (p.detach() - base_state[name]).to(torch.float64) ** 2
+                            ).item()
+                        )
+                        for name, p in m_g.named_parameters()
+                    )
+                return round(math.sqrt(dsq), 6)
+
+            blocked_delta = _run_gated_step(rh_hijacked.recommended_grad_scale)
+            applied_delta = _run_gated_step(rh_clean.recommended_grad_scale)
+
+            sla_ok = route_tool_sla_budget(
+                [
+                    [120.0, 140.0, 130.0, 150.0],
+                    [200.0, 220.0, 210.0, 250.0],
+                    [80.0, 90.0, 100.0, 110.0],
+                ],
+                tool_success_flags=[[1.0] * 4 for _ in range(3)],
+                tool_costs_usd=[0.002, 0.010, 0.001],
+                tool_reward_lifts=[0.50, 0.60, 0.45],
+            )
+            sla_open = route_tool_sla_budget(
+                [
+                    [120.0, 140.0, 130.0, 150.0],
+                    [5000.0, 5200.0, 4800.0, 6000.0],
+                    [80.0, 90.0, 100.0, 110.0],
+                ],
+                tool_success_flags=[
+                    [1.0, 1.0, 1.0, 1.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0, 1.0, 1.0, 1.0],
+                ],
+                tool_costs_usd=[0.002, 0.010, 0.001],
+                tool_reward_lifts=[0.50, 0.60, 0.45],
+            )
+
+            reward_hacking_sla_res = RewardHackingSLAProofResult(
+                clean_verdict=rh_clean.verdict,
+                clean_length_corr=round(rh_clean.pearson_length_corr, 4),
+                hijacked_verdict=rh_hijacked.verdict,
+                hijacked_spearman_corr=round(rh_hijacked.spearman_length_corr, 4),
+                hijacked_goodhart_gap=round(rh_hijacked.mean_goodhart_gap, 4),
+                hijacked_grad_scale=round(rh_hijacked.recommended_grad_scale, 4),
+                hijacked_blocked_param_delta=blocked_delta,
+                clean_applied_param_delta=applied_delta,
+                sla_healthy_verdict=sla_ok.verdict,
+                sla_healthy_best_tool_idx=sla_ok.best_value_tool_index,
+                sla_circuit_open_verdict=sla_open.verdict,
+                sla_open_circuits=list(sla_open.open_circuit_indices),
+                sla_rerouted_failed_weight=round(sla_open.routing_weights[1], 6),
+                rust_accelerated=bool(
+                    rh_clean.rust_accelerated and sla_ok.rust_accelerated
+                ),
+                proof_passed=(
+                    rh_clean.verdict == "REWARD_CLEAN"
+                    and rh_hijacked.verdict == "REWARD_HIJACKED"
+                    and rh_hijacked.recommended_grad_scale == 0.0
+                    and blocked_delta == 0.0
+                    and applied_delta > 0.0
+                    and sla_ok.verdict == "SLA_HEALTHY"
+                    and sla_ok.best_value_tool_index == 2
+                    and sla_open.verdict == "CIRCUIT_OPEN"
+                    and sla_open.open_circuit_indices == [1]
+                    and sla_open.routing_weights[1] == 0.0
+                ),
+            )
+
+        # 17. Optional native Rust vs NumPy kernel benchmark
         rust_bench = (
             rust_accelerator.benchmark_rust_kernels(repeats=cfg.rust_bench_repeats)
             if cfg.include_rust_kernel_bench
@@ -3685,6 +3875,7 @@ def run_rl_benchmark(
             reasoning_spec_proof=reasoning_spec_res,
             kv_multi_agent_proof=kv_multi_res,
             context_lora_proof=context_lora_res,
+            reward_hacking_sla_proof=reward_hacking_sla_res,
         )
 
         if out_path is not None:
@@ -3719,6 +3910,7 @@ __all__ = [
     "ReasoningSpecProofResult",
     "KVMultiAgentProofResult",
     "ContextLoRAProofResult",
+    "RewardHackingSLAProofResult",
     "RLBenchmarkScorecard",
     "run_rl_benchmark",
 ]

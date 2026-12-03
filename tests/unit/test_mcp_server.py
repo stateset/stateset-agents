@@ -695,6 +695,8 @@ class TestLiveProtocolSession:
                     "studio_multi_agent_credit",
                     "studio_context_compaction",
                     "studio_lora_plasticity",
+                    "studio_reward_hacking_audit",
+                    "studio_tool_sla_routing",
                 }
                 assert set(tool_by_name) == expected_tools
                 assert len(tools_result.tools) == len(expected_tools)
