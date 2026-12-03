@@ -146,7 +146,7 @@ and retained evidence lives in the [proof ledger](docs/PROOFS.md).
   CoreWeave, and Nebius reports now carry the exact clean harness commit and
   framework version. Historical schema-v1 or unrelated fresh canaries cannot
   satisfy the A+ gate.
-- **Current Python release:** `stateset-agents==1.15.0`, published from the
+- **Current Python release:** `stateset-agents==1.16.0`, published from the
   annotated release tag with build attestation and an isolated wheel smoke test.
 - **Node client:** the typed, zero-runtime-dependency `@stateset/agents`
   package is tested and release-wired in [`npm/`](npm/). Its first registry
@@ -402,7 +402,11 @@ coverage, live hardware attempts, and successful inference by provider.
 
 ## What's new
 
-**v1.15.0 (latest release; publication triggered by tag):**
+**v1.16.0 (latest release; publication triggered by tag):**
+
+Adds zero-eager-torch trajectory diversity and rollout deduplication mode-collapse auditing (audit_trajectory_diversity: L2-normalized pairwise cosine similarity, greedy reward-priority rollout deduplication, Hill effective unique trajectory count, adaptive sampling temperature scaling, and DIVERSITY_HEALTHY/REDUNDANCY_WARN/MODE_COLLAPSE verdicts) plus verifiable Zone-of-Proximal-Development curriculum frontier scheduling (schedule_curriculum_frontier: 4*p*(1-p) frontier scoring, reward variance and staleness weighting, mastery and stuck task retirement gating, minimum exploration floor, normalized sampling probabilities, and FRONTIER_OPTIMAL/SATURATED_EASY/STUCK_HARD verdicts). Ships Rust Core stateset_rl_core v0.17.0 with 36 Rayon-parallel native kernels (compute_trajectory_diversity_audit at 221.65x and compute_curriculum_frontier_schedule at 15.53x, 55/55 Cargo tests), an 18-section tamper-evident benchmark-rl scorecard (Section 17 proving live dedup-reweighted PyTorch updates under MODE_COLLAPSE and 91.46% ZPD frontier probability concentration while retiring mastered tasks to the 2.13% exploration floor), Weight Studio Live Cockpit v1.16 REST/card parity, 72 Stdio / 65 HTTP annotated MCP tools, @stateset/agents@1.16.0 SDK parity, and 439/439 strict mypy coverage.
+
+**v1.15.0:**
 
 Adds zero-eager-torch verifier reward-hacking and spurious-length correlation auditing (audit_reward_hacking: exact Pearson and Spearman length-vs-reward correlation, proxy-vs-gold Goodhart divergence gap, boilerplate repetition gaming score, per-sample flagging, fail-closed gradient scaling, and REWARD_CLEAN/HACKING_WARN/REWARD_HIJACKED verdicts) plus tool-call latency and cost SLA routing with circuit breakers (route_tool_sla_budget: exact per-tool p95 latency, timeout and error rates, marginal reward-per-USD value, CLOSED/HALF_OPEN/OPEN circuit breakers, normalized SLA routing weights, and SLA_HEALTHY/DEGRADE_TOOLS/CIRCUIT_OPEN verdicts). Ships Rust Core stateset_rl_core v0.16.0 with 34 Rayon-parallel native kernels (compute_reward_hacking_audit at 27.92x and compute_tool_sla_routing at 12.85x, 53/53 Cargo tests), a 17-section tamper-evident benchmark-rl scorecard (Section 16 proving fail-closed zero gradient blocking on a hijacked verbose batch vs live clean updates and circuit-breaker traffic isolation on failing tools), Weight Studio Live Cockpit v1.15 REST/card parity, 70 Stdio / 63 HTTP annotated MCP tools, @stateset/agents@1.15.0 SDK parity, and 438/438 strict mypy coverage.
 
@@ -1566,8 +1570,8 @@ asyncio.run(main())
 ### Core (lightweight, stub‑ready)
 
 ```bash
-pip install "stateset-agents==1.15.0" # current stable release
-pip install "stateset-agents @ git+https://github.com/stateset/stateset-agents.git@v1.15.0"
+pip install "stateset-agents==1.16.0" # current stable release
+pip install "stateset-agents @ git+https://github.com/stateset/stateset-agents.git@v1.16.0"
 ```
 
 That's enough for the [five-minute demo](#the-improvement-loop), the stub
@@ -2418,7 +2422,7 @@ For complex runs prefer the Python API and the examples folder.
 - [`docs/COOKBOOK.md`](docs/COOKBOOK.md) — copy-paste recipes for 8 common workflows (look up what you need).
 - [`notebooks/README.md`](notebooks/README.md) — a map of the **ten bundled Colab notebooks**: which to open when.
 - [`benchmark_results/whitepaper_v1/`](benchmark_results/whitepaper_v1/) — first-party result artifacts including the §11.7 canonical positive result.
-- [`CHANGELOG.md`](CHANGELOG.md) — what changed in each release (latest release `v1.15.0`).
+- [`CHANGELOG.md`](CHANGELOG.md) — what changed in each release (latest release `v1.16.0`).
 - [`docs/RELEASE_EVIDENCE.md`](docs/RELEASE_EVIDENCE.md) — exact test,
   provider, GPU, cleanup, and publication claims for the current release.
 

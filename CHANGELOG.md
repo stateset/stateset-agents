@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.16.0] - 2026-12-02 — Trajectory Diversity Mode-Collapse Guard, ZPD Curriculum Frontier Scheduler & Rust Core v0.17.0 (36 Kernels)
+
 ### Added
 
 - **Trajectory Diversity Mode-Collapse Guard & ZPD Curriculum Frontier Scheduler** (`stateset_agents/training/diversity_and_curriculum.py`, `stateset_agents/training/frontier_rl.py`, `stateset_agents/cli_frontier.py`):
