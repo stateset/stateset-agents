@@ -121,9 +121,9 @@ Convert real production OpenAI-chat or normalized agent logs into deterministic 
   - Stdio & Streamable HTTP MCP: `studio_compile_sandbox`
   - TypeScript SDK (`@stateset/agents`): `await client.studio.compileSandbox({ traces, output_subdir })`
 
-## 7. Native Rust Accelerator (`stateset_rl_core` v0.16.0 — 34 Rayon-Parallel Kernels)
+## 7. Native Rust Accelerator (`stateset_rl_core` v0.17.0 — 36 Rayon-Parallel Kernels)
 
-Build or install the optional `abi3-py310` PyO3 extension (`pip install "stateset-agents[rust]"` or `cd rust_core && maturin build --release`) for Rayon-parallel execution of all 34 kernels:
+Build or install the optional `abi3-py310` PyO3 extension (`pip install "stateset-agents[rust]"` or `cd rust_core && maturin build --release`) for Rayon-parallel execution of all 36 kernels:
 
 - `compute_dr_grpo_advantages` (unscaled group-mean centering)
 - `compute_cispo_surrogate` and `compute_dr_cispo_batch_loss` (detached upper-capped IS weights + constant-length normalization)
@@ -144,5 +144,6 @@ Build or install the optional `abi3-py310` PyO3 extension (`pip install "statese
 - `compute_kv_cache_prefix_schedule` (17.2x PagedAttention shared-prefix VRAM savings, memory utilization, max safe concurrency & `KV_HEALTHY`/`THROTTLE_CONCURRENCY`/`EVICT_OR_PREEMPT` scheduling gate) and `compute_multi_agent_credit` (65.1x 2-hop tool-dependency multi-agent credit attribution, zero-sum Dr. GRPO team advantages, Gini/entropy inequality, free-rider & bottleneck detection -> `BALANCED_TEAM`/`FREE_RIDER_WARN`/`BOTTLENECK_COLLAPSE`)
 - `compute_context_compaction_plan` (11.7x turn-level signal-density knapsack compaction under hard token budgets, pinned system/recent turn preservation, compression & retained signal ratios -> `CONTEXT_FITS`/`COMPACT_TURNS`/`OVERFLOW_DROP`) and `compute_lora_plasticity_audit` (36.5x Roy-Vetterli spectral effective-rank utilization, update-to-base norm ratios, anchor-weighted catastrophic forgetting drift, per-layer rank reallocation & LR scaling -> `PLASTICITY_HEALTHY`/`RANK_SATURATED`/`FORGETTING_RISK`)
 - `compute_reward_hacking_audit` (27.9x exact Pearson/Spearman length-vs-reward correlation, proxy-vs-gold Goodhart divergence, repetition gaming scoring & fail-closed gradient gating -> `REWARD_CLEAN`/`HACKING_WARN`/`REWARD_HIJACKED`) and `compute_tool_sla_routing` (12.9x per-tool p95 latency, timeout/error rate, marginal reward-per-USD value, `CLOSED`/`HALF_OPEN`/`OPEN` circuit breakers & SLA-aware routing weights -> `SLA_HEALTHY`/`DEGRADE_TOOLS`/`CIRCUIT_OPEN`)
+- `compute_trajectory_diversity_audit` (221.7x L2-normalized pairwise cosine similarity, greedy reward-priority rollout deduplication, Hill effective unique trajectory count, adaptive temperature scaling -> `DIVERSITY_HEALTHY`/`REDUNDANCY_WARN`/`MODE_COLLAPSE`) and `compute_curriculum_frontier_schedule` (15.5x ZPD `4*p*(1-p)` learning-progress frontier scoring, reward variance & staleness weighting, mastery/stuck retirement, exploration floor -> `FRONTIER_OPTIMAL`/`SATURATED_EASY`/`STUCK_HARD`)
 
 All functions automatically fall back to bit-exact NumPy/Python implementations when the Rust wheel is not installed.

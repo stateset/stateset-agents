@@ -653,6 +653,22 @@ export class WeightStudioClient {
       ...options,
     });
   }
+
+  auditTrajectoryDiversity(body, options) {
+    return this._client.request("/api/weight-studio/rl/trajectory-diversity", {
+      method: "POST",
+      body,
+      ...options,
+    });
+  }
+
+  scheduleCurriculumFrontier(body, options) {
+    return this._client.request("/api/weight-studio/rl/curriculum-frontier", {
+      method: "POST",
+      body,
+      ...options,
+    });
+  }
 }
 
 /** Typed JSON-RPC 2.0 client for the Streamable HTTP MCP endpoint. */

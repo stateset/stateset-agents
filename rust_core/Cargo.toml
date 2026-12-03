@@ -1,6 +1,6 @@
 [package]
 name = "stateset-rl-core"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2021"
 authors = ["StateSet <engineering@stateset.io>"]
 description = "High-performance Rust core for reinforcement learning - GAE, advantage computation, reward normalization with optional Python bindings"

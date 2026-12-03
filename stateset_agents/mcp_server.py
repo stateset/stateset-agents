@@ -1713,6 +1713,7 @@ def studio_rl_benchmark(
     include_kv_multi_agent_proof: bool = True,
     include_context_lora_proof: bool = True,
     include_reward_hacking_sla_proof: bool = True,
+    include_diversity_curriculum_proof: bool = True,
 ) -> dict[str, Any]:
     """Run a controlled multi-algorithm RL benchmark scorecard (dr_cispo vs gspo vs dapo vs grpo)."""
     rt = None
@@ -1755,6 +1756,7 @@ def studio_rl_benchmark(
             include_kv_multi_agent_proof=bool(include_kv_multi_agent_proof),
             include_context_lora_proof=bool(include_context_lora_proof),
             include_reward_hacking_sla_proof=bool(include_reward_hacking_sla_proof),
+            include_diversity_curriculum_proof=bool(include_diversity_curriculum_proof),
         )
         scorecard = run_rl_benchmark(cfg)
         payload = scorecard.to_dict()
@@ -2816,6 +2818,86 @@ def studio_tool_sla_routing(
         return _studio_err(exc, rt)
 
 
+def studio_trajectory_diversity(
+    trajectory_embeddings: list[list[float]],
+    trajectory_rewards: list[float] | None = None,
+    dup_sim_threshold: float = 0.92,
+    collapse_dup_fraction: float = 0.50,
+    min_effective_diversity: float = 0.35,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Audit rollout diversity, deduplicate clones & detect mode collapse via Rust v0.17.0."""
+    rt = None
+    try:
+        from stateset_agents.training.diversity_and_curriculum import (
+            audit_trajectory_diversity,
+        )
+
+        rt = _get_mcp_studio_runtime(workspace)
+        if not isinstance(trajectory_embeddings, list) or not trajectory_embeddings:
+            raise ValueError("trajectory_embeddings must be a non-empty 2D list")
+        return audit_trajectory_diversity(
+            trajectory_embeddings,
+            trajectory_rewards=(
+                [float(x) for x in trajectory_rewards]
+                if isinstance(trajectory_rewards, list)
+                else None
+            ),
+            dup_sim_threshold=float(dup_sim_threshold),
+            collapse_dup_fraction=float(collapse_dup_fraction),
+            min_effective_diversity=float(min_effective_diversity),
+        ).to_dict()
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
+def studio_curriculum_frontier(
+    task_pass_rates: list[float],
+    task_reward_vars: list[float] | None = None,
+    task_attempts: list[float] | None = None,
+    task_staleness_rounds: list[float] | None = None,
+    mastery_threshold: float = 0.90,
+    stuck_threshold: float = 0.05,
+    min_attempts_for_retire: float = 4.0,
+    exploration_floor: float = 0.02,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Schedule verifiable RL curriculum tasks on the ZPD learning frontier via Rust v0.17.0."""
+    rt = None
+    try:
+        from stateset_agents.training.diversity_and_curriculum import (
+            schedule_curriculum_frontier,
+        )
+
+        rt = _get_mcp_studio_runtime(workspace)
+        if not isinstance(task_pass_rates, list) or not task_pass_rates:
+            raise ValueError("task_pass_rates must be a non-empty list")
+        return schedule_curriculum_frontier(
+            [float(x) for x in task_pass_rates],
+            task_reward_vars=(
+                [float(x) for x in task_reward_vars]
+                if isinstance(task_reward_vars, list)
+                else None
+            ),
+            task_attempts=(
+                [float(x) for x in task_attempts]
+                if isinstance(task_attempts, list)
+                else None
+            ),
+            task_staleness_rounds=(
+                [float(x) for x in task_staleness_rounds]
+                if isinstance(task_staleness_rounds, list)
+                else None
+            ),
+            mastery_threshold=float(mastery_threshold),
+            stuck_threshold=float(stuck_threshold),
+            min_attempts_for_retire=float(min_attempts_for_retire),
+            exploration_floor=float(exploration_floor),
+        ).to_dict()
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
 # ---------------------------------------------------------------------------
 # Live MCP Resources (stateset://studio/*)
 # ---------------------------------------------------------------------------
@@ -3187,6 +3269,8 @@ def create_server(*, workspace: str | Path | None = None) -> Any:
     mcp.tool(annotations=ro)(studio_lora_plasticity)
     mcp.tool(annotations=ro)(studio_reward_hacking_audit)
     mcp.tool(annotations=ro)(studio_tool_sla_routing)
+    mcp.tool(annotations=ro)(studio_trajectory_diversity)
+    mcp.tool(annotations=ro)(studio_curriculum_frontier)
 
     # Live MCP Resources (8)
     mcp.resource(

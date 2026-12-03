@@ -189,7 +189,7 @@ def test_tool_sla_routing_rust_vs_python_exact_parity() -> None:
 
 def test_benchmark_rust_kernels_includes_34_kernels() -> None:
     bench = rust_accelerator.benchmark_rust_kernels(repeats=1)
-    assert len(bench["kernels"]) == 34
+    assert len(bench["kernels"]) == 36
     assert "compute_reward_hacking_audit" in bench["kernels"]
     assert "compute_tool_sla_routing" in bench["kernels"]
     assert bench["kernels"]["compute_reward_hacking_audit"]["max_abs_err"] < 1e-11
@@ -314,7 +314,7 @@ def test_weight_studio_rest_mcp_and_cli_reward_hacking_sla(tmp_path) -> None:
     )
     from stateset_agents.weight_studio.router import create_studio_app
 
-    assert len(STUDIO_MCP_TOOLS) == 63
+    assert len(STUDIO_MCP_TOOLS) == 65
     assert is_tool_read_only("studio_reward_hacking_audit") is True
     assert is_tool_read_only("studio_tool_sla_routing") is True
 

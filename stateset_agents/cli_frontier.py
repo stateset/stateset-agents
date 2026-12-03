@@ -368,6 +368,20 @@ def frontier_rl(
         min=1.0,
         help="Optional p95 latency SLA ceiling in milliseconds for MCP/sandbox tool circuit-breaker auditing.",
     ),
+    diversity_dup_sim_threshold: float | None = typer.Option(
+        None,
+        "--diversity-dup-sim-threshold",
+        min=0.50,
+        max=0.9999,
+        help="Optional cosine similarity threshold for trajectory deduplication & mode-collapse auditing.",
+    ),
+    curriculum_mastery_threshold: float | None = typer.Option(
+        None,
+        "--curriculum-mastery-threshold",
+        min=0.55,
+        max=1.0,
+        help="Optional pass-rate mastery threshold for ZPD curriculum frontier scheduling telemetry.",
+    ),
 ) -> None:
     """Preview, export cluster launch bundles, or execute rank-64 Dr. GRPO + CISPO RL."""
     from stateset_agents.core.client_matter_sandbox import load_client_matter_tasks
@@ -499,6 +513,8 @@ def frontier_rl(
                 lora_max_forgetting_drift=lora_max_forgetting_drift,
                 reward_hacking_max_length_corr=reward_hacking_max_length_corr,
                 tool_sla_p95_ms=tool_sla_p95_ms,
+                diversity_dup_sim_threshold=diversity_dup_sim_threshold,
+                curriculum_mastery_threshold=curriculum_mastery_threshold,
             )
             typer.echo(json.dumps(result.to_dict(), indent=2))
             return
@@ -886,6 +902,11 @@ def benchmark_rl(
         "--reward-hacking-sla-proof/--no-reward-hacking-sla-proof",
         help="Include verifier reward-hacking auditor and tool-call latency/cost SLA circuit-breaker proof.",
     ),
+    diversity_curriculum_proof: bool = typer.Option(
+        True,
+        "--diversity-curriculum-proof/--no-diversity-curriculum-proof",
+        help="Include trajectory deduplication / mode-collapse guard and ZPD curriculum frontier proof.",
+    ),
 ) -> None:
     """Run a controlled multi-algorithm RL benchmark scorecard (dr_cispo vs gspo vs dapo vs grpo)."""
     from stateset_agents.evaluation.rl_benchmark import (
@@ -918,6 +939,7 @@ def benchmark_rl(
             include_kv_multi_agent_proof=kv_multi_agent_proof,
             include_context_lora_proof=context_lora_proof,
             include_reward_hacking_sla_proof=reward_hacking_sla_proof,
+            include_diversity_curriculum_proof=diversity_curriculum_proof,
         )
         scorecard = run_rl_benchmark(cfg, output_dir=output_dir)
         if as_markdown:

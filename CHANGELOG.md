@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Trajectory Diversity Mode-Collapse Guard & ZPD Curriculum Frontier Scheduler** (`stateset_agents/training/diversity_and_curriculum.py`, `stateset_agents/training/frontier_rl.py`, `stateset_agents/cli_frontier.py`):
+  - Added zero-eager-`torch` `TrajectoryDiversityConfig`, `TrajectoryDiversityReport`, `audit_trajectory_diversity` (L2-normalized pairwise cosine similarity, greedy reward-priority rollout deduplication, Hill effective unique trajectory count, adaptive sampling temperature scaling `1.00x / 1.15x / 1.35x`, and `DIVERSITY_HEALTHY` / `REDUNDANCY_WARN` / `MODE_COLLAPSE` verdicts), and `CurriculumFrontierConfig`, `CurriculumFrontierReport`, `schedule_curriculum_frontier` (Zone-of-Proximal-Development `4*p*(1-p)` frontier scoring, reward variance & staleness weighting, mastery/stuck retirement gating, minimum exploration floor, normalized sampling probabilities, and `FRONTIER_OPTIMAL` / `SATURATED_EASY` / `STUCK_HARD` verdicts).
+  - Wired per-round `diversity_verdict`, `diversity_effective_ratio`, and `curriculum_frontier_verdict` telemetry on `FrontierRLRoundSummary`, keyword-only `diversity_dup_sim_threshold` and `curriculum_mastery_threshold` into `FrontierRLRunner.train_client_matters`, and `--diversity-dup-sim-threshold`, `--curriculum-mastery-threshold`, and `--diversity-curriculum-proof` CLI flags.
+- **Rust Core `stateset_rl_core` v0.17.0 — 36 Rayon-Parallel Native Kernels** (`rust_core/`, `stateset_agents/core/rust_accelerator.py`):
+  - Added zero-copy `compute_trajectory_diversity_audit` (**221.65x** vs. NumPy fallback, `3.55e-15` max abs error) and `compute_curriculum_frontier_schedule` (**15.53x** vs. NumPy fallback, `4.33e-15` max abs error) with bit-exact Python/NumPy fallbacks — **55/55** native Cargo tests passing and all **36** kernels benchmarked in `stateset-agents rl --rust-bench`.
+- **18-Section Tamper-Evident `benchmark-rl` Scorecard** (`stateset_agents/evaluation/rl_benchmark.py`, `stateset_agents/cli_frontier.py`, `benchmark_results/controlled_frontier_rl/v1_16_diversity_curriculum_scorecard/`):
+  - Added deterministic Section 17 (`DiversityCurriculumProofResult`, `--diversity-curriculum-proof`), shifting the 36-kernel Rust micro-benchmark to Section 18: Trajectory Diversity Guard separates a diverse batch (`DIVERSITY_HEALTHY`, effective count `4.00`) from a mode-collapsed duplicate batch (`MODE_COLLAPSE`, `1/4` unique, `1.35x` temp scale, live dedup-reweighted PyTorch Param Δ L2 `0.452536`), while ZPD Curriculum Frontier Scheduler concentrates **91.46%** sampling mass on frontier tasks (`FRONTIER_OPTIMAL`, mastered task retired to `2.13%` exploration floor) and distinguishes `SATURATED_EASY` vs. `STUCK_HARD`.
+- **3D Weight Studio Live RL Cockpit v1.16, 72 Stdio / 65 HTTP MCP Tools & `@stateset/agents@1.16.0` Parity** (`stateset_agents/weight_studio/{router,mcp_bridge}.py`, `static/js/autopilot_panel.js`, `stateset_agents/mcp_server.py`, `npm/`):
+  - Added `POST /api/weight-studio/rl/trajectory-diversity`, `POST /api/weight-studio/rl/curriculum-frontier`, Live Cockpit v1.16 `DIV+ZPD PASS` proof badge card, read-only `studio_trajectory_diversity` and `studio_curriculum_frontier` across HTTP MCP (**65** canonical tools) & Stdio MCP (**72** annotated tools), and typed `auditTrajectoryDiversity` / `scheduleCurriculumFrontier` methods plus `include_diversity_curriculum_proof` support in `@stateset/agents@1.16.0`.
+  - Ratcheted strict `mypy` allowlist coverage to **439/439** packaged Python modules (`ALLOWLIST_FLOOR = 439`).
+
 ## [1.15.0] - 2026-12-02 — Verifier Reward-Hacking Auditor, Tool-Call Latency/Cost SLA Circuit Breaker & Rust Core v0.16.0 (34 Kernels)
 
 ### Added

@@ -5601,6 +5601,431 @@ def compute_tool_sla_routing(
     }
 
 
+def compute_trajectory_diversity_audit(
+    trajectory_embeddings: list[list[float]] | np.ndarray,
+    *,
+    trajectory_rewards: list[float] | np.ndarray | None = None,
+    dup_sim_threshold: float = 0.92,
+    collapse_dup_fraction: float = 0.50,
+    min_effective_diversity: float = 0.35,
+) -> dict[str, Any]:
+    """Audit rollout diversity via pairwise cosine similarity, deduplication & collapse guard."""
+    emb_arr = cast(
+        np.ndarray,
+        np.ascontiguousarray(np.asarray(trajectory_embeddings, dtype=np.float64)),
+    )
+    if emb_arr.ndim == 1 and emb_arr.shape[0] == 0:
+        emb_arr = np.zeros((0, 0), dtype=np.float64)
+    if emb_arr.ndim != 2:
+        raise ValueError(
+            "trajectory_embeddings must be a 2D [num_trajectories, embed_dim] array"
+        )
+    n, d = int(emb_arr.shape[0]), int(emb_arr.shape[1])
+
+    rew_arr: np.ndarray | None = None
+    if trajectory_rewards is not None:
+        rew_arr = cast(
+            np.ndarray,
+            np.ascontiguousarray(
+                np.asarray(trajectory_rewards, dtype=np.float64)
+            ).reshape(-1),
+        )
+        if int(rew_arr.shape[0]) != n:
+            raise ValueError(
+                f"trajectory_rewards length must match num_trajectories ({n})"
+            )
+
+    dup_th = min(
+        max(
+            (
+                float(dup_sim_threshold)
+                if math.isfinite(float(dup_sim_threshold))
+                else 0.92
+            ),
+            0.50,
+        ),
+        0.9999,
+    )
+    col_frac = min(
+        max(
+            (
+                float(collapse_dup_fraction)
+                if math.isfinite(float(collapse_dup_fraction))
+                else 0.50
+            ),
+            0.10,
+        ),
+        1.0,
+    )
+    min_div = min(
+        max(
+            (
+                float(min_effective_diversity)
+                if math.isfinite(float(min_effective_diversity))
+                else 0.35
+            ),
+            0.05,
+        ),
+        1.0,
+    )
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_trajectory_diversity_audit"):
+        raw = cast(
+            dict[str, Any],
+            _rust_core.compute_trajectory_diversity_audit(
+                emb_arr,
+                rew_arr,
+                dup_th,
+                col_frac,
+                min_div,
+            ),
+        )
+        raw["rust_accelerated"] = True
+        return raw
+
+    if n == 0 or d == 0:
+        empty = np.zeros((0,), dtype=np.float64)
+        return {
+            "keep_mask": [],
+            "dedup_weights": empty,
+            "max_neighbor_sims": empty.copy(),
+            "duplicate_indices": [],
+            "mean_pairwise_similarity": 0.0,
+            "max_pairwise_similarity": 0.0,
+            "duplicate_fraction": 0.0,
+            "effective_unique_count": 0.0,
+            "effective_unique_ratio": 1.0,
+            "recommended_temp_scale": 1.0,
+            "unique_count": 0,
+            "verdict": "DIVERSITY_HEALTHY",
+            "num_trajectories": 0,
+            "rust_accelerated": False,
+        }
+
+    emb_rows = emb_arr.tolist()
+    rew_list = rew_arr.tolist() if rew_arr is not None else None
+
+    norm_rows: list[list[float]] = []
+    is_zero: list[bool] = []
+    for i in range(n):
+        row = [float(v) if math.isfinite(float(v)) else 0.0 for v in emb_rows[i]]
+        sq = sum(v * v for v in row)
+        if sq > 1e-24:
+            inv = 1.0 / math.sqrt(sq)
+            norm_rows.append([v * inv for v in row])
+            is_zero.append(False)
+        else:
+            norm_rows.append([0.0] * d)
+            is_zero.append(True)
+
+    def _pair_sim(i: int, j: int) -> float:
+        if i == j:
+            return 1.0
+        if is_zero[i] or is_zero[j]:
+            return 1.0 if (is_zero[i] and is_zero[j]) else 0.0
+        dot = sum(norm_rows[i][k] * norm_rows[j][k] for k in range(d))
+        return min(max(dot, -1.0), 1.0)
+
+    dedup_weights: list[float] = []
+    max_neighbor_sims: list[float] = []
+    eff_unique_count = 0.0
+    total_off_sum = 0.0
+    max_pairwise_similarity = 0.0
+
+    for i in range(n):
+        pos_sum = 0.0
+        off_sum = 0.0
+        max_other = -1.0
+        nbr_cnt = 0
+        for j in range(n):
+            s = _pair_sim(i, j)
+            if s > 0.0:
+                pos_sum += s
+            if i != j:
+                off_sum += s
+                if s > max_other:
+                    max_other = s
+            if s >= dup_th - 1e-12:
+                nbr_cnt += 1
+        dedup_weights.append(1.0 / float(max(nbr_cnt, 1)))
+        max_o = 0.0 if n <= 1 else max_other
+        max_neighbor_sims.append(max_o)
+        eff_unique_count += 1.0 / max(pos_sum, 1.0)
+        total_off_sum += off_sum
+        if max_o > max_pairwise_similarity:
+            max_pairwise_similarity = max_o
+
+    mean_pairwise_similarity = 0.0 if n <= 1 else total_off_sum / float(n * (n - 1))
+
+    def _rew_key(idx: int) -> tuple[float, int]:
+        if rew_list is not None and math.isfinite(float(rew_list[idx])):
+            return (-float(rew_list[idx]), idx)
+        return (0.0, idx)
+
+    order = sorted(range(n), key=_rew_key)
+    keep_mask = [False] * n
+    kept_indices: list[int] = []
+    duplicate_indices: list[int] = []
+    for i in order:
+        if any(_pair_sim(i, k) >= dup_th - 1e-12 for k in kept_indices):
+            duplicate_indices.append(i)
+        else:
+            keep_mask[i] = True
+            kept_indices.append(i)
+    duplicate_indices.sort()
+
+    unique_count = len(kept_indices)
+    nf = float(n)
+    duplicate_fraction = float(n - unique_count) / nf
+    effective_unique_ratio = min(max(eff_unique_count / nf, 0.0), 1.0)
+
+    if n >= 2 and (
+        duplicate_fraction >= col_frac - 1e-12
+        or effective_unique_ratio < min_div * 0.65 - 1e-12
+        or mean_pairwise_similarity > dup_th - 1e-12
+    ):
+        verdict = "MODE_COLLAPSE"
+        recommended_temp_scale = 1.35
+    elif n >= 2 and (
+        duplicate_fraction >= col_frac * 0.5 - 1e-12
+        or effective_unique_ratio < min_div - 1e-12
+        or mean_pairwise_similarity > dup_th * 0.85
+    ):
+        verdict = "REDUNDANCY_WARN"
+        recommended_temp_scale = 1.15
+    else:
+        verdict = "DIVERSITY_HEALTHY"
+        recommended_temp_scale = 1.0
+
+    return {
+        "keep_mask": keep_mask,
+        "dedup_weights": np.asarray(dedup_weights, dtype=np.float64),
+        "max_neighbor_sims": np.asarray(max_neighbor_sims, dtype=np.float64),
+        "duplicate_indices": duplicate_indices,
+        "mean_pairwise_similarity": mean_pairwise_similarity,
+        "max_pairwise_similarity": max_pairwise_similarity,
+        "duplicate_fraction": duplicate_fraction,
+        "effective_unique_count": eff_unique_count,
+        "effective_unique_ratio": effective_unique_ratio,
+        "recommended_temp_scale": recommended_temp_scale,
+        "unique_count": unique_count,
+        "verdict": verdict,
+        "num_trajectories": n,
+        "rust_accelerated": False,
+    }
+
+
+def compute_curriculum_frontier_schedule(
+    task_pass_rates: list[float] | np.ndarray,
+    *,
+    task_reward_vars: list[float] | np.ndarray | None = None,
+    task_attempts: list[float] | np.ndarray | None = None,
+    task_staleness_rounds: list[float] | np.ndarray | None = None,
+    mastery_threshold: float = 0.90,
+    stuck_threshold: float = 0.05,
+    min_attempts_for_retire: float = 4.0,
+    exploration_floor: float = 0.02,
+) -> dict[str, Any]:
+    """Schedule verifiable RL curriculum tasks by ZPD learning frontier & info gain."""
+    pr_arr = cast(
+        np.ndarray,
+        np.ascontiguousarray(np.asarray(task_pass_rates, dtype=np.float64)).reshape(-1),
+    )
+    m = int(pr_arr.shape[0])
+
+    def _opt_task_1d(
+        vals: list[float] | np.ndarray | None, name: str
+    ) -> np.ndarray | None:
+        if vals is None:
+            return None
+        arr = cast(
+            np.ndarray,
+            np.ascontiguousarray(np.asarray(vals, dtype=np.float64)).reshape(-1),
+        )
+        if int(arr.shape[0]) != m:
+            raise ValueError(f"{name} length must match task_pass_rates ({m})")
+        return arr
+
+    rv_arr = _opt_task_1d(task_reward_vars, "task_reward_vars")
+    att_arr = _opt_task_1d(task_attempts, "task_attempts")
+    st_arr = _opt_task_1d(task_staleness_rounds, "task_staleness_rounds")
+
+    mastery = min(
+        max(
+            (
+                float(mastery_threshold)
+                if math.isfinite(float(mastery_threshold))
+                else 0.90
+            ),
+            0.55,
+        ),
+        1.0,
+    )
+    stuck = min(
+        max(
+            float(stuck_threshold) if math.isfinite(float(stuck_threshold)) else 0.05,
+            0.0,
+        ),
+        0.45,
+    )
+    min_att = min(
+        max(
+            (
+                float(min_attempts_for_retire)
+                if math.isfinite(float(min_attempts_for_retire))
+                else 4.0
+            ),
+            1.0,
+        ),
+        1000.0,
+    )
+    floor_p = min(
+        max(
+            (
+                float(exploration_floor)
+                if math.isfinite(float(exploration_floor))
+                else 0.02
+            ),
+            0.0,
+        ),
+        0.25,
+    )
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_curriculum_frontier_schedule"):
+        raw = cast(
+            dict[str, Any],
+            _rust_core.compute_curriculum_frontier_schedule(
+                pr_arr,
+                rv_arr,
+                att_arr,
+                st_arr,
+                mastery,
+                stuck,
+                min_att,
+                floor_p,
+            ),
+        )
+        raw["rust_accelerated"] = True
+        return raw
+
+    if m == 0:
+        empty = np.zeros((0,), dtype=np.float64)
+        return {
+            "frontier_scores": empty,
+            "sampling_probs": empty.copy(),
+            "task_statuses": [],
+            "frontier_indices": [],
+            "mastered_indices": [],
+            "stuck_indices": [],
+            "mean_pass_rate": 0.0,
+            "frontier_task_fraction": 0.0,
+            "mastered_fraction": 0.0,
+            "stuck_fraction": 0.0,
+            "expected_info_gain": 0.0,
+            "verdict": "FRONTIER_OPTIMAL",
+            "num_tasks": 0,
+            "rust_accelerated": False,
+        }
+
+    pr_list = pr_arr.tolist()
+    rv_list = rv_arr.tolist() if rv_arr is not None else None
+    att_list = att_arr.tolist() if att_arr is not None else None
+    st_list = st_arr.tolist() if st_arr is not None else None
+
+    frontier_scores: list[float] = []
+    task_statuses: list[str] = []
+    raw_weights: list[float] = []
+    frontier_indices: list[int] = []
+    mastered_indices: list[int] = []
+    stuck_indices: list[int] = []
+    sum_p = 0.0
+    sum_w = 0.0
+
+    for i in range(m):
+        pv = float(pr_list[i])
+        p = min(max(pv, 0.0), 1.0) if math.isfinite(pv) else 0.0
+        if rv_list is not None and math.isfinite(float(rv_list[i])):
+            rv = max(float(rv_list[i]), 0.0)
+        else:
+            rv = p * (1.0 - p)
+        if att_list is not None and math.isfinite(float(att_list[i])):
+            att = max(float(att_list[i]), 0.0)
+        else:
+            att = 4.0
+        if st_list is not None and math.isfinite(float(st_list[i])):
+            stale = max(float(st_list[i]), 0.0)
+        else:
+            stale = 0.0
+
+        zpd = 4.0 * p * (1.0 - p)
+        info_gain = min(max(0.65 * zpd + 0.35 * min(4.0 * rv, 1.0), 0.0), 1.0)
+        stale_boost = 1.0 + 0.15 * min(stale, 10.0)
+
+        if att >= min_att - 1e-12 and p >= mastery - 1e-12:
+            status = "MASTERED"
+            rw = 0.05 * stale_boost
+            mastered_indices.append(i)
+        elif att >= min_att - 1e-12 and p <= stuck + 1e-12:
+            status = "STUCK"
+            rw = 0.15 * stale_boost
+            stuck_indices.append(i)
+        elif zpd >= 0.36 - 1e-12:
+            status = "FRONTIER"
+            rw = (0.25 + 0.75 * info_gain) * stale_boost
+            frontier_indices.append(i)
+        else:
+            status = "WARMUP"
+            rw = (0.75 + 0.25 * info_gain) * stale_boost
+
+        frontier_scores.append(info_gain)
+        task_statuses.append(status)
+        raw_weights.append(rw)
+        sum_p += p
+        sum_w += rw
+
+    mf = float(m)
+    eff_floor = min(floor_p, 0.5 / mf)
+    sampling_probs: list[float] = []
+    floored_sum = 0.0
+    for rw in raw_weights:
+        base_p = (rw / sum_w) if sum_w > 1e-18 else (1.0 / mf)
+        fp = max(base_p, eff_floor)
+        sampling_probs.append(fp)
+        floored_sum += fp
+    if floored_sum > 1e-18:
+        sampling_probs = [sp / floored_sum for sp in sampling_probs]
+
+    expected_info_gain = sum(sampling_probs[i] * frontier_scores[i] for i in range(m))
+    mean_pass_rate = sum_p / mf
+    frontier_task_fraction = float(len(frontier_indices)) / mf
+    mastered_fraction = float(len(mastered_indices)) / mf
+    stuck_fraction = float(len(stuck_indices)) / mf
+
+    if mastered_fraction >= 0.60 - 1e-12:
+        verdict = "SATURATED_EASY"
+    elif stuck_fraction >= 0.50 - 1e-12:
+        verdict = "STUCK_HARD"
+    else:
+        verdict = "FRONTIER_OPTIMAL"
+
+    return {
+        "frontier_scores": np.asarray(frontier_scores, dtype=np.float64),
+        "sampling_probs": np.asarray(sampling_probs, dtype=np.float64),
+        "task_statuses": task_statuses,
+        "frontier_indices": frontier_indices,
+        "mastered_indices": mastered_indices,
+        "stuck_indices": stuck_indices,
+        "mean_pass_rate": mean_pass_rate,
+        "frontier_task_fraction": frontier_task_fraction,
+        "mastered_fraction": mastered_fraction,
+        "stuck_fraction": stuck_fraction,
+        "expected_info_gain": expected_info_gain,
+        "verdict": verdict,
+        "num_tasks": m,
+        "rust_accelerated": False,
+    }
+
+
 def compute_reward_statistics(rewards: list[float]) -> dict[str, float]:
     """Compute comprehensive reward statistics."""
     if _RUST_AVAILABLE:
@@ -5771,6 +6196,11 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
     sla_succ = (rng.random((64, 256)) > 0.08).astype(np.float64)
     sla_costs = rng.uniform(0.0005, 0.05, size=(64,)).astype(np.float64)
     sla_lifts = rng.uniform(0.05, 0.95, size=(64,)).astype(np.float64)
+    div_emb = rng.normal(0.0, 1.0, size=(192, 64)).astype(np.float64)
+    div_rew = rng.uniform(0.0, 1.0, size=(192,)).astype(np.float64)
+    cur_pr = rng.uniform(0.0, 1.0, size=(8192,)).astype(np.float64)
+    cur_att = rng.integers(1, 20, size=(8192,)).astype(np.float64)
+    cur_stale = rng.integers(0, 8, size=(8192,)).astype(np.float64)
 
     workloads: list[tuple[str, Any, Any]] = [
         (
@@ -6459,6 +6889,63 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
                 )
             ),
         ),
+        (
+            "compute_trajectory_diversity_audit",
+            lambda: compute_trajectory_diversity_audit(
+                div_emb,
+                trajectory_rewards=div_rew,
+                dup_sim_threshold=0.92,
+                collapse_dup_fraction=0.50,
+                min_effective_diversity=0.35,
+            ),
+            lambda a, b: float(
+                max(
+                    float(
+                        np.max(
+                            np.abs(
+                                np.asarray(a["dedup_weights"], dtype=np.float64)
+                                - np.asarray(b["dedup_weights"], dtype=np.float64)
+                            )
+                        )
+                    ),
+                    abs(
+                        float(a["effective_unique_count"])
+                        - float(b["effective_unique_count"])
+                    ),
+                    abs(
+                        float(a["mean_pairwise_similarity"])
+                        - float(b["mean_pairwise_similarity"])
+                    ),
+                )
+            ),
+        ),
+        (
+            "compute_curriculum_frontier_schedule",
+            lambda: compute_curriculum_frontier_schedule(
+                cur_pr,
+                task_attempts=cur_att,
+                task_staleness_rounds=cur_stale,
+                mastery_threshold=0.90,
+                stuck_threshold=0.05,
+                min_attempts_for_retire=4.0,
+                exploration_floor=0.02,
+            ),
+            lambda a, b: float(
+                max(
+                    float(
+                        np.max(
+                            np.abs(
+                                np.asarray(a["sampling_probs"], dtype=np.float64)
+                                - np.asarray(b["sampling_probs"], dtype=np.float64)
+                            )
+                        )
+                    ),
+                    abs(
+                        float(a["expected_info_gain"]) - float(b["expected_info_gain"])
+                    ),
+                )
+            ),
+        ),
     ]
 
     kernels: dict[str, dict[str, float]] = {}
@@ -6516,6 +7003,8 @@ __all__ = [
     "compute_lora_plasticity_audit",
     "compute_reward_hacking_audit",
     "compute_tool_sla_routing",
+    "compute_trajectory_diversity_audit",
+    "compute_curriculum_frontier_schedule",
     "compute_gae",
     "batch_compute_gae",
     "normalize_rewards",

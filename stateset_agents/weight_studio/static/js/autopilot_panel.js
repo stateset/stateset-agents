@@ -858,6 +858,19 @@ export function initAutopilotAndMcpPanel({
         `SLA ${rh.sla_healthy_verdict ?? '-'}→${rh.sla_circuit_open_verdict ?? '-'} (open=${JSON.stringify(rh.sla_open_circuits ?? [])})`;
       bodyEl.appendChild(rhCard);
     }
+
+    if (sc.diversity_curriculum_proof) {
+      const dc = sc.diversity_curriculum_proof;
+      const dcCard = document.createElement('div');
+      dcCard.style.cssText =
+        'padding:5px 6px;border-radius:5px;background:rgba(56,189,248,0.16);margin-top:4px;font-size:10px;';
+      dcCard.className = 'mono';
+      const dcBadge = dc.proof_passed ? '🎯 DIV+ZPD PASS' : '⚠️ DIV+ZPD CHECK';
+      dcCard.textContent =
+        `${dcBadge} · div ${dc.diverse_verdict ?? '-'} vs ${dc.collapsed_verdict ?? '-'} (temp=${Number(dc.collapsed_temp_scale ?? 1).toFixed(2)}x) · ` +
+        `ZPD frontier=${Math.round(Number(dc.curriculum_frontier_prob_sum ?? 0) * 100)}% (${dc.curriculum_optimal_verdict ?? '-'})`;
+      bodyEl.appendChild(dcCard);
+    }
   };
 
   const loadRlBenchmark = async () => {

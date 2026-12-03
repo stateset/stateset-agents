@@ -119,7 +119,7 @@ def test_rust_v090_bradley_terry_and_paired_bootstrap_bit_exact_parity(
 
     monkeypatch.undo()
     bench = ra.benchmark_rust_kernels(repeats=1)
-    assert len(bench["kernels"]) == 34
+    assert len(bench["kernels"]) == 36
     assert "compute_bradley_terry_ratings" in bench["kernels"]
     assert "compute_paired_bootstrap_promotion" in bench["kernels"]
     for stats in bench["kernels"].values():
@@ -295,7 +295,7 @@ def test_benchmark_rl_section9_and_studio_mcp_cli_parity(tmp_path: Path) -> None
     )
 
     # 2. Weight Studio REST + Streamable HTTP MCP (49 tools) + Stdio MCP (56 tools)
-    assert len(STUDIO_MCP_TOOLS) == 63
+    assert len(STUDIO_MCP_TOOLS) == 65
     assert is_tool_read_only("studio_arena_ratings") is True
     assert is_tool_read_only("studio_promotion_gate") is True
 

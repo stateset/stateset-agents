@@ -232,6 +232,14 @@ const toolSla = await studio.studio.routeToolSlaBudget({
   tool_latencies_ms: [[120, 140, 130], [200, 220, 210]],
   sla_p95_ms: 1500,
 });
+const divAudit = await studio.studio.auditTrajectoryDiversity({
+  trajectory_embeddings: [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+  trajectory_rewards: [0.9, 0.7, 0.5],
+});
+const curriculum = await studio.studio.scheduleCurriculumFrontier({
+  task_pass_rates: [0.5, 0.95, 0.02],
+  task_attempts: [6, 8, 8],
+});
 const scorecard = await studio.studio.runRlBenchmark({
   objectives: ["dr_cispo", "gspo", "dapo", "grpo"],
   rounds: 2,
@@ -250,6 +258,7 @@ const scorecard = await studio.studio.runRlBenchmark({
   include_kv_multi_agent_proof: true,
   include_context_lora_proof: true,
   include_reward_hacking_sla_proof: true,
+  include_diversity_curriculum_proof: true,
 });
 
 // Inspect RL telemetry, query SQLite WAL ledger, and send live Pause/Rollback controls
@@ -264,7 +273,7 @@ const calibration = await studio.studio.auditRewardCalibration();
 
 ## Streamable HTTP MCP Client
 
-Invoke any of StateSet's 63 canonical annotated Weight Studio MCP tools and 8 live `stateset://studio/*` resources over HTTP JSON-RPC via `stateset.mcp`:
+Invoke any of StateSet's 65 canonical annotated Weight Studio MCP tools and 8 live `stateset://studio/*` resources over HTTP JSON-RPC via `stateset.mcp`:
 
 ```js
 await studio.mcp.initialize();

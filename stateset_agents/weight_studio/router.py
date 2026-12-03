@@ -1696,6 +1696,9 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
                 include_reward_hacking_sla_proof=bool(
                     body.get("include_reward_hacking_sla_proof", True)
                 ),
+                include_diversity_curriculum_proof=bool(
+                    body.get("include_diversity_curriculum_proof", True)
+                ),
             )
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -3207,6 +3210,113 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
             summary=(
                 f"Tool SLA Routing ({payload['num_tools']} tools): {payload['verdict']} · "
                 f"open={payload['open_circuit_indices']} · best=#{payload['best_value_tool_index']}"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
+    @api.post("/rl/trajectory-diversity")
+    async def post_rl_trajectory_diversity(request: Request) -> dict[str, Any]:
+        from ..training.diversity_and_curriculum import audit_trajectory_diversity
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        embs = body.get("trajectory_embeddings")
+        if not isinstance(embs, list) or not embs:
+            raise HTTPException(
+                status_code=400,
+                detail="trajectory_embeddings must be a non-empty 2D list.",
+            )
+        raw_rew = body.get("trajectory_rewards")
+        try:
+            res = audit_trajectory_diversity(
+                embs,
+                trajectory_rewards=(
+                    [float(x) for x in raw_rew] if isinstance(raw_rew, list) else None
+                ),
+                dup_sim_threshold=float(body.get("dup_sim_threshold", 0.92)),
+                collapse_dup_fraction=float(body.get("collapse_dup_fraction", 0.50)),
+                min_effective_diversity=float(
+                    body.get("min_effective_diversity", 0.35)
+                ),
+            )
+            payload = res.to_dict()
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt = _rt()
+        rt.events.publish(
+            "rl_trajectory_diversity",
+            source="studio_api",
+            tool="studio_trajectory_diversity",
+            summary=(
+                f"Trajectory Diversity ({payload['unique_count']}/{payload['num_trajectories']} unique): "
+                f"{payload['verdict']} · temp_scale={payload['recommended_temp_scale']:.2f}x"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
+    @api.post("/rl/curriculum-frontier")
+    async def post_rl_curriculum_frontier(request: Request) -> dict[str, Any]:
+        from ..training.diversity_and_curriculum import schedule_curriculum_frontier
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        prs = body.get("task_pass_rates")
+        if not isinstance(prs, list) or not prs:
+            raise HTTPException(
+                status_code=400,
+                detail="task_pass_rates must be a non-empty list.",
+            )
+        raw_rv = body.get("task_reward_vars")
+        raw_att = body.get("task_attempts")
+        raw_st = body.get("task_staleness_rounds")
+        try:
+            res = schedule_curriculum_frontier(
+                [float(x) for x in prs],
+                task_reward_vars=(
+                    [float(x) for x in raw_rv] if isinstance(raw_rv, list) else None
+                ),
+                task_attempts=(
+                    [float(x) for x in raw_att] if isinstance(raw_att, list) else None
+                ),
+                task_staleness_rounds=(
+                    [float(x) for x in raw_st] if isinstance(raw_st, list) else None
+                ),
+                mastery_threshold=float(body.get("mastery_threshold", 0.90)),
+                stuck_threshold=float(body.get("stuck_threshold", 0.05)),
+                min_attempts_for_retire=float(body.get("min_attempts_for_retire", 4.0)),
+                exploration_floor=float(body.get("exploration_floor", 0.02)),
+            )
+            payload = res.to_dict()
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt = _rt()
+        rt.events.publish(
+            "rl_curriculum_frontier",
+            source="studio_api",
+            tool="studio_curriculum_frontier",
+            summary=(
+                f"Curriculum Frontier ({payload['num_tasks']} tasks): {payload['verdict']} · "
+                f"info_gain={payload['expected_info_gain']:.3f}"
             ),
             mutated=False,
             pulse="forward",

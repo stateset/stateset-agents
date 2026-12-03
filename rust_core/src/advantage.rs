@@ -5408,6 +5408,427 @@ pub fn compute_tool_sla_routing_internal(
     }
 }
 
+/// Output of synthetic trajectory deduplication & policy-diversity mode-collapse guard.
+#[derive(Debug, Clone)]
+pub struct TrajectoryDiversityAuditResult {
+    pub keep_mask: Vec<bool>,
+    pub dedup_weights: Vec<f64>,
+    pub max_neighbor_sims: Vec<f64>,
+    pub duplicate_indices: Vec<usize>,
+    pub mean_pairwise_similarity: f64,
+    pub max_pairwise_similarity: f64,
+    pub duplicate_fraction: f64,
+    pub effective_unique_count: f64,
+    pub effective_unique_ratio: f64,
+    pub recommended_temp_scale: f64,
+    pub unique_count: usize,
+    pub verdict: String,
+    pub num_trajectories: usize,
+}
+
+/// Audit rollout group diversity via L2-normalized pairwise cosine similarity,
+/// greedy reward-priority deduplication, Hill effective diversity, and collapse gating.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_trajectory_diversity_audit_internal(
+    trajectory_embeddings: &[f64],
+    trajectory_rewards: &[f64],
+    num_trajectories: usize,
+    embed_dim: usize,
+    dup_sim_threshold: f64,
+    collapse_dup_fraction: f64,
+    min_effective_diversity: f64,
+) -> TrajectoryDiversityAuditResult {
+    let dup_th = if dup_sim_threshold.is_finite() {
+        dup_sim_threshold.clamp(0.50, 0.9999)
+    } else {
+        0.92
+    };
+    let col_frac = if collapse_dup_fraction.is_finite() {
+        collapse_dup_fraction.clamp(0.10, 1.0)
+    } else {
+        0.50
+    };
+    let min_div = if min_effective_diversity.is_finite() {
+        min_effective_diversity.clamp(0.05, 1.0)
+    } else {
+        0.35
+    };
+
+    if num_trajectories == 0
+        || embed_dim == 0
+        || trajectory_embeddings.len() < num_trajectories * embed_dim
+    {
+        return TrajectoryDiversityAuditResult {
+            keep_mask: vec![],
+            dedup_weights: vec![],
+            max_neighbor_sims: vec![],
+            duplicate_indices: vec![],
+            mean_pairwise_similarity: 0.0,
+            max_pairwise_similarity: 0.0,
+            duplicate_fraction: 0.0,
+            effective_unique_count: 0.0,
+            effective_unique_ratio: 1.0,
+            recommended_temp_scale: 1.0,
+            unique_count: 0,
+            verdict: "DIVERSITY_HEALTHY".to_string(),
+            num_trajectories: 0,
+        };
+    }
+
+    let n = num_trajectories;
+    let d = embed_dim;
+    let has_rew = trajectory_rewards.len() == n;
+
+    // L2-normalize embeddings
+    let mut norm_emb = vec![0.0_f64; n * d];
+    let mut is_zero = vec![false; n];
+    for i in 0..n {
+        let src = &trajectory_embeddings[i * d..(i + 1) * d];
+        let mut sq = 0.0_f64;
+        for &v in src {
+            let fv = if v.is_finite() { v } else { 0.0 };
+            sq += fv * fv;
+        }
+        if sq > 1e-24 {
+            let inv = 1.0 / sq.sqrt();
+            for j in 0..d {
+                let fv = if src[j].is_finite() { src[j] } else { 0.0 };
+                norm_emb[i * d + j] = fv * inv;
+            }
+        } else {
+            is_zero[i] = true;
+        }
+    }
+
+    let pair_sim = |i: usize, j: usize| -> f64 {
+        if i == j {
+            return 1.0;
+        }
+        if is_zero[i] || is_zero[j] {
+            return if is_zero[i] && is_zero[j] { 1.0 } else { 0.0 };
+        }
+        let a = &norm_emb[i * d..(i + 1) * d];
+        let b = &norm_emb[j * d..(j + 1) * d];
+        let mut dot = 0.0_f64;
+        for k in 0..d {
+            dot += a[k] * b[k];
+        }
+        dot.clamp(-1.0, 1.0)
+    };
+
+    let row_stats: Vec<(f64, f64, f64, f64)> = (0..n)
+        .into_par_iter()
+        .map(|i| {
+            let mut pos_sum = 0.0_f64;
+            let mut off_sum = 0.0_f64;
+            let mut max_other = -1.0_f64;
+            let mut nbr_cnt = 0usize;
+            for j in 0..n {
+                let s = pair_sim(i, j);
+                if s > 0.0 {
+                    pos_sum += s;
+                }
+                if i != j {
+                    off_sum += s;
+                    if s > max_other {
+                        max_other = s;
+                    }
+                }
+                if s >= dup_th - 1e-12 {
+                    nbr_cnt += 1;
+                }
+            }
+            let dedup_w = 1.0 / (nbr_cnt.max(1) as f64);
+            let max_o = if n <= 1 { 0.0 } else { max_other };
+            (pos_sum.max(1.0), off_sum, max_o, dedup_w)
+        })
+        .collect();
+
+    let mut dedup_weights = Vec::with_capacity(n);
+    let mut max_neighbor_sims = Vec::with_capacity(n);
+    let mut eff_unique_count = 0.0_f64;
+    let mut total_off_sum = 0.0_f64;
+    let mut max_pairwise_similarity = 0.0_f64;
+
+    for (pos_s, off_s, max_o, dw) in row_stats {
+        dedup_weights.push(dw);
+        max_neighbor_sims.push(max_o);
+        eff_unique_count += 1.0 / pos_s;
+        total_off_sum += off_s;
+        if max_o > max_pairwise_similarity {
+            max_pairwise_similarity = max_o;
+        }
+    }
+
+    let mean_pairwise_similarity = if n <= 1 {
+        0.0
+    } else {
+        total_off_sum / ((n * (n - 1)) as f64)
+    };
+
+    // Greedy reward-priority deduplication
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| {
+        let ra = if has_rew && trajectory_rewards[a].is_finite() {
+            trajectory_rewards[a]
+        } else {
+            0.0
+        };
+        let rb = if has_rew && trajectory_rewards[b].is_finite() {
+            trajectory_rewards[b]
+        } else {
+            0.0
+        };
+        rb.partial_cmp(&ra)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.cmp(&b))
+    });
+
+    let mut keep_mask = vec![false; n];
+    let mut kept_indices: Vec<usize> = Vec::with_capacity(n);
+    let mut duplicate_indices: Vec<usize> = Vec::new();
+    for i in order {
+        let mut is_dup = false;
+        for &k in &kept_indices {
+            if pair_sim(i, k) >= dup_th - 1e-12 {
+                is_dup = true;
+                break;
+            }
+        }
+        if is_dup {
+            duplicate_indices.push(i);
+        } else {
+            keep_mask[i] = true;
+            kept_indices.push(i);
+        }
+    }
+    duplicate_indices.sort_unstable();
+
+    let unique_count = kept_indices.len();
+    let nf = n as f64;
+    let duplicate_fraction = (n - unique_count) as f64 / nf;
+    let effective_unique_ratio = (eff_unique_count / nf).clamp(0.0, 1.0);
+
+    let (verdict, recommended_temp_scale) = if n >= 2
+        && (duplicate_fraction >= col_frac - 1e-12
+            || effective_unique_ratio < min_div * 0.65 - 1e-12
+            || mean_pairwise_similarity > dup_th - 1e-12)
+    {
+        ("MODE_COLLAPSE", 1.35)
+    } else if n >= 2
+        && (duplicate_fraction >= col_frac * 0.5 - 1e-12
+            || effective_unique_ratio < min_div - 1e-12
+            || mean_pairwise_similarity > dup_th * 0.85)
+    {
+        ("REDUNDANCY_WARN", 1.15)
+    } else {
+        ("DIVERSITY_HEALTHY", 1.0)
+    };
+
+    TrajectoryDiversityAuditResult {
+        keep_mask,
+        dedup_weights,
+        max_neighbor_sims,
+        duplicate_indices,
+        mean_pairwise_similarity,
+        max_pairwise_similarity,
+        duplicate_fraction,
+        effective_unique_count: eff_unique_count,
+        effective_unique_ratio,
+        recommended_temp_scale,
+        unique_count,
+        verdict: verdict.to_string(),
+        num_trajectories: n,
+    }
+}
+
+/// Output of verifiable curriculum frontier ZPD scheduler.
+#[derive(Debug, Clone)]
+pub struct CurriculumFrontierScheduleResult {
+    pub frontier_scores: Vec<f64>,
+    pub sampling_probs: Vec<f64>,
+    pub task_statuses: Vec<String>,
+    pub frontier_indices: Vec<usize>,
+    pub mastered_indices: Vec<usize>,
+    pub stuck_indices: Vec<usize>,
+    pub mean_pass_rate: f64,
+    pub frontier_task_fraction: f64,
+    pub mastered_fraction: f64,
+    pub stuck_fraction: f64,
+    pub expected_info_gain: f64,
+    pub verdict: String,
+    pub num_tasks: usize,
+}
+
+/// Schedule verifiable RL curriculum tasks by Zone-of-Proximal-Development
+/// learning-frontier score `4 * p * (1 - p)`, reward variance, and staleness.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_curriculum_frontier_schedule_internal(
+    task_pass_rates: &[f64],
+    task_reward_vars: &[f64],
+    task_attempts: &[f64],
+    task_staleness_rounds: &[f64],
+    mastery_threshold: f64,
+    stuck_threshold: f64,
+    min_attempts_for_retire: f64,
+    exploration_floor: f64,
+) -> CurriculumFrontierScheduleResult {
+    let m = task_pass_rates.len();
+    let mastery = if mastery_threshold.is_finite() {
+        mastery_threshold.clamp(0.55, 1.0)
+    } else {
+        0.90
+    };
+    let stuck = if stuck_threshold.is_finite() {
+        stuck_threshold.clamp(0.0, 0.45)
+    } else {
+        0.05
+    };
+    let min_att = if min_attempts_for_retire.is_finite() {
+        min_attempts_for_retire.clamp(1.0, 1000.0)
+    } else {
+        4.0
+    };
+    let floor_p = if exploration_floor.is_finite() {
+        exploration_floor.clamp(0.0, 0.25)
+    } else {
+        0.02
+    };
+
+    if m == 0 {
+        return CurriculumFrontierScheduleResult {
+            frontier_scores: vec![],
+            sampling_probs: vec![],
+            task_statuses: vec![],
+            frontier_indices: vec![],
+            mastered_indices: vec![],
+            stuck_indices: vec![],
+            mean_pass_rate: 0.0,
+            frontier_task_fraction: 0.0,
+            mastered_fraction: 0.0,
+            stuck_fraction: 0.0,
+            expected_info_gain: 0.0,
+            verdict: "FRONTIER_OPTIMAL".to_string(),
+            num_tasks: 0,
+        };
+    }
+
+    let has_var = task_reward_vars.len() == m;
+    let has_att = task_attempts.len() == m;
+    let has_stale = task_staleness_rounds.len() == m;
+
+    let per_task: Vec<(f64, f64, &'static str, f64)> = (0..m)
+        .into_par_iter()
+        .map(|i| {
+            let p = if task_pass_rates[i].is_finite() {
+                task_pass_rates[i].clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let rv = if has_var && task_reward_vars[i].is_finite() {
+                task_reward_vars[i].max(0.0)
+            } else {
+                p * (1.0 - p)
+            };
+            let att = if has_att && task_attempts[i].is_finite() {
+                task_attempts[i].max(0.0)
+            } else {
+                4.0
+            };
+            let stale = if has_stale && task_staleness_rounds[i].is_finite() {
+                task_staleness_rounds[i].max(0.0)
+            } else {
+                0.0
+            };
+            let zpd = 4.0 * p * (1.0 - p);
+            let info_gain = (0.65 * zpd + 0.35 * (4.0 * rv).min(1.0)).clamp(0.0, 1.0);
+            let stale_boost = 1.0 + 0.15 * stale.min(10.0);
+
+            let (status, raw_w) = if att >= min_att - 1e-12 && p >= mastery - 1e-12 {
+                ("MASTERED", 0.05 * stale_boost)
+            } else if att >= min_att - 1e-12 && p <= stuck + 1e-12 {
+                ("STUCK", 0.15 * stale_boost)
+            } else if zpd >= 0.36 - 1e-12 {
+                ("FRONTIER", (0.25 + 0.75 * info_gain) * stale_boost)
+            } else {
+                ("WARMUP", (0.75 + 0.25 * info_gain) * stale_boost)
+            };
+            (p, info_gain, status, raw_w)
+        })
+        .collect();
+
+    let mut frontier_scores = Vec::with_capacity(m);
+    let mut task_statuses = Vec::with_capacity(m);
+    let mut raw_weights = Vec::with_capacity(m);
+    let mut frontier_indices = Vec::new();
+    let mut mastered_indices = Vec::new();
+    let mut stuck_indices = Vec::new();
+    let mut sum_p = 0.0_f64;
+    let mut sum_w = 0.0_f64;
+
+    for (i, (p, ig, st, rw)) in per_task.into_iter().enumerate() {
+        frontier_scores.push(ig);
+        task_statuses.push(st.to_string());
+        raw_weights.push(rw);
+        sum_p += p;
+        sum_w += rw;
+        match st {
+            "FRONTIER" => frontier_indices.push(i),
+            "MASTERED" => mastered_indices.push(i),
+            "STUCK" => stuck_indices.push(i),
+            _ => {}
+        }
+    }
+
+    let mf = m as f64;
+    let eff_floor = floor_p.min(0.5 / mf);
+    let mut sampling_probs = Vec::with_capacity(m);
+    let mut floored_sum = 0.0_f64;
+    for &rw in &raw_weights {
+        let base_p = if sum_w > 1e-18 { rw / sum_w } else { 1.0 / mf };
+        let fp = base_p.max(eff_floor);
+        sampling_probs.push(fp);
+        floored_sum += fp;
+    }
+    if floored_sum > 1e-18 {
+        for sp in &mut sampling_probs {
+            *sp /= floored_sum;
+        }
+    }
+
+    let expected_info_gain: f64 = (0..m)
+        .map(|i| sampling_probs[i] * frontier_scores[i])
+        .sum();
+    let mean_pass_rate = sum_p / mf;
+    let frontier_task_fraction = frontier_indices.len() as f64 / mf;
+    let mastered_fraction = mastered_indices.len() as f64 / mf;
+    let stuck_fraction = stuck_indices.len() as f64 / mf;
+
+    let verdict = if mastered_fraction >= 0.60 - 1e-12 {
+        "SATURATED_EASY"
+    } else if stuck_fraction >= 0.50 - 1e-12 {
+        "STUCK_HARD"
+    } else {
+        "FRONTIER_OPTIMAL"
+    };
+
+    CurriculumFrontierScheduleResult {
+        frontier_scores,
+        sampling_probs,
+        task_statuses,
+        frontier_indices,
+        mastered_indices,
+        stuck_indices,
+        mean_pass_rate,
+        frontier_task_fraction,
+        mastered_fraction,
+        stuck_fraction,
+        expected_info_gain,
+        verdict: verdict.to_string(),
+        num_tasks: m,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6365,5 +6786,89 @@ mod tests {
         assert_eq!(bad.circuit_states[1], "OPEN");
         assert!((bad.routing_weights[1] - 0.0).abs() < 1e-12);
         assert!((bad.routing_weights[0] + bad.routing_weights[2] - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_trajectory_diversity_audit_healthy_vs_mode_collapse() {
+        // 4 orthogonal trajectories -> DIVERSITY_HEALTHY, effective_unique_count == 4.0
+        let ortho = vec![
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        let ok = compute_trajectory_diversity_audit_internal(
+            &ortho, &[0.9, 0.8, 0.7, 0.6], 4, 4, 0.92, 0.50, 0.35,
+        );
+        assert_eq!(ok.verdict, "DIVERSITY_HEALTHY");
+        assert_eq!(ok.unique_count, 4);
+        assert!((ok.effective_unique_count - 4.0).abs() < 1e-12);
+        assert!((ok.recommended_temp_scale - 1.0).abs() < 1e-12);
+
+        // 4 identical clones -> MODE_COLLAPSE, keeps highest-reward index 2, temp_scale == 1.35
+        let clones = vec![
+            1.0, 0.2, 0.0, 0.0,
+            1.0, 0.2, 0.0, 0.0,
+            1.0, 0.2, 0.0, 0.0,
+            1.0, 0.2, 0.0, 0.0,
+        ];
+        let bad = compute_trajectory_diversity_audit_internal(
+            &clones, &[0.2, 0.5, 0.95, 0.1], 4, 4, 0.92, 0.50, 0.35,
+        );
+        assert_eq!(bad.verdict, "MODE_COLLAPSE");
+        assert_eq!(bad.unique_count, 1);
+        assert!(bad.keep_mask[2]);
+        assert!(!bad.keep_mask[0] && !bad.keep_mask[1] && !bad.keep_mask[3]);
+        assert!((bad.effective_unique_count - 1.0).abs() < 1e-12);
+        assert!((bad.recommended_temp_scale - 1.35).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_curriculum_frontier_schedule_optimal_saturated_and_stuck() {
+        // Mixed pool: 1 mastered, 2 frontier (0.50, 0.45), 1 stuck
+        let res = compute_curriculum_frontier_schedule_internal(
+            &[0.96, 0.50, 0.45, 0.02],
+            &[],
+            &[8.0, 8.0, 8.0, 8.0],
+            &[0.0, 1.0, 0.0, 0.0],
+            0.90,
+            0.05,
+            4.0,
+            0.02,
+        );
+        assert_eq!(res.verdict, "FRONTIER_OPTIMAL");
+        assert_eq!(res.mastered_indices, vec![0]);
+        assert_eq!(res.frontier_indices, vec![1, 2]);
+        assert_eq!(res.stuck_indices, vec![3]);
+        assert!(res.sampling_probs[1] > res.sampling_probs[0]);
+        assert!(res.sampling_probs[2] > res.sampling_probs[3]);
+        let p_sum: f64 = res.sampling_probs.iter().sum();
+        assert!((p_sum - 1.0).abs() < 1e-12);
+
+        // Saturated easy pool -> SATURATED_EASY
+        let easy = compute_curriculum_frontier_schedule_internal(
+            &[0.95, 0.98, 0.92, 0.50],
+            &[],
+            &[10.0; 4],
+            &[],
+            0.90,
+            0.05,
+            4.0,
+            0.02,
+        );
+        assert_eq!(easy.verdict, "SATURATED_EASY");
+
+        // Stuck hard pool -> STUCK_HARD
+        let hard = compute_curriculum_frontier_schedule_internal(
+            &[0.0, 0.02, 0.04, 0.50],
+            &[],
+            &[10.0; 4],
+            &[],
+            0.90,
+            0.05,
+            4.0,
+            0.02,
+        );
+        assert_eq!(hard.verdict, "STUCK_HARD");
     }
 }

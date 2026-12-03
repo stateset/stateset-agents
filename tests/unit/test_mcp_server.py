@@ -697,6 +697,8 @@ class TestLiveProtocolSession:
                     "studio_lora_plasticity",
                     "studio_reward_hacking_audit",
                     "studio_tool_sla_routing",
+                    "studio_trajectory_diversity",
+                    "studio_curriculum_frontier",
                 }
                 assert set(tool_by_name) == expected_tools
                 assert len(tools_result.tools) == len(expected_tools)

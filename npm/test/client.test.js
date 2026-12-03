@@ -404,8 +404,22 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
     ],
     sla_p95_ms: 1500,
   });
+  await client.studio.auditTrajectoryDiversity({
+    trajectory_embeddings: [
+      [1.0, 0.0, 0.0, 0.0],
+      [0.0, 1.0, 0.0, 0.0],
+      [0.0, 0.0, 1.0, 0.0],
+    ],
+    trajectory_rewards: [0.9, 0.7, 0.5],
+    dup_sim_threshold: 0.92,
+  });
+  await client.studio.scheduleCurriculumFrontier({
+    task_pass_rates: [0.5, 0.95, 0.02],
+    task_attempts: [6, 8, 8],
+    mastery_threshold: 0.9,
+  });
 
-  assert.equal(calls.length, 40);
+  assert.equal(calls.length, 42);
   assert.equal(
     calls[0].url,
     "http://127.0.0.1:8765/api/weight-studio/rl/telemetry?limit=25&run_name=gspo-1",
@@ -515,4 +529,10 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
   assert.equal(calls[39].url, "http://127.0.0.1:8765/api/weight-studio/rl/tool-sla-routing");
   assert.equal(calls[39].method, "POST");
   assert.equal(calls[39].body.sla_p95_ms, 1500);
+  assert.equal(calls[40].url, "http://127.0.0.1:8765/api/weight-studio/rl/trajectory-diversity");
+  assert.equal(calls[40].method, "POST");
+  assert.equal(calls[40].body.dup_sim_threshold, 0.92);
+  assert.equal(calls[41].url, "http://127.0.0.1:8765/api/weight-studio/rl/curriculum-frontier");
+  assert.equal(calls[41].method, "POST");
+  assert.equal(calls[41].body.mastery_threshold, 0.9);
 });

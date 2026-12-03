@@ -152,6 +152,26 @@ export interface RlBenchmarkRequest {
   include_kv_multi_agent_proof?: boolean;
   include_context_lora_proof?: boolean;
   include_reward_hacking_sla_proof?: boolean;
+  include_diversity_curriculum_proof?: boolean;
+}
+
+export interface TrajectoryDiversityRequest {
+  trajectory_embeddings: number[][];
+  trajectory_rewards?: number[];
+  dup_sim_threshold?: number;
+  collapse_dup_fraction?: number;
+  min_effective_diversity?: number;
+}
+
+export interface CurriculumFrontierRequest {
+  task_pass_rates: number[];
+  task_reward_vars?: number[];
+  task_attempts?: number[];
+  task_staleness_rounds?: number[];
+  mastery_threshold?: number;
+  stuck_threshold?: number;
+  min_attempts_for_retire?: number;
+  exploration_floor?: number;
 }
 
 export interface RewardHackingAuditRequest {
@@ -590,6 +610,14 @@ export class WeightStudioClient {
   ): Promise<T>;
   routeToolSlaBudget<T = Record<string, unknown>>(
     body: ToolSlaRoutingRequest,
+    options?: RequestOptions,
+  ): Promise<T>;
+  auditTrajectoryDiversity<T = Record<string, unknown>>(
+    body: TrajectoryDiversityRequest,
+    options?: RequestOptions,
+  ): Promise<T>;
+  scheduleCurriculumFrontier<T = Record<string, unknown>>(
+    body: CurriculumFrontierRequest,
     options?: RequestOptions,
   ): Promise<T>;
 }

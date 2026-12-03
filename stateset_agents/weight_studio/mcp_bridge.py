@@ -632,6 +632,7 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
             "include_kv_multi_agent_proof": {"type": "boolean", "default": True},
             "include_context_lora_proof": {"type": "boolean", "default": True},
             "include_reward_hacking_sla_proof": {"type": "boolean", "default": True},
+            "include_diversity_curriculum_proof": {"type": "boolean", "default": True},
         },
         [],
         read_only=True,
@@ -1073,6 +1074,35 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
             "budget_usd_per_episode": {"type": "number", "default": 0.10},
         },
         ["tool_latencies_ms"],
+        read_only=True,
+    ),
+    _tool_spec(
+        "studio_trajectory_diversity",
+        "Audit rollout group diversity via L2-normalized pairwise cosine similarity, greedy reward-priority deduplication, Hill effective diversity, and DIVERSITY_HEALTHY/REDUNDANCY_WARN/MODE_COLLAPSE verdict with temperature scaling via Rust v0.17.0.",
+        {
+            "trajectory_embeddings": {"type": "array"},
+            "trajectory_rewards": {"type": "array", "items": {"type": "number"}},
+            "dup_sim_threshold": {"type": "number", "default": 0.92},
+            "collapse_dup_fraction": {"type": "number", "default": 0.50},
+            "min_effective_diversity": {"type": "number", "default": 0.35},
+        },
+        ["trajectory_embeddings"],
+        read_only=True,
+    ),
+    _tool_spec(
+        "studio_curriculum_frontier",
+        "Schedule verifiable RL curriculum tasks by Zone-of-Proximal-Development frontier score 4*p*(1-p), reward variance, and staleness, returning sampling probabilities, retirement sets, and FRONTIER_OPTIMAL/SATURATED_EASY/STUCK_HARD verdict via Rust v0.17.0.",
+        {
+            "task_pass_rates": {"type": "array", "items": {"type": "number"}},
+            "task_reward_vars": {"type": "array", "items": {"type": "number"}},
+            "task_attempts": {"type": "array", "items": {"type": "number"}},
+            "task_staleness_rounds": {"type": "array", "items": {"type": "number"}},
+            "mastery_threshold": {"type": "number", "default": 0.90},
+            "stuck_threshold": {"type": "number", "default": 0.05},
+            "min_attempts_for_retire": {"type": "number", "default": 4.0},
+            "exploration_floor": {"type": "number", "default": 0.02},
+        },
+        ["task_pass_rates"],
         read_only=True,
     ),
 ]
@@ -2227,6 +2257,9 @@ def _dispatch_studio_tool(
             include_reward_hacking_sla_proof=bool(
                 args.get("include_reward_hacking_sla_proof", True)
             ),
+            include_diversity_curriculum_proof=bool(
+                args.get("include_diversity_curriculum_proof", True)
+            ),
         )
         scorecard = run_rl_benchmark(bench_cfg)
         payload = scorecard.to_dict()
@@ -3106,6 +3139,63 @@ def _dispatch_studio_tool(
             False,
             "forward",
             f"Tool SLA Routing ({sla_payload['num_tools']} tools): {sla_payload['verdict']} (open={sla_payload['open_circuit_indices']})",
+        )
+
+    if name == "studio_trajectory_diversity":
+        from ..training.diversity_and_curriculum import audit_trajectory_diversity
+
+        emb_in = args.get("trajectory_embeddings")
+        if not isinstance(emb_in, list) or not emb_in:
+            raise ValueError("trajectory_embeddings must be a non-empty 2D list")
+        rew_in = args.get("trajectory_rewards")
+        div_out = audit_trajectory_diversity(
+            emb_in,
+            trajectory_rewards=(
+                [float(x) for x in rew_in] if isinstance(rew_in, list) else None
+            ),
+            dup_sim_threshold=float(args.get("dup_sim_threshold", 0.92)),
+            collapse_dup_fraction=float(args.get("collapse_dup_fraction", 0.50)),
+            min_effective_diversity=float(args.get("min_effective_diversity", 0.35)),
+        )
+        div_payload = div_out.to_dict()
+        return (
+            div_payload,
+            False,
+            "forward",
+            f"Trajectory Diversity ({div_payload['unique_count']}/{div_payload['num_trajectories']} unique): {div_payload['verdict']}",
+        )
+
+    if name == "studio_curriculum_frontier":
+        from ..training.diversity_and_curriculum import schedule_curriculum_frontier
+
+        pr_in = args.get("task_pass_rates")
+        if not isinstance(pr_in, list) or not pr_in:
+            raise ValueError("task_pass_rates must be a non-empty list")
+        rv_in = args.get("task_reward_vars")
+        att_in = args.get("task_attempts")
+        st_in = args.get("task_staleness_rounds")
+        cf_out = schedule_curriculum_frontier(
+            [float(x) for x in pr_in],
+            task_reward_vars=(
+                [float(x) for x in rv_in] if isinstance(rv_in, list) else None
+            ),
+            task_attempts=(
+                [float(x) for x in att_in] if isinstance(att_in, list) else None
+            ),
+            task_staleness_rounds=(
+                [float(x) for x in st_in] if isinstance(st_in, list) else None
+            ),
+            mastery_threshold=float(args.get("mastery_threshold", 0.90)),
+            stuck_threshold=float(args.get("stuck_threshold", 0.05)),
+            min_attempts_for_retire=float(args.get("min_attempts_for_retire", 4.0)),
+            exploration_floor=float(args.get("exploration_floor", 0.02)),
+        )
+        cf_payload = cf_out.to_dict()
+        return (
+            cf_payload,
+            False,
+            "forward",
+            f"Curriculum Frontier ({cf_payload['num_tasks']} tasks): {cf_payload['verdict']} (info_gain={cf_payload['expected_info_gain']:.3f})",
         )
 
     raise KeyError(f"Unknown MCP tool: {name}")

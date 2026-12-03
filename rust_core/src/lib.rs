@@ -2768,6 +2768,146 @@ fn compute_tool_sla_routing<'py>(
     Ok(out)
 }
 
+/// Audit rollout group diversity via L2-normalized pairwise cosine similarity,
+/// greedy reward-priority deduplication, effective unique count, and collapse gating.
+#[pyfunction]
+#[pyo3(signature = (trajectory_embeddings, trajectory_rewards=None, dup_sim_threshold=0.92, collapse_dup_fraction=0.50, min_effective_diversity=0.35))]
+#[allow(clippy::too_many_arguments)]
+fn compute_trajectory_diversity_audit<'py>(
+    py: Python<'py>,
+    trajectory_embeddings: PyReadonlyArray2<'py, f64>,
+    trajectory_rewards: Option<PyReadonlyArray1<'py, f64>>,
+    dup_sim_threshold: f64,
+    collapse_dup_fraction: f64,
+    min_effective_diversity: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let emb_arr = trajectory_embeddings.as_array();
+    let (num_trajectories, embed_dim) = emb_arr.dim();
+    let emb_vec: Vec<f64> = if let Some(sl) = emb_arr.as_slice() {
+        sl.to_vec()
+    } else {
+        emb_arr.iter().copied().collect()
+    };
+    let rew_vec: Vec<f64> = match trajectory_rewards {
+        Some(v) => {
+            let va = v.as_array();
+            if let Some(sl) = va.as_slice() {
+                sl.to_vec()
+            } else {
+                va.iter().copied().collect()
+            }
+        }
+        None => vec![],
+    };
+
+    let res = py.detach(|| {
+        advantage::compute_trajectory_diversity_audit_internal(
+            &emb_vec,
+            &rew_vec,
+            num_trajectories,
+            embed_dim,
+            dup_sim_threshold,
+            collapse_dup_fraction,
+            min_effective_diversity,
+        )
+    });
+
+    let out = PyDict::new(py);
+    out.set_item("keep_mask", res.keep_mask)?;
+    out.set_item(
+        "dedup_weights",
+        Array1::from(res.dedup_weights).to_pyarray(py),
+    )?;
+    out.set_item(
+        "max_neighbor_sims",
+        Array1::from(res.max_neighbor_sims).to_pyarray(py),
+    )?;
+    out.set_item("duplicate_indices", res.duplicate_indices)?;
+    out.set_item("mean_pairwise_similarity", res.mean_pairwise_similarity)?;
+    out.set_item("max_pairwise_similarity", res.max_pairwise_similarity)?;
+    out.set_item("duplicate_fraction", res.duplicate_fraction)?;
+    out.set_item("effective_unique_count", res.effective_unique_count)?;
+    out.set_item("effective_unique_ratio", res.effective_unique_ratio)?;
+    out.set_item("recommended_temp_scale", res.recommended_temp_scale)?;
+    out.set_item("unique_count", res.unique_count)?;
+    out.set_item("verdict", res.verdict)?;
+    out.set_item("num_trajectories", res.num_trajectories)?;
+    Ok(out)
+}
+
+/// Schedule verifiable RL curriculum tasks by Zone-of-Proximal-Development
+/// learning-frontier score `4 * p * (1 - p)`, reward variance, and staleness.
+#[pyfunction]
+#[pyo3(signature = (task_pass_rates, task_reward_vars=None, task_attempts=None, task_staleness_rounds=None, mastery_threshold=0.90, stuck_threshold=0.05, min_attempts_for_retire=4.0, exploration_floor=0.02))]
+#[allow(clippy::too_many_arguments)]
+fn compute_curriculum_frontier_schedule<'py>(
+    py: Python<'py>,
+    task_pass_rates: PyReadonlyArray1<'py, f64>,
+    task_reward_vars: Option<PyReadonlyArray1<'py, f64>>,
+    task_attempts: Option<PyReadonlyArray1<'py, f64>>,
+    task_staleness_rounds: Option<PyReadonlyArray1<'py, f64>>,
+    mastery_threshold: f64,
+    stuck_threshold: f64,
+    min_attempts_for_retire: f64,
+    exploration_floor: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let to_vec_f = |arr: ndarray::ArrayView1<'_, f64>| -> Vec<f64> {
+        if let Some(sl) = arr.as_slice() {
+            sl.to_vec()
+        } else {
+            arr.iter().copied().collect()
+        }
+    };
+    let pr_vec = to_vec_f(task_pass_rates.as_array());
+    let rv_vec = match task_reward_vars {
+        Some(v) => to_vec_f(v.as_array()),
+        None => vec![],
+    };
+    let att_vec = match task_attempts {
+        Some(v) => to_vec_f(v.as_array()),
+        None => vec![],
+    };
+    let st_vec = match task_staleness_rounds {
+        Some(v) => to_vec_f(v.as_array()),
+        None => vec![],
+    };
+
+    let res = py.detach(|| {
+        advantage::compute_curriculum_frontier_schedule_internal(
+            &pr_vec,
+            &rv_vec,
+            &att_vec,
+            &st_vec,
+            mastery_threshold,
+            stuck_threshold,
+            min_attempts_for_retire,
+            exploration_floor,
+        )
+    });
+
+    let out = PyDict::new(py);
+    out.set_item(
+        "frontier_scores",
+        Array1::from(res.frontier_scores).to_pyarray(py),
+    )?;
+    out.set_item(
+        "sampling_probs",
+        Array1::from(res.sampling_probs).to_pyarray(py),
+    )?;
+    out.set_item("task_statuses", res.task_statuses)?;
+    out.set_item("frontier_indices", res.frontier_indices)?;
+    out.set_item("mastered_indices", res.mastered_indices)?;
+    out.set_item("stuck_indices", res.stuck_indices)?;
+    out.set_item("mean_pass_rate", res.mean_pass_rate)?;
+    out.set_item("frontier_task_fraction", res.frontier_task_fraction)?;
+    out.set_item("mastered_fraction", res.mastered_fraction)?;
+    out.set_item("stuck_fraction", res.stuck_fraction)?;
+    out.set_item("expected_info_gain", res.expected_info_gain)?;
+    out.set_item("verdict", res.verdict)?;
+    out.set_item("num_tasks", res.num_tasks)?;
+    Ok(out)
+}
+
 /// Python module definition
 #[pymodule]
 fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -2801,6 +2941,8 @@ fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_lora_plasticity_audit, m)?)?;
     m.add_function(wrap_pyfunction!(compute_reward_hacking_audit, m)?)?;
     m.add_function(wrap_pyfunction!(compute_tool_sla_routing, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_trajectory_diversity_audit, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_curriculum_frontier_schedule, m)?)?;
     m.add_function(wrap_pyfunction!(compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(batch_compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(normalize_rewards, m)?)?;

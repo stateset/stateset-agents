@@ -550,6 +550,9 @@ class FrontierRLRoundSummary:
     reward_hacking_verdict: str = "REWARD_CLEAN"
     reward_hacking_length_corr: float = 0.0
     tool_sla_verdict: str = "SLA_HEALTHY"
+    diversity_verdict: str = "DIVERSITY_HEALTHY"
+    diversity_effective_ratio: float = 1.0
+    curriculum_frontier_verdict: str = "FRONTIER_OPTIMAL"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1807,6 +1810,8 @@ class FrontierRLRunner:
         lora_max_forgetting_drift: float | None = None,
         reward_hacking_max_length_corr: float | None = None,
         tool_sla_p95_ms: float | None = None,
+        diversity_dup_sim_threshold: float | None = None,
+        curriculum_mastery_threshold: float | None = None,
     ) -> FrontierRLResult:
         """Execute multi-round rank-64 RL over StateSet Client Matter Sandboxes."""
         if rounds < 1:
@@ -2138,6 +2143,14 @@ class FrontierRLRunner:
             worst_hacking_verdict = "REWARD_CLEAN"
             round_tool_latencies: list[float] = []
             round_tool_successes: list[float] = []
+            round_div_ratios: list[float] = []
+            div_severity = {
+                "DIVERSITY_HEALTHY": 0,
+                "REDUNDANCY_WARN": 1,
+                "MODE_COLLAPSE": 2,
+            }
+            worst_div_verdict = "DIVERSITY_HEALTHY"
+            round_task_pass_rates: list[float] = []
             entropy_severity = {
                 "HEALTHY": 0,
                 "CLIP_SATURATED": 1,
@@ -2447,6 +2460,43 @@ class FrontierRLRunner:
                         round_tool_successes.append(
                             1.0 if float(s.reward or 0.0) > 0.0 else 0.0
                         )
+
+                if (
+                    diversity_dup_sim_threshold is not None
+                    and float(diversity_dup_sim_threshold) > 0.0
+                    and len(group_samples) >= 2
+                ):
+                    from stateset_agents.training.diversity_and_curriculum import (
+                        audit_trajectory_diversity,
+                    )
+
+                    bow_dim = 16
+                    embs: list[list[float]] = []
+                    for s in group_samples:
+                        vec = [0.0] * bow_dim
+                        for tid in s.input_ids:
+                            vec[int(tid) % bow_dim] += 1.0
+                        embs.append(vec)
+                    div_rep = audit_trajectory_diversity(
+                        embs,
+                        trajectory_rewards=group_rewards,
+                        dup_sim_threshold=float(diversity_dup_sim_threshold),
+                    )
+                    round_div_ratios.append(float(div_rep.effective_unique_ratio))
+                    if div_severity.get(div_rep.verdict, 0) > div_severity.get(
+                        worst_div_verdict, 0
+                    ):
+                        worst_div_verdict = div_rep.verdict
+
+                if (
+                    curriculum_mastery_threshold is not None
+                    and float(curriculum_mastery_threshold) > 0.0
+                    and group_rewards
+                ):
+                    round_task_pass_rates.append(
+                        sum(1.0 for r in group_rewards if float(r) >= 0.5)
+                        / float(len(group_rewards))
+                    )
 
                 (
                     advantages,
@@ -2796,6 +2846,22 @@ class FrontierRLRunner:
                     sla_p95_ms=float(tool_sla_p95_ms),
                 )
                 round_tool_sla_verdict = sla_rep.verdict
+
+            round_cur_frontier_verdict = "FRONTIER_OPTIMAL"
+            if (
+                curriculum_mastery_threshold is not None
+                and float(curriculum_mastery_threshold) > 0.0
+                and round_task_pass_rates
+            ):
+                from stateset_agents.training.diversity_and_curriculum import (
+                    schedule_curriculum_frontier,
+                )
+
+                cf_rep = schedule_curriculum_frontier(
+                    round_task_pass_rates,
+                    mastery_threshold=float(curriculum_mastery_threshold),
+                )
+                round_cur_frontier_verdict = cf_rep.verdict
             round_ckpt_path: str | None = None
             synced_adapter_name: str | None = None
             summary = FrontierRLRoundSummary(
@@ -2954,6 +3020,13 @@ class FrontierRLRunner:
                     round(max(round_hacking_corrs), 6) if round_hacking_corrs else 0.0
                 ),
                 tool_sla_verdict=round_tool_sla_verdict,
+                diversity_verdict=worst_div_verdict,
+                diversity_effective_ratio=(
+                    round(sum(round_div_ratios) / len(round_div_ratios), 6)
+                    if round_div_ratios
+                    else 1.0
+                ),
+                curriculum_frontier_verdict=round_cur_frontier_verdict,
             )
             round_summaries.append(summary)
 

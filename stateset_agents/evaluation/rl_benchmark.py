@@ -77,6 +77,7 @@ class RLBenchmarkConfig:
     include_kv_multi_agent_proof: bool = True
     include_context_lora_proof: bool = True
     include_reward_hacking_sla_proof: bool = True
+    include_diversity_curriculum_proof: bool = True
 
     def __post_init__(self) -> None:
         if not self.objectives:
@@ -491,6 +492,28 @@ class RewardHackingSLAProofResult:
 
 
 @dataclass
+class DiversityCurriculumProofResult:
+    """Section 17 proof: Trajectory Diversity Mode-Collapse Guard & ZPD Curriculum Frontier."""
+
+    diverse_verdict: str
+    diverse_effective_count: float
+    collapsed_verdict: str
+    collapsed_unique_count: int
+    collapsed_temp_scale: float
+    dedup_weighted_param_delta: float
+    curriculum_optimal_verdict: str
+    curriculum_frontier_prob_sum: float
+    curriculum_mastered_prob: float
+    curriculum_saturated_verdict: str
+    curriculum_stuck_verdict: str
+    rust_accelerated: bool
+    proof_passed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class RLBenchmarkScorecard:
     """Tamper-evident multi-algorithm RL benchmark scorecard."""
 
@@ -521,6 +544,7 @@ class RLBenchmarkScorecard:
     kv_multi_agent_proof: KVMultiAgentProofResult | None = None
     context_lora_proof: ContextLoRAProofResult | None = None
     reward_hacking_sla_proof: RewardHackingSLAProofResult | None = None
+    diversity_curriculum_proof: DiversityCurriculumProofResult | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -605,6 +629,11 @@ class RLBenchmarkScorecard:
             "reward_hacking_sla_proof": (
                 self.reward_hacking_sla_proof.to_dict()
                 if self.reward_hacking_sla_proof is not None
+                else None
+            ),
+            "diversity_curriculum_proof": (
+                self.diversity_curriculum_proof.to_dict()
+                if self.diversity_curriculum_proof is not None
                 else None
             ),
             "rust_kernel_benchmark": self.rust_kernel_benchmark,
@@ -1204,6 +1233,51 @@ class RLBenchmarkScorecard:
                 ]
             )
 
+        if self.diversity_curriculum_proof is not None:
+            dc = self.diversity_curriculum_proof
+            sec_dc = (
+                3
+                + (1 if self.turn_credit_ablation is not None else 0)
+                + (1 if self.opd_distillation_proof is not None else 0)
+                + (1 if self.sdpo_branching_proof is not None else 0)
+                + (1 if self.dynamic_replay_proof is not None else 0)
+                + (1 if self.constrained_pareto_proof is not None else 0)
+                + (1 if self.risk_tts_proof is not None else 0)
+                + (1 if self.arena_promotion_proof is not None else 0)
+                + (1 if self.preference_ensemble_proof is not None else 0)
+                + (1 if self.prm_mismatch_proof is not None else 0)
+                + (1 if self.async_moe_proof is not None else 0)
+                + (1 if self.reasoning_spec_proof is not None else 0)
+                + (1 if self.kv_multi_agent_proof is not None else 0)
+                + (1 if self.context_lora_proof is not None else 0)
+                + (1 if self.reward_hacking_sla_proof is not None else 0)
+            )
+            lines.extend(
+                [
+                    "",
+                    f"## {sec_dc}. Trajectory Diversity Collapse Guard & Verifiable ZPD Curriculum Frontier Proof",
+                    "",
+                    "| Mechanism | Key Measurement | Baseline / Control | Adaptive Scaling / Allocation | Param Δ L2 | Proof |",
+                    "|---|---|---|---|---:|---|",
+                    (
+                        f"| Trajectory Diversity Collapse Guard (Rust v0.17.0) | "
+                        f"Healthy=`{dc.diverse_verdict}` (eff=`{dc.diverse_effective_count:.2f}/4`) | "
+                        f"Collapsed=`{dc.collapsed_verdict}` (unique=`{dc.collapsed_unique_count}/4`) | "
+                        f"Temp scale=`{dc.collapsed_temp_scale:.2f}x` + dedup reweighting | "
+                        f"`{dc.dedup_weighted_param_delta:.6f}` | "
+                        f"{'PASS' if dc.proof_passed else 'FAIL'} |"
+                    ),
+                    (
+                        f"| Verifiable ZPD Curriculum Frontier (Rust v0.17.0) | "
+                        f"Active=`{dc.curriculum_optimal_verdict}` (frontier prob=`{dc.curriculum_frontier_prob_sum:.3f}`) | "
+                        f"Mastered prob=`{dc.curriculum_mastered_prob:.3f}` | "
+                        f"Saturated=`{dc.curriculum_saturated_verdict}` · Stuck=`{dc.curriculum_stuck_verdict}` | "
+                        f"`—` | "
+                        f"{'PASS' if dc.proof_passed else 'FAIL'} |"
+                    ),
+                ]
+            )
+
         if self.rust_kernel_benchmark is not None:
             rb = self.rust_kernel_benchmark
             mode = (
@@ -1227,6 +1301,7 @@ class RLBenchmarkScorecard:
                 + (1 if self.kv_multi_agent_proof is not None else 0)
                 + (1 if self.context_lora_proof is not None else 0)
                 + (1 if self.reward_hacking_sla_proof is not None else 0)
+                + (1 if self.diversity_curriculum_proof is not None else 0)
             )
             lines.extend(
                 [
@@ -3833,7 +3908,119 @@ def run_rl_benchmark(
                 ),
             )
 
-        # 17. Optional native Rust vs NumPy kernel benchmark
+        # 17. Optional Trajectory Diversity Collapse Guard & ZPD Curriculum Frontier proof
+        diversity_curriculum_res: DiversityCurriculumProofResult | None = None
+        if cfg.include_diversity_curriculum_proof:
+            from stateset_agents.training.diversity_and_curriculum import (
+                audit_trajectory_diversity,
+                schedule_curriculum_frontier,
+            )
+
+            div_ok = audit_trajectory_diversity(
+                [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
+                trajectory_rewards=[0.90, 0.80, 0.70, 0.60],
+            )
+            div_col = audit_trajectory_diversity(
+                [
+                    [1.0, 0.2, 0.0, 0.0],
+                    [1.0, 0.2, 0.0, 0.0],
+                    [1.0, 0.2, 0.0, 0.0],
+                    [1.0, 0.2, 0.0, 0.0],
+                ],
+                trajectory_rewards=[0.20, 0.50, 0.95, 0.10],
+            )
+
+            # Live dedup-reweighted PyTorch policy step using div_col.dedup_weights
+            div_model = _BenchmarkLM()
+            div_model.load_state_dict(base_state)
+            div_opt = torch.optim.AdamW(div_model.parameters(), lr=1e-2)
+            div_seqs = torch.tensor(
+                [
+                    [1, 3, 7, 11, 15, 19],
+                    [1, 4, 8, 12, 16, 20],
+                    [1, 5, 9, 13, 17, 21],
+                    [1, 6, 10, 14, 18, 22],
+                ],
+                dtype=torch.long,
+            )
+            div_w_t = torch.tensor(
+                div_col.dedup_weights, dtype=torch.float32
+            ).unsqueeze(-1)
+            div_opt.zero_grad()
+            div_logits = div_model(div_seqs).logits[:, :-1, :].to(torch.float32)
+            div_lp = (
+                F.log_softmax(div_logits, dim=-1)
+                .gather(-1, div_seqs[:, 1:].unsqueeze(-1))
+                .squeeze(-1)
+            )
+            div_loss = -(div_w_t * div_lp[:, 1:]).mean()
+            div_loss.backward()
+            div_opt.step()
+            with torch.no_grad():
+                div_dsq = sum(
+                    float(
+                        torch.sum(
+                            (p.detach() - base_state[name]).to(torch.float64) ** 2
+                        ).item()
+                    )
+                    for name, p in div_model.named_parameters()
+                )
+            div_delta = round(math.sqrt(div_dsq), 6)
+
+            cur_opt = schedule_curriculum_frontier(
+                [0.96, 0.50, 0.45, 0.02],
+                task_attempts=[8.0, 8.0, 8.0, 8.0],
+                task_staleness_rounds=[0.0, 1.0, 0.0, 0.0],
+            )
+            cur_sat = schedule_curriculum_frontier(
+                [0.95, 0.98, 0.92, 0.50],
+                task_attempts=[10.0, 10.0, 10.0, 10.0],
+            )
+            cur_stuck = schedule_curriculum_frontier(
+                [0.0, 0.02, 0.04, 0.50],
+                task_attempts=[10.0, 10.0, 10.0, 10.0],
+            )
+            frontier_p_sum = sum(
+                cur_opt.sampling_probs[i] for i in cur_opt.frontier_indices
+            )
+
+            diversity_curriculum_res = DiversityCurriculumProofResult(
+                diverse_verdict=div_ok.verdict,
+                diverse_effective_count=round(div_ok.effective_unique_count, 4),
+                collapsed_verdict=div_col.verdict,
+                collapsed_unique_count=div_col.unique_count,
+                collapsed_temp_scale=round(div_col.recommended_temp_scale, 4),
+                dedup_weighted_param_delta=div_delta,
+                curriculum_optimal_verdict=cur_opt.verdict,
+                curriculum_frontier_prob_sum=round(frontier_p_sum, 4),
+                curriculum_mastered_prob=round(cur_opt.sampling_probs[0], 4),
+                curriculum_saturated_verdict=cur_sat.verdict,
+                curriculum_stuck_verdict=cur_stuck.verdict,
+                rust_accelerated=bool(
+                    div_ok.rust_accelerated and cur_opt.rust_accelerated
+                ),
+                proof_passed=(
+                    div_ok.verdict == "DIVERSITY_HEALTHY"
+                    and div_ok.unique_count == 4
+                    and div_col.verdict == "MODE_COLLAPSE"
+                    and div_col.unique_count == 1
+                    and div_col.keep_mask[2]
+                    and div_col.recommended_temp_scale > 1.25
+                    and div_delta > 0.0
+                    and cur_opt.verdict == "FRONTIER_OPTIMAL"
+                    and frontier_p_sum > 0.70
+                    and cur_opt.sampling_probs[0] < 0.15
+                    and cur_sat.verdict == "SATURATED_EASY"
+                    and cur_stuck.verdict == "STUCK_HARD"
+                ),
+            )
+
+        # 18. Optional native Rust vs NumPy kernel benchmark
         rust_bench = (
             rust_accelerator.benchmark_rust_kernels(repeats=cfg.rust_bench_repeats)
             if cfg.include_rust_kernel_bench
@@ -3876,6 +4063,7 @@ def run_rl_benchmark(
             kv_multi_agent_proof=kv_multi_res,
             context_lora_proof=context_lora_res,
             reward_hacking_sla_proof=reward_hacking_sla_res,
+            diversity_curriculum_proof=diversity_curriculum_res,
         )
 
         if out_path is not None:
@@ -3911,6 +4099,7 @@ __all__ = [
     "KVMultiAgentProofResult",
     "ContextLoRAProofResult",
     "RewardHackingSLAProofResult",
+    "DiversityCurriculumProofResult",
     "RLBenchmarkScorecard",
     "run_rl_benchmark",
 ]

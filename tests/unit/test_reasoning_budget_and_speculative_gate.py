@@ -304,7 +304,7 @@ def test_weight_studio_rest_and_mcp_reasoning_budget_and_speculative_gate(
     )
     from stateset_agents.weight_studio.router import create_studio_app
 
-    assert len(STUDIO_MCP_TOOLS) == 63
+    assert len(STUDIO_MCP_TOOLS) == 65
     assert is_tool_read_only("studio_reasoning_budget") is True
     assert is_tool_read_only("studio_speculative_gate") is True
 
