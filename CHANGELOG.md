@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-12-02 — PagedAttention KV-Cache Prefix-Sharing Scheduler, Multi-Agent Credit Attribution & Rust Core v0.14.0 (30 Kernels Milestone)
+
 ### Added
 
 - **PagedAttention KV-Cache Prefix-Sharing Rollout Scheduler & Multi-Agent Tool-Dependency Credit Attribution** (`stateset_agents/training/kv_and_multi_agent.py`, `stateset_agents/training/frontier_rl.py`, `stateset_agents/cli_frontier.py`):

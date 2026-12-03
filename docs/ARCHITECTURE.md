@@ -1,10 +1,10 @@
 # StateSet Agents - Technical Architecture
 
-**Source version:** 1.12.0
+**Source version:** 1.13.0
 **Last updated:** November 2026
 
 > **Versioning note.** Like the whitepaper, this document tracks the
-> `v1.12.0` / `v1.12.0` release line. Check `stateset_agents.__version__` for
+> `v1.13.0` / `v1.13.0` release line. Check `stateset_agents.__version__` for
 > the installed package version. See [`docs/OPEN_WEIGHT_RL.md`](OPEN_WEIGHT_RL.md),
 > [`docs/WEIGHT_STUDIO.md`](WEIGHT_STUDIO.md), and
 > [`docs/RIVER_PROVIDER.md`](RIVER_PROVIDER.md) for dedicated subsystem guides.

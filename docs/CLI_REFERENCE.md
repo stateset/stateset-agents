@@ -427,7 +427,7 @@ locally built wheel instead of PyPI (the pinned version cannot resolve before
 it is published):
 
 ```python
-RunPodExecutor(wheel=Path("dist/stateset_agents-1.12.0-py3-none-any.whl"))
+RunPodExecutor(wheel=Path("dist/stateset_agents-1.13.0-py3-none-any.whl"))
 ```
 
 ### `stateset-agents undeploy`
