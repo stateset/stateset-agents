@@ -368,8 +368,19 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
     proposed_tokens: [4, 4, 4],
     target_cost_ratio: 4.0,
   });
+  await client.studio.scheduleKvCacheRollouts({
+    prompt_tokens: [8192, 8192, 8192],
+    completion_tokens: [1024, 1024, 1024],
+    prefix_group_ids: [1, 1, 1],
+    kv_budget_gb: 4.0,
+  });
+  await client.studio.attributeMultiAgentCredit({
+    agent_local_rewards: [0.8, 0.85, 0.82],
+    team_reward: 1.0,
+    team_weight: 0.6,
+  });
 
-  assert.equal(calls.length, 34);
+  assert.equal(calls.length, 36);
   assert.equal(
     calls[0].url,
     "http://127.0.0.1:8765/api/weight-studio/rl/telemetry?limit=25&run_name=gspo-1",
@@ -461,4 +472,10 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
   assert.equal(calls[33].url, "http://127.0.0.1:8765/api/weight-studio/rl/speculative-gate");
   assert.equal(calls[33].method, "POST");
   assert.equal(calls[33].body.target_cost_ratio, 4.0);
+  assert.equal(calls[34].url, "http://127.0.0.1:8765/api/weight-studio/rl/kv-cache-schedule");
+  assert.equal(calls[34].method, "POST");
+  assert.equal(calls[34].body.kv_budget_gb, 4.0);
+  assert.equal(calls[35].url, "http://127.0.0.1:8765/api/weight-studio/rl/multi-agent-credit");
+  assert.equal(calls[35].method, "POST");
+  assert.equal(calls[35].body.team_weight, 0.6);
 });

@@ -605,6 +605,22 @@ export class WeightStudioClient {
       ...options,
     });
   }
+
+  scheduleKvCacheRollouts(body, options) {
+    return this._client.request("/api/weight-studio/rl/kv-cache-schedule", {
+      method: "POST",
+      body,
+      ...options,
+    });
+  }
+
+  attributeMultiAgentCredit(body, options) {
+    return this._client.request("/api/weight-studio/rl/multi-agent-credit", {
+      method: "POST",
+      body,
+      ...options,
+    });
+  }
 }
 
 /** Typed JSON-RPC 2.0 client for the Streamable HTTP MCP endpoint. */

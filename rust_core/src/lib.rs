@@ -2273,6 +2273,162 @@ fn compute_speculative_rollout_gate<'py>(
     Ok(out)
 }
 
+/// Compute PagedAttention KV-cache prefix-sharing savings, memory pressure utilization,
+/// safe concurrency headroom, and KV_HEALTHY/THROTTLE_CONCURRENCY/EVICT_OR_PREEMPT verdict.
+#[pyfunction]
+#[pyo3(signature = (prompt_tokens, completion_tokens, prefix_group_ids=None, kv_bytes_per_token=131072.0, kv_budget_gb=32.0, warn_utilization=0.75, critical_utilization=0.90))]
+#[allow(clippy::too_many_arguments)]
+fn compute_kv_cache_prefix_schedule<'py>(
+    py: Python<'py>,
+    prompt_tokens: PyReadonlyArray1<'py, f64>,
+    completion_tokens: PyReadonlyArray1<'py, f64>,
+    prefix_group_ids: Option<PyReadonlyArray1<'py, i64>>,
+    kv_bytes_per_token: f64,
+    kv_budget_gb: f64,
+    warn_utilization: f64,
+    critical_utilization: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let to_vec_f = |arr: ndarray::ArrayView1<'_, f64>| -> Vec<f64> {
+        if let Some(sl) = arr.as_slice() {
+            sl.to_vec()
+        } else {
+            arr.iter().copied().collect()
+        }
+    };
+    let p_vec = to_vec_f(prompt_tokens.as_array());
+    let c_vec = to_vec_f(completion_tokens.as_array());
+    let g_vec: Vec<i64> = match prefix_group_ids {
+        Some(g) => {
+            let ga = g.as_array();
+            if let Some(sl) = ga.as_slice() {
+                sl.to_vec()
+            } else {
+                ga.iter().copied().collect()
+            }
+        }
+        None => vec![],
+    };
+
+    let res = py.detach(|| {
+        advantage::compute_kv_cache_prefix_schedule_internal(
+            &p_vec,
+            &c_vec,
+            &g_vec,
+            kv_bytes_per_token,
+            kv_budget_gb,
+            warn_utilization,
+            critical_utilization,
+        )
+    });
+
+    let out = PyDict::new(py);
+    out.set_item("raw_tokens", Array1::from(res.raw_tokens).to_pyarray(py))?;
+    out.set_item(
+        "effective_tokens",
+        Array1::from(res.effective_tokens).to_pyarray(py),
+    )?;
+    out.set_item("saved_tokens", Array1::from(res.saved_tokens).to_pyarray(py))?;
+    out.set_item("raw_kv_gb", res.raw_kv_gb)?;
+    out.set_item("effective_kv_gb", res.effective_kv_gb)?;
+    out.set_item("prefix_saved_gb", res.prefix_saved_gb)?;
+    out.set_item("prefix_sharing_ratio", res.prefix_sharing_ratio)?;
+    out.set_item("raw_utilization", res.raw_utilization)?;
+    out.set_item("effective_utilization", res.effective_utilization)?;
+    out.set_item("unique_prefix_groups", res.unique_prefix_groups)?;
+    out.set_item("max_safe_concurrency", res.max_safe_concurrency)?;
+    out.set_item("recommended_batch_scale", res.recommended_batch_scale)?;
+    out.set_item("verdict", res.verdict)?;
+    out.set_item("num_rollouts", res.num_rollouts)?;
+    Ok(out)
+}
+
+/// Compute multi-agent tool-dependency credit attribution, zero-sum team advantages,
+/// free-rider detection, and BALANCED_TEAM/FREE_RIDER_WARN/BOTTLENECK_COLLAPSE verdict.
+#[pyfunction]
+#[pyo3(signature = (agent_local_rewards, dependency_matrix=None, team_reward=1.0, agent_token_costs=None, dependency_prop_alpha=0.50, team_weight=0.60, free_rider_threshold=0.05))]
+#[allow(clippy::too_many_arguments)]
+fn compute_multi_agent_credit<'py>(
+    py: Python<'py>,
+    agent_local_rewards: PyReadonlyArray1<'py, f64>,
+    dependency_matrix: Option<PyReadonlyArray2<'py, f64>>,
+    team_reward: f64,
+    agent_token_costs: Option<PyReadonlyArray1<'py, f64>>,
+    dependency_prop_alpha: f64,
+    team_weight: f64,
+    free_rider_threshold: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let to_vec_f = |arr: ndarray::ArrayView1<'_, f64>| -> Vec<f64> {
+        if let Some(sl) = arr.as_slice() {
+            sl.to_vec()
+        } else {
+            arr.iter().copied().collect()
+        }
+    };
+    let loc_vec = to_vec_f(agent_local_rewards.as_array());
+    let a_cnt = loc_vec.len();
+    let dep_vec: Vec<f64> = match dependency_matrix {
+        Some(dm) => {
+            let da = dm.as_array();
+            if da.dim() != (a_cnt, a_cnt) {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "dependency_matrix must be square [A, A] matching agent_local_rewards",
+                ));
+            }
+            if let Some(sl) = da.as_slice() {
+                sl.to_vec()
+            } else {
+                da.iter().copied().collect()
+            }
+        }
+        None => vec![],
+    };
+    let cost_vec = match agent_token_costs {
+        Some(c) => to_vec_f(c.as_array()),
+        None => vec![],
+    };
+
+    let res = py.detach(|| {
+        advantage::compute_multi_agent_credit_internal(
+            &loc_vec,
+            &dep_vec,
+            team_reward,
+            &cost_vec,
+            dependency_prop_alpha,
+            team_weight,
+            free_rider_threshold,
+        )
+    });
+
+    let out = PyDict::new(py);
+    out.set_item(
+        "credit_shares",
+        Array1::from(res.credit_shares).to_pyarray(py),
+    )?;
+    out.set_item(
+        "agent_credits",
+        Array1::from(res.agent_credits).to_pyarray(py),
+    )?;
+    out.set_item(
+        "agent_advantages",
+        Array1::from(res.agent_advantages).to_pyarray(py),
+    )?;
+    out.set_item(
+        "upstream_influence",
+        Array1::from(res.upstream_influence).to_pyarray(py),
+    )?;
+    out.set_item(
+        "cost_adjusted_efficiency",
+        Array1::from(res.cost_adjusted_efficiency).to_pyarray(py),
+    )?;
+    out.set_item("credit_gini", res.credit_gini)?;
+    out.set_item("credit_entropy", res.credit_entropy)?;
+    out.set_item("free_rider_indices", res.free_rider_indices)?;
+    out.set_item("bottleneck_agent_index", res.bottleneck_agent_index)?;
+    out.set_item("verdict", res.verdict)?;
+    out.set_item("num_agents", res.num_agents)?;
+    Ok(out)
+}
+
 /// Python module definition
 #[pymodule]
 fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -2300,6 +2456,8 @@ fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_moe_router_health, m)?)?;
     m.add_function(wrap_pyfunction!(compute_reasoning_budget_efficiency, m)?)?;
     m.add_function(wrap_pyfunction!(compute_speculative_rollout_gate, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_kv_cache_prefix_schedule, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_multi_agent_credit, m)?)?;
     m.add_function(wrap_pyfunction!(compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(batch_compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(normalize_rewards, m)?)?;

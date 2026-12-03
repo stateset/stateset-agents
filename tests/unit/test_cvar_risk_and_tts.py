@@ -132,7 +132,7 @@ def test_rust_v080_cvar_and_test_time_scaling_bit_exact_parity(
 
     monkeypatch.undo()
     bench = ra.benchmark_rust_kernels(repeats=1)
-    assert len(bench["kernels"]) == 28
+    assert len(bench["kernels"]) == 30
     assert "compute_cvar_risk_advantages" in bench["kernels"]
     assert "compute_test_time_scaling_metrics" in bench["kernels"]
     for stats in bench["kernels"].values():
@@ -306,7 +306,7 @@ def test_benchmark_rl_section8_and_studio_mcp_cli_parity(tmp_path: Path) -> None
     assert "CVaR Tail-Safe RL, Adaptive KL & Best-of-N Test-Time Scaling Proof" in md
 
     # 2. Weight Studio REST + Streamable HTTP MCP (49 tools) + Stdio MCP (56 tools)
-    assert len(STUDIO_MCP_TOOLS) == 57
+    assert len(STUDIO_MCP_TOOLS) == 59
     assert is_tool_read_only("studio_cvar_advantages") is True
     assert is_tool_read_only("studio_test_time_scaling") is True
 

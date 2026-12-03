@@ -205,6 +205,16 @@ const specGate = await studio.studio.assessSpeculativeRollout({
   proposed_tokens: [4, 4, 4],
   target_cost_ratio: 4.0,
 });
+const kvSchedule = await studio.studio.scheduleKvCacheRollouts({
+  prompt_tokens: [8192, 8192, 8192, 8192],
+  completion_tokens: [1024, 1024, 1024, 1024],
+  prefix_group_ids: [1, 1, 1, 1],
+  kv_budget_gb: 4.0,
+});
+const multiAgent = await studio.studio.attributeMultiAgentCredit({
+  agent_local_rewards: [0.8, 0.85, 0.82, 0.8],
+  team_reward: 1.0,
+});
 const scorecard = await studio.studio.runRlBenchmark({
   objectives: ["dr_cispo", "gspo", "dapo", "grpo"],
   rounds: 2,
@@ -220,6 +230,7 @@ const scorecard = await studio.studio.runRlBenchmark({
   include_prm_mismatch_proof: true,
   include_async_moe_proof: true,
   include_reasoning_spec_proof: true,
+  include_kv_multi_agent_proof: true,
 });
 
 // Inspect RL telemetry, query SQLite WAL ledger, and send live Pause/Rollback controls
@@ -234,7 +245,7 @@ const calibration = await studio.studio.auditRewardCalibration();
 
 ## Streamable HTTP MCP Client
 
-Invoke any of StateSet's 57 canonical annotated Weight Studio MCP tools and 8 live `stateset://studio/*` resources over HTTP JSON-RPC via `stateset.mcp`:
+Invoke any of StateSet's 59 canonical annotated Weight Studio MCP tools and 8 live `stateset://studio/*` resources over HTTP JSON-RPC via `stateset.mcp`:
 
 ```js
 await studio.mcp.initialize();

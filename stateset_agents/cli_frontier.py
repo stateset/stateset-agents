@@ -331,6 +331,18 @@ def frontier_rl(
         max=1.0,
         help="Weight on reasoning-budget efficiency reward delta when --reasoning-target-budget is set.",
     ),
+    kv_cache_budget_gb: float | None = typer.Option(
+        None,
+        "--kv-cache-budget-gb",
+        min=0.01,
+        help="Optional per-node PagedAttention KV-cache GiB budget for prefix-sharing memory telemetry.",
+    ),
+    kv_bytes_per_token: float = typer.Option(
+        131072.0,
+        "--kv-bytes-per-token",
+        min=1.0,
+        help="KV-cache footprint in bytes per token (default 131072 = 128 KiB/token).",
+    ),
 ) -> None:
     """Preview, export cluster launch bundles, or execute rank-64 Dr. GRPO + CISPO RL."""
     from stateset_agents.core.client_matter_sandbox import load_client_matter_tasks
@@ -456,6 +468,8 @@ def frontier_rl(
                 async_staleness_max_lag=async_staleness_max_lag,
                 reasoning_target_budget=reasoning_target_budget,
                 reasoning_efficiency_weight=reasoning_efficiency_weight,
+                kv_cache_budget_gb=kv_cache_budget_gb,
+                kv_bytes_per_token=kv_bytes_per_token,
             )
             typer.echo(json.dumps(result.to_dict(), indent=2))
             return
@@ -828,6 +842,11 @@ def benchmark_rl(
         "--reasoning-spec-proof/--no-reasoning-spec-proof",
         help="Include adaptive reasoning-budget controller and speculative draft-verify rollout gate proof.",
     ),
+    kv_multi_agent_proof: bool = typer.Option(
+        True,
+        "--kv-multi-agent-proof/--no-kv-multi-agent-proof",
+        help="Include PagedAttention KV-cache prefix-sharing scheduler and multi-agent tool-dependency credit proof.",
+    ),
 ) -> None:
     """Run a controlled multi-algorithm RL benchmark scorecard (dr_cispo vs gspo vs dapo vs grpo)."""
     from stateset_agents.evaluation.rl_benchmark import (
@@ -857,6 +876,7 @@ def benchmark_rl(
             include_prm_mismatch_proof=prm_mismatch_proof,
             include_async_moe_proof=async_moe_proof,
             include_reasoning_spec_proof=reasoning_spec_proof,
+            include_kv_multi_agent_proof=kv_multi_agent_proof,
         )
         scorecard = run_rl_benchmark(cfg, output_dir=output_dir)
         if as_markdown:

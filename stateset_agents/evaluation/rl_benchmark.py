@@ -74,6 +74,7 @@ class RLBenchmarkConfig:
     include_prm_mismatch_proof: bool = True
     include_async_moe_proof: bool = True
     include_reasoning_spec_proof: bool = True
+    include_kv_multi_agent_proof: bool = True
 
     def __post_init__(self) -> None:
         if not self.objectives:
@@ -418,6 +419,29 @@ class ReasoningSpecProofResult:
 
 
 @dataclass
+class KVMultiAgentProofResult:
+    """Section 14 proof: KV-Cache Prefix-Sharing Scheduler & Multi-Agent Credit Attribution."""
+
+    kv_shared_verdict: str
+    kv_shared_utilization: float
+    kv_prefix_sharing_ratio: float
+    kv_unshared_verdict: str
+    kv_unshared_utilization: float
+    kv_unshared_batch_scale: float
+    multi_agent_balanced_verdict: str
+    multi_agent_balanced_gini: float
+    multi_agent_imbalanced_verdict: str
+    multi_agent_free_riders: list[int]
+    multi_agent_bottleneck_idx: int
+    multi_agent_parameter_l2_delta: float
+    rust_accelerated: bool
+    proof_passed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class RLBenchmarkScorecard:
     """Tamper-evident multi-algorithm RL benchmark scorecard."""
 
@@ -445,6 +469,7 @@ class RLBenchmarkScorecard:
     prm_mismatch_proof: PRMMismatchProofResult | None = None
     async_moe_proof: AsyncMoEProofResult | None = None
     reasoning_spec_proof: ReasoningSpecProofResult | None = None
+    kv_multi_agent_proof: KVMultiAgentProofResult | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -514,6 +539,11 @@ class RLBenchmarkScorecard:
             "reasoning_spec_proof": (
                 self.reasoning_spec_proof.to_dict()
                 if self.reasoning_spec_proof is not None
+                else None
+            ),
+            "kv_multi_agent_proof": (
+                self.kv_multi_agent_proof.to_dict()
+                if self.kv_multi_agent_proof is not None
                 else None
             ),
             "rust_kernel_benchmark": self.rust_kernel_benchmark,
@@ -978,6 +1008,50 @@ class RLBenchmarkScorecard:
                 ]
             )
 
+        if self.kv_multi_agent_proof is not None:
+            km = self.kv_multi_agent_proof
+            sec_km = (
+                3
+                + (1 if self.turn_credit_ablation is not None else 0)
+                + (1 if self.opd_distillation_proof is not None else 0)
+                + (1 if self.sdpo_branching_proof is not None else 0)
+                + (1 if self.dynamic_replay_proof is not None else 0)
+                + (1 if self.constrained_pareto_proof is not None else 0)
+                + (1 if self.risk_tts_proof is not None else 0)
+                + (1 if self.arena_promotion_proof is not None else 0)
+                + (1 if self.preference_ensemble_proof is not None else 0)
+                + (1 if self.prm_mismatch_proof is not None else 0)
+                + (1 if self.async_moe_proof is not None else 0)
+                + (1 if self.reasoning_spec_proof is not None else 0)
+            )
+            lines.extend(
+                [
+                    "",
+                    f"## {sec_km}. KV-Cache Prefix-Sharing Scheduler & Multi-Agent Tool-Dependency Credit Proof",
+                    "",
+                    "| Mechanism | Key Measurement | Baseline / Control | Savings / Attribution | Param Δ L2 | Proof |",
+                    "|---|---|---|---|---:|---|",
+                    (
+                        f"| KV-Cache Prefix-Sharing Scheduler (Rust v0.14.0) | "
+                        f"Shared util=`{km.kv_shared_utilization * 100.0:.1f}%` (`{km.kv_shared_verdict}`) · "
+                        f"Prefix saved=`{km.kv_prefix_sharing_ratio * 100.0:.1f}%` | "
+                        f"Unshared util=`{km.kv_unshared_utilization * 100.0:.1f}%` (`{km.kv_unshared_verdict}`) | "
+                        f"**`{km.kv_shared_verdict}`** vs **`{km.kv_unshared_verdict}`** (scale=`{km.kv_unshared_batch_scale:.2f}x`) | "
+                        f"`—` | "
+                        f"{'PASS' if km.proof_passed else 'FAIL'} |"
+                    ),
+                    (
+                        f"| Multi-Agent Tool-Dependency Credit (Rust v0.14.0) | "
+                        f"Balanced=`{km.multi_agent_balanced_verdict}` (Gini=`{km.multi_agent_balanced_gini:.3f}`) · "
+                        f"Free-riders=`{km.multi_agent_free_riders}` | "
+                        f"Bottleneck=`#{km.multi_agent_bottleneck_idx}` | "
+                        f"**`{km.multi_agent_balanced_verdict}` vs `{km.multi_agent_imbalanced_verdict}`** | "
+                        f"`{km.multi_agent_parameter_l2_delta:.6f}` | "
+                        f"{'PASS' if km.proof_passed else 'FAIL'} |"
+                    ),
+                ]
+            )
+
         if self.rust_kernel_benchmark is not None:
             rb = self.rust_kernel_benchmark
             mode = (
@@ -998,6 +1072,7 @@ class RLBenchmarkScorecard:
                 + (1 if self.prm_mismatch_proof is not None else 0)
                 + (1 if self.async_moe_proof is not None else 0)
                 + (1 if self.reasoning_spec_proof is not None else 0)
+                + (1 if self.kv_multi_agent_proof is not None else 0)
             )
             lines.extend(
                 [
@@ -3235,7 +3310,118 @@ def run_rl_benchmark(
                 ),
             )
 
-        # 14. Optional native Rust vs NumPy kernel benchmark
+        # 14. Optional KV-Cache Prefix-Sharing Scheduler & Multi-Agent Credit Attribution proof
+        kv_multi_res: KVMultiAgentProofResult | None = None
+        if cfg.include_kv_multi_agent_proof:
+            from stateset_agents.training.kv_and_multi_agent import (
+                attribute_multi_agent_credit,
+                schedule_kv_cache_rollouts,
+            )
+
+            kv_prompts = [8192.0] * 8
+            kv_comps = [1024.0] * 8
+            kv_shared = schedule_kv_cache_rollouts(
+                kv_prompts,
+                kv_comps,
+                prefix_group_ids=[1] * 8,
+                kv_bytes_per_token=131072.0,
+                kv_budget_gb=4.0,
+            )
+            kv_unshared = schedule_kv_cache_rollouts(
+                kv_prompts,
+                kv_comps,
+                prefix_group_ids=list(range(8)),
+                kv_bytes_per_token=131072.0,
+                kv_budget_gb=4.0,
+            )
+
+            ma_balanced = attribute_multi_agent_credit(
+                [0.80, 0.85, 0.82, 0.80],
+                dependency_matrix=[
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0, 0.0, 0.0, 0.0],
+                ],
+                team_reward=1.0,
+            )
+            ma_imbal = attribute_multi_agent_credit(
+                [0.95, 0.30, 0.25, 0.0],
+                dependency_matrix=[
+                    [0.0, 1.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                ],
+                team_reward=1.0,
+            )
+
+            # Live multi-agent credit-weighted PyTorch policy update using ma_imbal.agent_advantages
+            ma_model = _BenchmarkLM()
+            ma_model.load_state_dict(base_state)
+            ma_opt = torch.optim.AdamW(ma_model.parameters(), lr=1e-2)
+            ma_seqs = torch.tensor(
+                [
+                    [1, 3, 7, 11, 15, 19],
+                    [1, 4, 8, 12, 16, 20],
+                    [1, 5, 9, 13, 17, 21],
+                    [1, 6, 10, 14, 18, 22],
+                ],
+                dtype=torch.long,
+            )
+            ma_adv_t = torch.tensor(
+                ma_imbal.agent_advantages, dtype=torch.float32
+            ).unsqueeze(-1)
+            ma_opt.zero_grad()
+            ma_logits = ma_model(ma_seqs).logits[:, :-1, :].to(torch.float32)
+            ma_lsm = F.log_softmax(ma_logits, dim=-1)
+            ma_lp = ma_lsm.gather(-1, ma_seqs[:, 1:].unsqueeze(-1)).squeeze(-1)
+            ma_loss = -(ma_adv_t * ma_lp[:, 1:]).mean()
+            ma_loss.backward()
+            ma_opt.step()
+
+            with torch.no_grad():
+                ma_dsq = sum(
+                    float(
+                        torch.sum(
+                            (p.detach() - base_state[name]).to(torch.float64) ** 2
+                        ).item()
+                    )
+                    for name, p in ma_model.named_parameters()
+                )
+            ma_delta = round(math.sqrt(ma_dsq), 6)
+
+            kv_multi_res = KVMultiAgentProofResult(
+                kv_shared_verdict=kv_shared.verdict,
+                kv_shared_utilization=round(kv_shared.effective_utilization, 4),
+                kv_prefix_sharing_ratio=round(kv_shared.prefix_sharing_ratio, 4),
+                kv_unshared_verdict=kv_unshared.verdict,
+                kv_unshared_utilization=round(kv_unshared.effective_utilization, 4),
+                kv_unshared_batch_scale=round(kv_unshared.recommended_batch_scale, 4),
+                multi_agent_balanced_verdict=ma_balanced.verdict,
+                multi_agent_balanced_gini=round(ma_balanced.credit_gini, 4),
+                multi_agent_imbalanced_verdict=ma_imbal.verdict,
+                multi_agent_free_riders=list(ma_imbal.free_rider_indices),
+                multi_agent_bottleneck_idx=ma_imbal.bottleneck_agent_index,
+                multi_agent_parameter_l2_delta=ma_delta,
+                rust_accelerated=bool(
+                    kv_shared.rust_accelerated and ma_balanced.rust_accelerated
+                ),
+                proof_passed=(
+                    kv_shared.verdict == "KV_HEALTHY"
+                    and kv_shared.prefix_sharing_ratio > 0.70
+                    and kv_unshared.verdict == "EVICT_OR_PREEMPT"
+                    and kv_unshared.recommended_batch_scale < 0.5
+                    and ma_balanced.verdict == "BALANCED_TEAM"
+                    and not ma_balanced.free_rider_indices
+                    and 3 in ma_imbal.free_rider_indices
+                    and ma_imbal.bottleneck_agent_index == 0
+                    and ma_imbal.verdict in {"FREE_RIDER_WARN", "BOTTLENECK_COLLAPSE"}
+                    and ma_delta > 0.0
+                ),
+            )
+
+        # 15. Optional native Rust vs NumPy kernel benchmark
         rust_bench = (
             rust_accelerator.benchmark_rust_kernels(repeats=cfg.rust_bench_repeats)
             if cfg.include_rust_kernel_bench
@@ -3275,6 +3461,7 @@ def run_rl_benchmark(
             prm_mismatch_proof=prm_mm_res,
             async_moe_proof=async_moe_res,
             reasoning_spec_proof=reasoning_spec_res,
+            kv_multi_agent_proof=kv_multi_res,
         )
 
         if out_path is not None:
@@ -3307,6 +3494,7 @@ __all__ = [
     "PRMMismatchProofResult",
     "AsyncMoEProofResult",
     "ReasoningSpecProofResult",
+    "KVMultiAgentProofResult",
     "RLBenchmarkScorecard",
     "run_rl_benchmark",
 ]

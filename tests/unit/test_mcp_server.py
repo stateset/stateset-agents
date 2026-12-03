@@ -691,6 +691,8 @@ class TestLiveProtocolSession:
                     "studio_moe_router_health",
                     "studio_reasoning_budget",
                     "studio_speculative_gate",
+                    "studio_kv_cache_schedule",
+                    "studio_multi_agent_credit",
                 }
                 assert set(tool_by_name) == expected_tools
                 assert len(tools_result.tools) == len(expected_tools)

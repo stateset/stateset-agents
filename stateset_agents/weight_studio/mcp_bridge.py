@@ -629,6 +629,7 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
             "include_prm_mismatch_proof": {"type": "boolean", "default": True},
             "include_async_moe_proof": {"type": "boolean", "default": True},
             "include_reasoning_spec_proof": {"type": "boolean", "default": True},
+            "include_kv_multi_agent_proof": {"type": "boolean", "default": True},
         },
         [],
         read_only=True,
@@ -978,6 +979,36 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
             "max_draft_kl": {"type": "number", "default": 0.25},
         },
         ["accepted_tokens", "proposed_tokens"],
+        read_only=True,
+    ),
+    _tool_spec(
+        "studio_kv_cache_schedule",
+        "Compute PagedAttention KV-cache prefix-sharing VRAM savings, memory utilization, safe concurrency headroom, and KV_HEALTHY/THROTTLE_CONCURRENCY/EVICT_OR_PREEMPT scheduling verdict via Rust v0.14.0.",
+        {
+            "prompt_tokens": {"type": "array", "items": {"type": "number"}},
+            "completion_tokens": {"type": "array", "items": {"type": "number"}},
+            "prefix_group_ids": {"type": "array", "items": {"type": "integer"}},
+            "kv_bytes_per_token": {"type": "number", "default": 131072.0},
+            "kv_budget_gb": {"type": "number", "default": 32.0},
+            "warn_utilization": {"type": "number", "default": 0.75},
+            "critical_utilization": {"type": "number", "default": 0.90},
+        },
+        ["prompt_tokens", "completion_tokens"],
+        read_only=True,
+    ),
+    _tool_spec(
+        "studio_multi_agent_credit",
+        "Attribute 2-hop tool-dependency credit across cooperating RL agents, compute zero-sum Dr. GRPO team advantages, detect free-riders and bottlenecks, and return BALANCED_TEAM/FREE_RIDER_WARN/BOTTLENECK_COLLAPSE verdict via Rust v0.14.0.",
+        {
+            "agent_local_rewards": {"type": "array", "items": {"type": "number"}},
+            "dependency_matrix": {"type": "array"},
+            "team_reward": {"type": "number", "default": 1.0},
+            "agent_token_costs": {"type": "array", "items": {"type": "number"}},
+            "dependency_prop_alpha": {"type": "number", "default": 0.50},
+            "team_weight": {"type": "number", "default": 0.60},
+            "free_rider_threshold": {"type": "number", "default": 0.05},
+        },
+        ["agent_local_rewards"],
         read_only=True,
     ),
 ]
@@ -2123,6 +2154,9 @@ def _dispatch_studio_tool(
             include_reasoning_spec_proof=bool(
                 args.get("include_reasoning_spec_proof", True)
             ),
+            include_kv_multi_agent_proof=bool(
+                args.get("include_kv_multi_agent_proof", True)
+            ),
         )
         scorecard = run_rl_benchmark(bench_cfg)
         payload = scorecard.to_dict()
@@ -2815,6 +2849,66 @@ def _dispatch_studio_tool(
             False,
             "forward",
             f"Speculative Gate: {sp_payload['verdict']} (speedup={sp_payload['realized_speedup']:.2f}x, K={sp_payload['recommended_draft_k']})",
+        )
+
+    if name == "studio_kv_cache_schedule":
+        from ..training.kv_and_multi_agent import schedule_kv_cache_rollouts
+
+        prompts_in = args.get("prompt_tokens")
+        comps_in = args.get("completion_tokens")
+        if (
+            not isinstance(prompts_in, list)
+            or not isinstance(comps_in, list)
+            or not prompts_in
+        ):
+            raise ValueError(
+                "prompt_tokens and completion_tokens must be non-empty lists"
+            )
+        raw_g = args.get("prefix_group_ids")
+        kv_out = schedule_kv_cache_rollouts(
+            [float(x) for x in prompts_in],
+            [float(x) for x in comps_in],
+            prefix_group_ids=(
+                [int(x) for x in raw_g] if isinstance(raw_g, list) else None
+            ),
+            kv_bytes_per_token=float(args.get("kv_bytes_per_token", 131072.0)),
+            kv_budget_gb=float(args.get("kv_budget_gb", 32.0)),
+            warn_utilization=float(args.get("warn_utilization", 0.75)),
+            critical_utilization=float(args.get("critical_utilization", 0.90)),
+        )
+        kv_payload = kv_out.to_dict()
+        return (
+            kv_payload,
+            False,
+            "forward",
+            f"KV Schedule: {kv_payload['verdict']} (util={kv_payload['effective_utilization']:.2f}, saved={kv_payload['prefix_sharing_ratio'] * 100.0:.1f}%)",
+        )
+
+    if name == "studio_multi_agent_credit":
+        from ..training.kv_and_multi_agent import attribute_multi_agent_credit
+
+        loc_in = args.get("agent_local_rewards")
+        if not isinstance(loc_in, list) or not loc_in:
+            raise ValueError("agent_local_rewards must be a non-empty list")
+        dep_in = args.get("dependency_matrix")
+        cost_in = args.get("agent_token_costs")
+        ma_out = attribute_multi_agent_credit(
+            [float(x) for x in loc_in],
+            dependency_matrix=dep_in if isinstance(dep_in, list) else None,
+            team_reward=float(args.get("team_reward", 1.0)),
+            agent_token_costs=(
+                [float(x) for x in cost_in] if isinstance(cost_in, list) else None
+            ),
+            dependency_prop_alpha=float(args.get("dependency_prop_alpha", 0.50)),
+            team_weight=float(args.get("team_weight", 0.60)),
+            free_rider_threshold=float(args.get("free_rider_threshold", 0.05)),
+        )
+        ma_payload = ma_out.to_dict()
+        return (
+            ma_payload,
+            False,
+            "forward",
+            f"Multi-Agent Credit ({ma_payload['num_agents']} agents): {ma_payload['verdict']} (gini={ma_payload['credit_gini']:.3f})",
         )
 
     raise KeyError(f"Unknown MCP tool: {name}")

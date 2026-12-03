@@ -149,6 +149,27 @@ export interface RlBenchmarkRequest {
   include_prm_mismatch_proof?: boolean;
   include_async_moe_proof?: boolean;
   include_reasoning_spec_proof?: boolean;
+  include_kv_multi_agent_proof?: boolean;
+}
+
+export interface KvCacheScheduleRequest {
+  prompt_tokens: number[];
+  completion_tokens: number[];
+  prefix_group_ids?: number[];
+  kv_bytes_per_token?: number;
+  kv_budget_gb?: number;
+  warn_utilization?: number;
+  critical_utilization?: number;
+}
+
+export interface MultiAgentCreditRequest {
+  agent_local_rewards: number[];
+  dependency_matrix?: number[][];
+  team_reward?: number;
+  agent_token_costs?: number[];
+  dependency_prop_alpha?: number;
+  team_weight?: number;
+  free_rider_threshold?: number;
 }
 
 export interface ReasoningBudgetRequest {
@@ -501,6 +522,14 @@ export class WeightStudioClient {
   ): Promise<T>;
   assessSpeculativeRollout<T = Record<string, unknown>>(
     body: SpeculativeRolloutRequest,
+    options?: RequestOptions,
+  ): Promise<T>;
+  scheduleKvCacheRollouts<T = Record<string, unknown>>(
+    body: KvCacheScheduleRequest,
+    options?: RequestOptions,
+  ): Promise<T>;
+  attributeMultiAgentCredit<T = Record<string, unknown>>(
+    body: MultiAgentCreditRequest,
     options?: RequestOptions,
   ): Promise<T>;
 }

@@ -1710,6 +1710,7 @@ def studio_rl_benchmark(
     include_prm_mismatch_proof: bool = True,
     include_async_moe_proof: bool = True,
     include_reasoning_spec_proof: bool = True,
+    include_kv_multi_agent_proof: bool = True,
 ) -> dict[str, Any]:
     """Run a controlled multi-algorithm RL benchmark scorecard (dr_cispo vs gspo vs dapo vs grpo)."""
     rt = None
@@ -1749,6 +1750,7 @@ def studio_rl_benchmark(
             include_prm_mismatch_proof=bool(include_prm_mismatch_proof),
             include_async_moe_proof=bool(include_async_moe_proof),
             include_reasoning_spec_proof=bool(include_reasoning_spec_proof),
+            include_kv_multi_agent_proof=bool(include_kv_multi_agent_proof),
         )
         scorecard = run_rl_benchmark(cfg)
         payload = scorecard.to_dict()
@@ -2542,6 +2544,88 @@ def studio_speculative_gate(
         return _studio_err(exc, rt)
 
 
+def studio_kv_cache_schedule(
+    prompt_tokens: list[float],
+    completion_tokens: list[float],
+    prefix_group_ids: list[int] | None = None,
+    kv_bytes_per_token: float = 131072.0,
+    kv_budget_gb: float = 32.0,
+    warn_utilization: float = 0.75,
+    critical_utilization: float = 0.90,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Compute PagedAttention KV-cache prefix-sharing savings & concurrency schedule via Rust v0.14.0."""
+    rt = None
+    try:
+        from stateset_agents.training.kv_and_multi_agent import (
+            schedule_kv_cache_rollouts,
+        )
+
+        rt = _get_mcp_studio_runtime(workspace)
+        if (
+            not isinstance(prompt_tokens, list)
+            or not isinstance(completion_tokens, list)
+            or not prompt_tokens
+        ):
+            raise ValueError(
+                "prompt_tokens and completion_tokens must be non-empty lists"
+            )
+        return schedule_kv_cache_rollouts(
+            [float(x) for x in prompt_tokens],
+            [float(x) for x in completion_tokens],
+            prefix_group_ids=(
+                [int(x) for x in prefix_group_ids]
+                if isinstance(prefix_group_ids, list)
+                else None
+            ),
+            kv_bytes_per_token=float(kv_bytes_per_token),
+            kv_budget_gb=float(kv_budget_gb),
+            warn_utilization=float(warn_utilization),
+            critical_utilization=float(critical_utilization),
+        ).to_dict()
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
+def studio_multi_agent_credit(
+    agent_local_rewards: list[float],
+    dependency_matrix: list[list[float]] | None = None,
+    team_reward: float = 1.0,
+    agent_token_costs: list[float] | None = None,
+    dependency_prop_alpha: float = 0.50,
+    team_weight: float = 0.60,
+    free_rider_threshold: float = 0.05,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Attribute multi-agent tool-dependency credit & detect free-riders via Rust v0.14.0."""
+    rt = None
+    try:
+        from stateset_agents.training.kv_and_multi_agent import (
+            attribute_multi_agent_credit,
+        )
+
+        rt = _get_mcp_studio_runtime(workspace)
+        if not isinstance(agent_local_rewards, list) or not agent_local_rewards:
+            raise ValueError("agent_local_rewards must be a non-empty list")
+        return attribute_multi_agent_credit(
+            [float(x) for x in agent_local_rewards],
+            dependency_matrix=(
+                dependency_matrix if isinstance(dependency_matrix, list) else None
+            ),
+            team_reward=float(team_reward),
+            agent_token_costs=(
+                [float(x) for x in agent_token_costs]
+                if isinstance(agent_token_costs, list)
+                else None
+            ),
+            dependency_prop_alpha=float(dependency_prop_alpha),
+            team_weight=float(team_weight),
+            free_rider_threshold=float(free_rider_threshold),
+        ).to_dict()
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
 # ---------------------------------------------------------------------------
 # Live MCP Resources (stateset://studio/*)
 # ---------------------------------------------------------------------------
@@ -2907,6 +2991,8 @@ def create_server(*, workspace: str | Path | None = None) -> Any:
     mcp.tool(annotations=ro)(studio_moe_router_health)
     mcp.tool(annotations=ro)(studio_reasoning_budget)
     mcp.tool(annotations=ro)(studio_speculative_gate)
+    mcp.tool(annotations=ro)(studio_kv_cache_schedule)
+    mcp.tool(annotations=ro)(studio_multi_agent_credit)
 
     # Live MCP Resources (8)
     mcp.resource(

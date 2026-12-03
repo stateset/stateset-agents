@@ -540,6 +540,9 @@ class FrontierRLRoundSummary:
     reasoning_budget_verdict: str = "BUDGET_OPTIMAL"
     reasoning_budget_utilization: float = 0.0
     reasoning_recommended_budget: float = 0.0
+    kv_cache_verdict: str = "KV_HEALTHY"
+    kv_cache_utilization: float = 0.0
+    kv_prefix_sharing_ratio: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1791,6 +1794,8 @@ class FrontierRLRunner:
         async_staleness_max_lag: int = 4,
         reasoning_target_budget: float | None = None,
         reasoning_efficiency_weight: float = 0.15,
+        kv_cache_budget_gb: float | None = None,
+        kv_bytes_per_token: float = 131072.0,
     ) -> FrontierRLResult:
         """Execute multi-round rank-64 RL over StateSet Client Matter Sandboxes."""
         if rounds < 1:
@@ -2090,6 +2095,14 @@ class FrontierRLRunner:
                 "OVERTHINKING_COLLAPSE": 3,
             }
             worst_budget_verdict = "BUDGET_OPTIMAL"
+            round_kv_utils: list[float] = []
+            round_kv_sharing: list[float] = []
+            kv_severity = {
+                "KV_HEALTHY": 0,
+                "THROTTLE_CONCURRENCY": 1,
+                "EVICT_OR_PREEMPT": 2,
+            }
+            worst_kv_verdict = "KV_HEALTHY"
             entropy_severity = {
                 "HEALTHY": 0,
                 "CLIP_SATURATED": 1,
@@ -2317,6 +2330,33 @@ class FrontierRLRunner:
                     ):
                         worst_budget_verdict = rb_rep.verdict
                     group_rewards = list(rb_rep.shaped_rewards)
+
+                if kv_cache_budget_gb is not None and float(kv_cache_budget_gb) > 0.0:
+                    from stateset_agents.training.kv_and_multi_agent import (
+                        schedule_kv_cache_rollouts,
+                    )
+
+                    prompt_lens = [
+                        float(sum(1 for m in s.response_mask if float(m) <= 0.0))
+                        for s in group_samples
+                    ]
+                    comp_lens = [
+                        float(sum(1 for m in s.response_mask if float(m) > 0.0))
+                        for s in group_samples
+                    ]
+                    kv_rep = schedule_kv_cache_rollouts(
+                        prompt_lens,
+                        comp_lens,
+                        prefix_group_ids=[0] * len(group_samples),
+                        kv_bytes_per_token=float(kv_bytes_per_token),
+                        kv_budget_gb=float(kv_cache_budget_gb),
+                    )
+                    round_kv_utils.append(float(kv_rep.effective_utilization))
+                    round_kv_sharing.append(float(kv_rep.prefix_sharing_ratio))
+                    if kv_severity.get(kv_rep.verdict, 0) > kv_severity.get(
+                        worst_kv_verdict, 0
+                    ):
+                        worst_kv_verdict = kv_rep.verdict
 
                 (
                     advantages,
@@ -2749,6 +2789,15 @@ class FrontierRLRunner:
                 reasoning_recommended_budget=(
                     round(sum(round_rec_budgets) / len(round_rec_budgets), 2)
                     if round_rec_budgets
+                    else 0.0
+                ),
+                kv_cache_verdict=worst_kv_verdict,
+                kv_cache_utilization=(
+                    round(max(round_kv_utils), 6) if round_kv_utils else 0.0
+                ),
+                kv_prefix_sharing_ratio=(
+                    round(sum(round_kv_sharing) / len(round_kv_sharing), 6)
+                    if round_kv_sharing
                     else 0.0
                 ),
             )

@@ -1687,6 +1687,9 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
                 include_reasoning_spec_proof=bool(
                     body.get("include_reasoning_spec_proof", True)
                 ),
+                include_kv_multi_agent_proof=bool(
+                    body.get("include_kv_multi_agent_proof", True)
+                ),
             )
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2862,6 +2865,108 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
             summary=(
                 f"Speculative Gate: {payload['verdict']} · acc={payload['mean_acceptance_rate']:.2f} · "
                 f"speedup={payload['realized_speedup']:.2f}x · K={payload['recommended_draft_k']}"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
+    @api.post("/rl/kv-cache-schedule")
+    async def post_rl_kv_cache_schedule(request: Request) -> dict[str, Any]:
+        from ..training.kv_and_multi_agent import schedule_kv_cache_rollouts
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        prompts = body.get("prompt_tokens")
+        comps = body.get("completion_tokens")
+        if not isinstance(prompts, list) or not isinstance(comps, list) or not prompts:
+            raise HTTPException(
+                status_code=400,
+                detail="prompt_tokens and completion_tokens must be non-empty lists.",
+            )
+        raw_g = body.get("prefix_group_ids")
+        try:
+            res = schedule_kv_cache_rollouts(
+                [float(x) for x in prompts],
+                [float(x) for x in comps],
+                prefix_group_ids=(
+                    [int(x) for x in raw_g] if isinstance(raw_g, list) else None
+                ),
+                kv_bytes_per_token=float(body.get("kv_bytes_per_token", 131072.0)),
+                kv_budget_gb=float(body.get("kv_budget_gb", 32.0)),
+                warn_utilization=float(body.get("warn_utilization", 0.75)),
+                critical_utilization=float(body.get("critical_utilization", 0.90)),
+            )
+            payload = res.to_dict()
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt = _rt()
+        rt.events.publish(
+            "rl_kv_cache_schedule",
+            source="studio_api",
+            tool="studio_kv_cache_schedule",
+            summary=(
+                f"KV Schedule: {payload['verdict']} · eff_util={payload['effective_utilization']:.2f} · "
+                f"saved={payload['prefix_sharing_ratio'] * 100.0:.1f}%"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
+    @api.post("/rl/multi-agent-credit")
+    async def post_rl_multi_agent_credit(request: Request) -> dict[str, Any]:
+        from ..training.kv_and_multi_agent import attribute_multi_agent_credit
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        local_r = body.get("agent_local_rewards")
+        if not isinstance(local_r, list) or not local_r:
+            raise HTTPException(
+                status_code=400,
+                detail="agent_local_rewards must be a non-empty list.",
+            )
+        dep_mat = body.get("dependency_matrix")
+        costs = body.get("agent_token_costs")
+        try:
+            res = attribute_multi_agent_credit(
+                [float(x) for x in local_r],
+                dependency_matrix=dep_mat if isinstance(dep_mat, list) else None,
+                team_reward=float(body.get("team_reward", 1.0)),
+                agent_token_costs=(
+                    [float(x) for x in costs] if isinstance(costs, list) else None
+                ),
+                dependency_prop_alpha=float(body.get("dependency_prop_alpha", 0.50)),
+                team_weight=float(body.get("team_weight", 0.60)),
+                free_rider_threshold=float(body.get("free_rider_threshold", 0.05)),
+            )
+            payload = res.to_dict()
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt = _rt()
+        rt.events.publish(
+            "rl_multi_agent_credit",
+            source="studio_api",
+            tool="studio_multi_agent_credit",
+            summary=(
+                f"Multi-Agent Credit ({payload['num_agents']} agents): {payload['verdict']} · "
+                f"gini={payload['credit_gini']:.3f} · free_riders={payload['free_rider_indices']}"
             ),
             mutated=False,
             pulse="forward",

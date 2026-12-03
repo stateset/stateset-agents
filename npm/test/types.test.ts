@@ -200,6 +200,16 @@ void client.studio.assessSpeculativeRollout({
   proposed_tokens: [4, 4, 4],
   target_cost_ratio: 4.0,
 });
+void client.studio.scheduleKvCacheRollouts({
+  prompt_tokens: [8192, 8192],
+  completion_tokens: [1024, 1024],
+  prefix_group_ids: [1, 1],
+  kv_budget_gb: 4.0,
+});
+void client.studio.attributeMultiAgentCredit({
+  agent_local_rewards: [0.8, 0.85],
+  team_reward: 1.0,
+});
 void client.mcp.listTools();
 void client.mcp.callTool("studio_list_models", {});
 void client.mcp.readResource("stateset://studio/traces");

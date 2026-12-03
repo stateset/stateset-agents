@@ -817,6 +817,20 @@ export function initAutopilotAndMcpPanel({
         `spec ${Number(rs.spec_fast_speedup ?? 0).toFixed(2)}x (${rs.spec_fast_verdict ?? '-'}→${rs.spec_disable_verdict ?? '-'})`;
       bodyEl.appendChild(rsCard);
     }
+
+    if (sc.kv_multi_agent_proof) {
+      const km = sc.kv_multi_agent_proof;
+      const kmCard = document.createElement('div');
+      kmCard.style.cssText =
+        'padding:5px 6px;border-radius:5px;background:rgba(20,184,166,0.16);margin-top:4px;font-size:10px;';
+      kmCard.className = 'mono';
+      const kmBadge = km.proof_passed ? '⚡ KV+MULTI PASS' : '⚠️ KV+MULTI CHECK';
+      kmCard.textContent =
+        `${kmBadge} · KV saved=${Math.round(Number(km.kv_prefix_sharing_ratio ?? 0) * 100)}% ` +
+        `(${km.kv_shared_verdict ?? '-'} vs ${km.kv_unshared_verdict ?? '-'}) · ` +
+        `team ${km.multi_agent_balanced_verdict ?? '-'} vs ${km.multi_agent_imbalanced_verdict ?? '-'}`;
+      bodyEl.appendChild(kmCard);
+    }
   };
 
   const loadRlBenchmark = async () => {

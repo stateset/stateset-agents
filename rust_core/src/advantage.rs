@@ -4124,6 +4124,385 @@ pub fn compute_speculative_rollout_gate_internal(
     }
 }
 
+/// Output of PagedAttention KV-Cache Prefix-Sharing & Memory Pressure Rollout Scheduler.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KvCacheScheduleResult {
+    pub raw_tokens: Vec<f64>,
+    pub effective_tokens: Vec<f64>,
+    pub saved_tokens: Vec<f64>,
+    pub raw_kv_gb: f64,
+    pub effective_kv_gb: f64,
+    pub prefix_saved_gb: f64,
+    pub prefix_sharing_ratio: f64,
+    pub raw_utilization: f64,
+    pub effective_utilization: f64,
+    pub unique_prefix_groups: usize,
+    pub max_safe_concurrency: usize,
+    pub recommended_batch_scale: f64,
+    pub verdict: String,
+    pub num_rollouts: usize,
+}
+
+/// Compute PagedAttention / prefix-tree KV-cache memory pressure, shared-prefix savings,
+/// safe concurrency headroom, and ``KV_HEALTHY`` / ``THROTTLE_CONCURRENCY`` /
+/// ``EVICT_OR_PREEMPT`` scheduling verdict.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_kv_cache_prefix_schedule_internal(
+    prompt_tokens: &[f64],
+    completion_tokens: &[f64],
+    prefix_group_ids: &[i64],
+    kv_bytes_per_token: f64,
+    kv_budget_gb: f64,
+    warn_utilization: f64,
+    critical_utilization: f64,
+) -> KvCacheScheduleResult {
+    let n = prompt_tokens.len().min(completion_tokens.len());
+    if n == 0 {
+        return KvCacheScheduleResult {
+            raw_tokens: vec![],
+            effective_tokens: vec![],
+            saved_tokens: vec![],
+            raw_kv_gb: 0.0,
+            effective_kv_gb: 0.0,
+            prefix_saved_gb: 0.0,
+            prefix_sharing_ratio: 0.0,
+            raw_utilization: 0.0,
+            effective_utilization: 0.0,
+            unique_prefix_groups: 0,
+            max_safe_concurrency: 0,
+            recommended_batch_scale: 1.0,
+            verdict: "KV_HEALTHY".to_string(),
+            num_rollouts: 0,
+        };
+    }
+
+    let bytes_per_tok = sanitize_f64(kv_bytes_per_token).max(1.0);
+    let budget_gb = sanitize_f64(kv_budget_gb).max(1e-3);
+    let warn_u = sanitize_f64(warn_utilization).clamp(0.1, 1.0);
+    let crit_u = sanitize_f64(critical_utilization).clamp(warn_u, 1.0);
+    let has_groups = prefix_group_ids.len() >= n;
+    let gib = 1024.0_f64 * 1024.0_f64 * 1024.0_f64;
+
+    // Group stats: gid -> (member_count, min_prompt_tokens)
+    let mut group_stats: std::collections::HashMap<i64, (usize, f64)> =
+        std::collections::HashMap::with_capacity(n.min(256));
+    let mut prompts = Vec::with_capacity(n);
+    let mut comps = Vec::with_capacity(n);
+    let mut gids = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let p = sanitize_f64(prompt_tokens[i]).max(0.0);
+        let c = sanitize_f64(completion_tokens[i]).max(0.0);
+        let gid = if has_groups {
+            prefix_group_ids[i]
+        } else {
+            i as i64
+        };
+        prompts.push(p);
+        comps.push(c);
+        gids.push(gid);
+        group_stats
+            .entry(gid)
+            .and_modify(|entry| {
+                entry.0 += 1;
+                if p < entry.1 {
+                    entry.1 = p;
+                }
+            })
+            .or_insert((1, p));
+    }
+
+    let unique_prefix_groups = group_stats.len();
+    let eval_row = |i: usize| -> (f64, f64, f64) {
+        let p = prompts[i];
+        let c = comps[i];
+        let raw_t = p + c;
+        let (cnt, min_p) = group_stats[&gids[i]];
+        let saved_t = if cnt >= 2 {
+            min_p * (1.0 - 1.0 / (cnt as f64))
+        } else {
+            0.0
+        };
+        let eff_t = (raw_t - saved_t).max(0.0);
+        (raw_t, eff_t, saved_t)
+    };
+
+    let rows: Vec<(f64, f64, f64)> = if n >= 2048 {
+        (0..n).into_par_iter().map(eval_row).collect()
+    } else {
+        (0..n).map(eval_row).collect()
+    };
+
+    let mut raw_tokens = Vec::with_capacity(n);
+    let mut effective_tokens = Vec::with_capacity(n);
+    let mut saved_tokens = Vec::with_capacity(n);
+    let mut sum_raw = 0.0_f64;
+    let mut sum_eff = 0.0_f64;
+
+    for (rt, et, st) in rows {
+        raw_tokens.push(rt);
+        effective_tokens.push(et);
+        saved_tokens.push(st);
+        sum_raw += rt;
+        sum_eff += et;
+    }
+
+    let raw_kv_gb = (sum_raw * bytes_per_tok) / gib;
+    let effective_kv_gb = (sum_eff * bytes_per_tok) / gib;
+    let prefix_saved_gb = (raw_kv_gb - effective_kv_gb).max(0.0);
+    let prefix_sharing_ratio = if raw_kv_gb > 1e-12 {
+        (prefix_saved_gb / raw_kv_gb).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let raw_utilization = raw_kv_gb / budget_gb;
+    let effective_utilization = effective_kv_gb / budget_gb;
+    let per_rollout_eff_gb = effective_kv_gb / (n as f64);
+    let max_safe_concurrency = if per_rollout_eff_gb > 1e-12 {
+        ((budget_gb * warn_u) / per_rollout_eff_gb)
+            .floor()
+            .max(1.0) as usize
+    } else {
+        n
+    };
+    let recommended_batch_scale = if effective_utilization > warn_u {
+        (warn_u / effective_utilization).clamp(0.1, 1.0)
+    } else {
+        1.0
+    };
+
+    let verdict = if effective_utilization >= crit_u {
+        "EVICT_OR_PREEMPT"
+    } else if effective_utilization >= warn_u {
+        "THROTTLE_CONCURRENCY"
+    } else {
+        "KV_HEALTHY"
+    };
+
+    KvCacheScheduleResult {
+        raw_tokens,
+        effective_tokens,
+        saved_tokens,
+        raw_kv_gb,
+        effective_kv_gb,
+        prefix_saved_gb,
+        prefix_sharing_ratio,
+        raw_utilization,
+        effective_utilization,
+        unique_prefix_groups,
+        max_safe_concurrency,
+        recommended_batch_scale,
+        verdict: verdict.to_string(),
+        num_rollouts: n,
+    }
+}
+
+/// Output of Multi-Agent Tool-Dependency Credit Attribution & Free-Rider Guard.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MultiAgentCreditResult {
+    pub credit_shares: Vec<f64>,
+    pub agent_credits: Vec<f64>,
+    pub agent_advantages: Vec<f64>,
+    pub upstream_influence: Vec<f64>,
+    pub cost_adjusted_efficiency: Vec<f64>,
+    pub credit_gini: f64,
+    pub credit_entropy: f64,
+    pub free_rider_indices: Vec<usize>,
+    pub bottleneck_agent_index: usize,
+    pub verdict: String,
+    pub num_agents: usize,
+}
+
+/// Compute 2-hop dependency-weighted multi-agent credit attribution, zero-sum Dr. GRPO
+/// team advantages, cost-adjusted efficiency, free-rider detection, and
+/// ``BALANCED_TEAM`` / ``FREE_RIDER_WARN`` / ``BOTTLENECK_COLLAPSE`` verdict.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_multi_agent_credit_internal(
+    agent_local_rewards: &[f64],
+    dependency_matrix: &[f64],
+    team_reward: f64,
+    agent_token_costs: &[f64],
+    dependency_prop_alpha: f64,
+    team_weight: f64,
+    free_rider_threshold: f64,
+) -> MultiAgentCreditResult {
+    let a = agent_local_rewards.len();
+    if a == 0 {
+        return MultiAgentCreditResult {
+            credit_shares: vec![],
+            agent_credits: vec![],
+            agent_advantages: vec![],
+            upstream_influence: vec![],
+            cost_adjusted_efficiency: vec![],
+            credit_gini: 0.0,
+            credit_entropy: 1.0,
+            free_rider_indices: vec![],
+            bottleneck_agent_index: 0,
+            verdict: "BALANCED_TEAM".to_string(),
+            num_agents: 0,
+        };
+    }
+
+    let alpha = sanitize_f64(dependency_prop_alpha).clamp(0.0, 1.0);
+    let tw = sanitize_f64(team_weight).clamp(0.0, 1.0);
+    let fr_thresh = sanitize_f64(free_rider_threshold).clamp(0.0, 0.5);
+    let team_r = sanitize_f64(team_reward);
+    let has_dep = dependency_matrix.len() >= a * a;
+    let has_cost = agent_token_costs.len() >= a;
+    let af = a as f64;
+
+    let mut local = Vec::with_capacity(a);
+    let mut base = Vec::with_capacity(a);
+    let mut costs = Vec::with_capacity(a);
+    for i in 0..a {
+        let lr = sanitize_f64(agent_local_rewards[i]);
+        local.push(lr);
+        base.push(lr.max(0.0) + 1e-6);
+        let c = if has_cost {
+            sanitize_f64(agent_token_costs[i]).max(1.0)
+        } else {
+            1.0
+        };
+        costs.push(c);
+    }
+
+    // Column-normalize dependency matrix D[u, v] (u upstream -> v downstream)
+    let mut norm_d = vec![0.0_f64; a * a];
+    if has_dep {
+        for v in 0..a {
+            let mut in_deg = 0.0_f64;
+            for u in 0..a {
+                if u == v {
+                    continue;
+                }
+                let val = sanitize_f64(dependency_matrix[u * a + v]).max(0.0);
+                in_deg += val;
+            }
+            if in_deg > 1e-12 {
+                let inv = 1.0 / in_deg;
+                for u in 0..a {
+                    if u == v {
+                        continue;
+                    }
+                    let val = sanitize_f64(dependency_matrix[u * a + v]).max(0.0);
+                    norm_d[u * a + v] = val * inv;
+                }
+            }
+        }
+    }
+
+    let compute_flow = |rhs: &[f64]| -> Vec<f64> {
+        let row_dot = |u: usize| -> f64 {
+            let row = &norm_d[u * a..(u + 1) * a];
+            let mut s = 0.0_f64;
+            for v in 0..a {
+                s += row[v] * rhs[v];
+            }
+            s
+        };
+        if a >= 64 {
+            (0..a).into_par_iter().map(row_dot).collect()
+        } else {
+            (0..a).map(row_dot).collect()
+        }
+    };
+
+    let flow1 = compute_flow(&base);
+    let flow2 = compute_flow(&flow1);
+
+    let mut upstream_influence = Vec::with_capacity(a);
+    let mut imp = Vec::with_capacity(a);
+    let mut imp_sum = 0.0_f64;
+    for u in 0..a {
+        let row = &norm_d[u * a..(u + 1) * a];
+        let inf: f64 = row.iter().sum();
+        upstream_influence.push(inf);
+        let score = (1.0 - alpha) * base[u] + alpha * (0.70 * flow1[u] + 0.30 * flow2[u]);
+        imp.push(score);
+        imp_sum += score;
+    }
+
+    let mut credit_shares = Vec::with_capacity(a);
+    let mut agent_credits = Vec::with_capacity(a);
+    let mut sum_credits = 0.0_f64;
+    let mut bottleneck_idx = 0usize;
+    let mut top_share = -1.0_f64;
+    let mut free_rider_indices = Vec::new();
+    let mut entropy = 0.0_f64;
+
+    for u in 0..a {
+        let sh = if imp_sum > 1e-18 {
+            imp[u] / imp_sum
+        } else {
+            1.0 / af
+        };
+        credit_shares.push(sh);
+        if sh > top_share {
+            top_share = sh;
+            bottleneck_idx = u;
+        }
+        if sh < fr_thresh - 1e-15 {
+            free_rider_indices.push(u);
+        }
+        if sh > 1e-15 {
+            entropy -= sh * sh.ln();
+        }
+        let cr = tw * (team_r * sh * af) + (1.0 - tw) * local[u];
+        agent_credits.push(cr);
+        sum_credits += cr;
+    }
+
+    let mean_credit = sum_credits / af;
+    let mut agent_advantages = Vec::with_capacity(a);
+    let mut cost_adjusted_efficiency = Vec::with_capacity(a);
+    for u in 0..a {
+        agent_advantages.push(agent_credits[u] - mean_credit);
+        cost_adjusted_efficiency.push(agent_credits[u] / costs[u]);
+    }
+
+    let credit_entropy = if a <= 1 {
+        1.0
+    } else {
+        (entropy / af.ln()).clamp(0.0, 1.0)
+    };
+
+    let mut sorted_sh = credit_shares.clone();
+    sorted_sh.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    let sh_sum: f64 = sorted_sh.iter().sum();
+    let credit_gini = if sh_sum > 1e-15 {
+        let weighted_idx_sum: f64 = sorted_sh
+            .iter()
+            .enumerate()
+            .map(|(idx, &val)| ((idx + 1) as f64) * val)
+            .sum();
+        ((2.0 * weighted_idx_sum) / (af * sh_sum) - (af + 1.0) / af).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let verdict = if (a >= 2 && top_share > 0.70) || credit_gini > 0.55 {
+        "BOTTLENECK_COLLAPSE"
+    } else if !free_rider_indices.is_empty() || credit_gini > 0.35 {
+        "FREE_RIDER_WARN"
+    } else {
+        "BALANCED_TEAM"
+    };
+
+    MultiAgentCreditResult {
+        credit_shares,
+        agent_credits,
+        agent_advantages,
+        upstream_influence,
+        cost_adjusted_efficiency,
+        credit_gini,
+        credit_entropy,
+        free_rider_indices,
+        bottleneck_agent_index: bottleneck_idx,
+        verdict: verdict.to_string(),
+        num_agents: a,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4867,5 +5246,75 @@ mod tests {
         assert_eq!(bad.verdict, "DISABLE_DRAFT");
         assert!(bad.realized_speedup < 1.0);
         assert_eq!(bad.recommended_draft_k, 0);
+    }
+
+    #[test]
+    fn test_kv_cache_prefix_schedule_sharing_rescue_vs_preempt() {
+        // 8 rollouts sharing 1 large 8192-token system+matter prefix + 1024 completion tokens
+        let prompts = vec![8192.0; 8];
+        let comps = vec![1024.0; 8];
+        let shared_gids = vec![1i64; 8];
+        let shared = compute_kv_cache_prefix_schedule_internal(
+            &prompts,
+            &comps,
+            &shared_gids,
+            131072.0,
+            4.0,
+            0.75,
+            0.90,
+        );
+        assert_eq!(shared.verdict, "KV_HEALTHY");
+        assert!(shared.prefix_sharing_ratio > 0.75);
+        assert!(shared.effective_kv_gb < shared.raw_kv_gb * 0.25);
+
+        // Same 8 rollouts with zero prefix sharing -> blows 4 GiB budget -> EVICT_OR_PREEMPT
+        let unshared_gids = vec![0i64, 1, 2, 3, 4, 5, 6, 7];
+        let unshared = compute_kv_cache_prefix_schedule_internal(
+            &prompts,
+            &comps,
+            &unshared_gids,
+            131072.0,
+            4.0,
+            0.75,
+            0.90,
+        );
+        assert_eq!(unshared.verdict, "EVICT_OR_PREEMPT");
+        assert!(unshared.prefix_sharing_ratio < 1e-12);
+        assert!(unshared.recommended_batch_scale < 0.5);
+    }
+
+    #[test]
+    fn test_multi_agent_credit_balanced_vs_free_rider() {
+        // Balanced 4-agent pipeline: 0 -> 1 -> 2 -> 3 -> 0 (cycle / mutual reliance)
+        let local_ok = vec![0.8, 0.85, 0.82, 0.80];
+        let dep_ok = vec![
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+            1.0, 0.0, 0.0, 0.0,
+        ];
+        let ok = compute_multi_agent_credit_internal(
+            &local_ok, &dep_ok, 1.0, &[], 0.50, 0.60, 0.05,
+        );
+        assert_eq!(ok.verdict, "BALANCED_TEAM");
+        assert!(ok.free_rider_indices.is_empty());
+        let adv_sum: f64 = ok.agent_advantages.iter().sum();
+        assert!(adv_sum.abs() < 1e-12);
+
+        // Star bottleneck + free-rider agent #3
+        let local_bad = vec![0.95, 0.30, 0.25, 0.0];
+        let dep_bad = vec![
+            0.0, 1.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0,
+        ];
+        let bad = compute_multi_agent_credit_internal(
+            &local_bad, &dep_bad, 1.0, &[], 0.50, 0.60, 0.05,
+        );
+        assert!(bad.free_rider_indices.contains(&3));
+        assert_eq!(bad.bottleneck_agent_index, 0);
+        assert!(bad.agent_credits[0] > bad.agent_credits[3]);
+        assert!(bad.verdict == "FREE_RIDER_WARN" || bad.verdict == "BOTTLENECK_COLLAPSE");
     }
 }

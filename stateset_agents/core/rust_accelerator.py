@@ -4278,6 +4278,396 @@ def compute_speculative_rollout_gate(
     }
 
 
+def compute_kv_cache_prefix_schedule(
+    prompt_tokens: list[float] | np.ndarray,
+    completion_tokens: list[float] | np.ndarray,
+    *,
+    prefix_group_ids: list[int] | np.ndarray | None = None,
+    kv_bytes_per_token: float = 131072.0,
+    kv_budget_gb: float = 32.0,
+    warn_utilization: float = 0.75,
+    critical_utilization: float = 0.90,
+) -> dict[str, Any]:
+    """Compute PagedAttention KV-cache prefix-sharing savings, memory utilization & scheduling verdict."""
+    p_arr = np.ascontiguousarray(np.asarray(prompt_tokens, dtype=np.float64)).reshape(
+        -1
+    )
+    c_arr = np.ascontiguousarray(
+        np.asarray(completion_tokens, dtype=np.float64)
+    ).reshape(-1)
+    if p_arr.shape != c_arr.shape:
+        raise ValueError("prompt_tokens and completion_tokens must have matching shape")
+    n = int(p_arr.shape[0])
+
+    g_arr: np.ndarray | None = None
+    if prefix_group_ids is not None:
+        g_arr = np.ascontiguousarray(
+            np.asarray(prefix_group_ids, dtype=np.int64)
+        ).reshape(-1)
+        if int(g_arr.shape[0]) != n:
+            raise ValueError("prefix_group_ids length must match prompt_tokens")
+
+    bytes_per_tok = max(
+        1.0,
+        (
+            float(kv_bytes_per_token)
+            if math.isfinite(float(kv_bytes_per_token))
+            else 131072.0
+        ),
+    )
+    budget_gb = max(
+        1e-3, float(kv_budget_gb) if math.isfinite(float(kv_budget_gb)) else 32.0
+    )
+    warn_u = min(
+        max(
+            (
+                float(warn_utilization)
+                if math.isfinite(float(warn_utilization))
+                else 0.75
+            ),
+            0.1,
+        ),
+        1.0,
+    )
+    crit_u = min(
+        max(
+            (
+                float(critical_utilization)
+                if math.isfinite(float(critical_utilization))
+                else 0.90
+            ),
+            warn_u,
+        ),
+        1.0,
+    )
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_kv_cache_prefix_schedule"):
+        raw = cast(
+            dict[str, Any],
+            _rust_core.compute_kv_cache_prefix_schedule(
+                p_arr,
+                c_arr,
+                g_arr,
+                bytes_per_tok,
+                budget_gb,
+                warn_u,
+                crit_u,
+            ),
+        )
+        raw["rust_accelerated"] = True
+        return raw
+
+    if n == 0:
+        empty = np.zeros((0,), dtype=np.float64)
+        return {
+            "raw_tokens": empty,
+            "effective_tokens": empty.copy(),
+            "saved_tokens": empty.copy(),
+            "raw_kv_gb": 0.0,
+            "effective_kv_gb": 0.0,
+            "prefix_saved_gb": 0.0,
+            "prefix_sharing_ratio": 0.0,
+            "raw_utilization": 0.0,
+            "effective_utilization": 0.0,
+            "unique_prefix_groups": 0,
+            "max_safe_concurrency": 0,
+            "recommended_batch_scale": 1.0,
+            "verdict": "KV_HEALTHY",
+            "num_rollouts": 0,
+            "rust_accelerated": False,
+        }
+
+    gib = 1024.0 * 1024.0 * 1024.0
+    p_list = p_arr.tolist()
+    c_list = c_arr.tolist()
+    g_list = g_arr.tolist() if g_arr is not None else list(range(n))
+
+    group_stats: dict[int, list[Any]] = {}
+    prompts: list[float] = []
+    comps: list[float] = []
+    gids: list[int] = []
+    for i in range(n):
+        pv = float(p_list[i])
+        cv = float(c_list[i])
+        p = max(0.0, pv) if math.isfinite(pv) else 0.0
+        c = max(0.0, cv) if math.isfinite(cv) else 0.0
+        gid = int(g_list[i])
+        prompts.append(p)
+        comps.append(c)
+        gids.append(gid)
+        if gid in group_stats:
+            entry = group_stats[gid]
+            entry[0] += 1
+            if p < entry[1]:
+                entry[1] = p
+        else:
+            group_stats[gid] = [1, p]
+
+    raw_tokens: list[float] = []
+    effective_tokens: list[float] = []
+    saved_tokens: list[float] = []
+    sum_raw = 0.0
+    sum_eff = 0.0
+    for i in range(n):
+        rt = prompts[i] + comps[i]
+        cnt, min_p = group_stats[gids[i]]
+        st = (float(min_p) * (1.0 - 1.0 / float(cnt))) if cnt >= 2 else 0.0
+        et = max(rt - st, 0.0)
+        raw_tokens.append(rt)
+        effective_tokens.append(et)
+        saved_tokens.append(st)
+        sum_raw += rt
+        sum_eff += et
+
+    raw_kv_gb = (sum_raw * bytes_per_tok) / gib
+    effective_kv_gb = (sum_eff * bytes_per_tok) / gib
+    prefix_saved_gb = max(raw_kv_gb - effective_kv_gb, 0.0)
+    prefix_sharing_ratio = (
+        min(max(prefix_saved_gb / raw_kv_gb, 0.0), 1.0) if raw_kv_gb > 1e-12 else 0.0
+    )
+    raw_utilization = raw_kv_gb / budget_gb
+    effective_utilization = effective_kv_gb / budget_gb
+    per_rollout_eff_gb = effective_kv_gb / float(n)
+    max_safe_concurrency = (
+        int(max(math.floor((budget_gb * warn_u) / per_rollout_eff_gb), 1.0))
+        if per_rollout_eff_gb > 1e-12
+        else n
+    )
+    recommended_batch_scale = (
+        min(max(warn_u / effective_utilization, 0.1), 1.0)
+        if effective_utilization > warn_u
+        else 1.0
+    )
+    if effective_utilization >= crit_u:
+        verdict = "EVICT_OR_PREEMPT"
+    elif effective_utilization >= warn_u:
+        verdict = "THROTTLE_CONCURRENCY"
+    else:
+        verdict = "KV_HEALTHY"
+
+    return {
+        "raw_tokens": np.asarray(raw_tokens, dtype=np.float64),
+        "effective_tokens": np.asarray(effective_tokens, dtype=np.float64),
+        "saved_tokens": np.asarray(saved_tokens, dtype=np.float64),
+        "raw_kv_gb": raw_kv_gb,
+        "effective_kv_gb": effective_kv_gb,
+        "prefix_saved_gb": prefix_saved_gb,
+        "prefix_sharing_ratio": prefix_sharing_ratio,
+        "raw_utilization": raw_utilization,
+        "effective_utilization": effective_utilization,
+        "unique_prefix_groups": len(group_stats),
+        "max_safe_concurrency": max_safe_concurrency,
+        "recommended_batch_scale": recommended_batch_scale,
+        "verdict": verdict,
+        "num_rollouts": n,
+        "rust_accelerated": False,
+    }
+
+
+def compute_multi_agent_credit(
+    agent_local_rewards: list[float] | np.ndarray,
+    *,
+    dependency_matrix: list[list[float]] | np.ndarray | None = None,
+    team_reward: float = 1.0,
+    agent_token_costs: list[float] | np.ndarray | None = None,
+    dependency_prop_alpha: float = 0.50,
+    team_weight: float = 0.60,
+    free_rider_threshold: float = 0.05,
+) -> dict[str, Any]:
+    """Compute 2-hop dependency-weighted multi-agent credit attribution & free-rider detection."""
+    loc_arr = np.ascontiguousarray(
+        np.asarray(agent_local_rewards, dtype=np.float64)
+    ).reshape(-1)
+    a = int(loc_arr.shape[0])
+
+    dep_arr: np.ndarray | None = None
+    if dependency_matrix is not None:
+        dep_arr = np.ascontiguousarray(np.asarray(dependency_matrix, dtype=np.float64))
+        if dep_arr.ndim != 2 or dep_arr.shape != (a, a):
+            raise ValueError(
+                "dependency_matrix must be square [A, A] matching agent_local_rewards"
+            )
+    cost_arr: np.ndarray | None = None
+    if agent_token_costs is not None:
+        cost_arr = np.ascontiguousarray(
+            np.asarray(agent_token_costs, dtype=np.float64)
+        ).reshape(-1)
+        if int(cost_arr.shape[0]) != a:
+            raise ValueError("agent_token_costs length must match agent_local_rewards")
+
+    t_rew = float(team_reward) if math.isfinite(float(team_reward)) else 0.0
+    alpha = min(
+        max(
+            (
+                float(dependency_prop_alpha)
+                if math.isfinite(float(dependency_prop_alpha))
+                else 0.50
+            ),
+            0.0,
+        ),
+        1.0,
+    )
+    tw = min(
+        max(
+            float(team_weight) if math.isfinite(float(team_weight)) else 0.60,
+            0.0,
+        ),
+        1.0,
+    )
+    fr_thresh = min(
+        max(
+            (
+                float(free_rider_threshold)
+                if math.isfinite(float(free_rider_threshold))
+                else 0.05
+            ),
+            0.0,
+        ),
+        0.5,
+    )
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_multi_agent_credit"):
+        raw = cast(
+            dict[str, Any],
+            _rust_core.compute_multi_agent_credit(
+                loc_arr,
+                dep_arr,
+                t_rew,
+                cost_arr,
+                alpha,
+                tw,
+                fr_thresh,
+            ),
+        )
+        raw["rust_accelerated"] = True
+        return raw
+
+    if a == 0:
+        empty = np.zeros((0,), dtype=np.float64)
+        return {
+            "credit_shares": empty,
+            "agent_credits": empty.copy(),
+            "agent_advantages": empty.copy(),
+            "upstream_influence": empty.copy(),
+            "cost_adjusted_efficiency": empty.copy(),
+            "credit_gini": 0.0,
+            "credit_entropy": 1.0,
+            "free_rider_indices": [],
+            "bottleneck_agent_index": 0,
+            "verdict": "BALANCED_TEAM",
+            "num_agents": 0,
+            "rust_accelerated": False,
+        }
+
+    af = float(a)
+    loc_list = loc_arr.tolist()
+    cost_list = cost_arr.tolist() if cost_arr is not None else None
+    local: list[float] = []
+    base: list[float] = []
+    costs: list[float] = []
+    for i in range(a):
+        lv = float(loc_list[i])
+        lr = lv if math.isfinite(lv) else 0.0
+        local.append(lr)
+        base.append(max(lr, 0.0) + 1e-6)
+        if cost_list is not None:
+            cv = float(cost_list[i])
+            costs.append(max(cv, 1.0) if math.isfinite(cv) else 1.0)
+        else:
+            costs.append(1.0)
+
+    norm_d = [[0.0] * a for _ in range(a)]
+    if dep_arr is not None:
+        dep_rows = dep_arr.tolist()
+        for v in range(a):
+            in_deg = 0.0
+            for u in range(a):
+                if u == v:
+                    continue
+                dv = float(dep_rows[u][v])
+                in_deg += max(dv, 0.0) if math.isfinite(dv) else 0.0
+            if in_deg > 1e-12:
+                inv = 1.0 / in_deg
+                for u in range(a):
+                    if u == v:
+                        continue
+                    dv = float(dep_rows[u][v])
+                    norm_d[u][v] = (max(dv, 0.0) if math.isfinite(dv) else 0.0) * inv
+
+    flow1 = [sum(norm_d[u][v] * base[v] for v in range(a)) for u in range(a)]
+    flow2 = [sum(norm_d[u][v] * flow1[v] for v in range(a)) for u in range(a)]
+    upstream_influence = [sum(norm_d[u]) for u in range(a)]
+    imp = [
+        (1.0 - alpha) * base[u] + alpha * (0.70 * flow1[u] + 0.30 * flow2[u])
+        for u in range(a)
+    ]
+    imp_sum = sum(imp)
+
+    credit_shares: list[float] = []
+    agent_credits: list[float] = []
+    sum_credits = 0.0
+    bottleneck_idx = 0
+    top_share = -1.0
+    free_rider_indices: list[int] = []
+    entropy = 0.0
+
+    for u in range(a):
+        sh = (imp[u] / imp_sum) if imp_sum > 1e-18 else (1.0 / af)
+        credit_shares.append(sh)
+        if sh > top_share:
+            top_share = sh
+            bottleneck_idx = u
+        if sh < fr_thresh - 1e-15:
+            free_rider_indices.append(u)
+        if sh > 1e-15:
+            entropy -= sh * math.log(sh)
+        cr = tw * (t_rew * sh * af) + (1.0 - tw) * local[u]
+        agent_credits.append(cr)
+        sum_credits += cr
+
+    mean_credit = sum_credits / af
+    agent_advantages = [cr - mean_credit for cr in agent_credits]
+    cost_adjusted_efficiency = [agent_credits[u] / costs[u] for u in range(a)]
+    credit_entropy = 1.0 if a <= 1 else min(max(entropy / math.log(af), 0.0), 1.0)
+
+    sorted_sh = sorted(credit_shares)
+    sh_sum = sum(sorted_sh)
+    if sh_sum > 1e-15:
+        weighted_idx_sum = sum(
+            float(idx + 1) * val for idx, val in enumerate(sorted_sh)
+        )
+        credit_gini = min(
+            max((2.0 * weighted_idx_sum) / (af * sh_sum) - (af + 1.0) / af, 0.0),
+            1.0,
+        )
+    else:
+        credit_gini = 0.0
+
+    if (a >= 2 and top_share > 0.70) or credit_gini > 0.55:
+        verdict = "BOTTLENECK_COLLAPSE"
+    elif bool(free_rider_indices) or credit_gini > 0.35:
+        verdict = "FREE_RIDER_WARN"
+    else:
+        verdict = "BALANCED_TEAM"
+
+    return {
+        "credit_shares": np.asarray(credit_shares, dtype=np.float64),
+        "agent_credits": np.asarray(agent_credits, dtype=np.float64),
+        "agent_advantages": np.asarray(agent_advantages, dtype=np.float64),
+        "upstream_influence": np.asarray(upstream_influence, dtype=np.float64),
+        "cost_adjusted_efficiency": np.asarray(
+            cost_adjusted_efficiency, dtype=np.float64
+        ),
+        "credit_gini": credit_gini,
+        "credit_entropy": credit_entropy,
+        "free_rider_indices": free_rider_indices,
+        "bottleneck_agent_index": bottleneck_idx,
+        "verdict": verdict,
+        "num_agents": a,
+        "rust_accelerated": False,
+    }
+
+
 def compute_reward_statistics(rewards: list[float]) -> dict[str, float]:
     """Compute comprehensive reward statistics."""
     if _RUST_AVAILABLE:
@@ -4421,6 +4811,13 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
     spec_prop = np.full((8192,), 5.0, dtype=np.float64)
     spec_acc = rng.integers(0, 6, size=(8192,)).astype(np.float64)
     spec_kl = rng.uniform(0.0, 0.25, size=(8192,)).astype(np.float64)
+    kv_prompts = rng.uniform(2048.0, 8192.0, size=(8192,)).astype(np.float64)
+    kv_comps = rng.uniform(128.0, 1024.0, size=(8192,)).astype(np.float64)
+    kv_gids = rng.integers(0, 256, size=(8192,), dtype=np.int64)
+    ma_local = rng.uniform(0.0, 1.0, size=(256,)).astype(np.float64)
+    ma_dep = rng.uniform(0.0, 1.0, size=(256, 256)).astype(np.float64)
+    np.fill_diagonal(ma_dep, 0.0)
+    ma_costs = rng.uniform(100.0, 2000.0, size=(256,)).astype(np.float64)
 
     workloads: list[tuple[str, Any, Any]] = [
         (
@@ -4926,6 +5323,61 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
                 )
             ),
         ),
+        (
+            "compute_kv_cache_prefix_schedule",
+            lambda: compute_kv_cache_prefix_schedule(
+                kv_prompts,
+                kv_comps,
+                prefix_group_ids=kv_gids,
+                kv_bytes_per_token=131072.0,
+                kv_budget_gb=64.0,
+                warn_utilization=0.75,
+                critical_utilization=0.90,
+            ),
+            lambda a, b: float(
+                max(
+                    float(
+                        np.max(
+                            np.abs(
+                                np.asarray(a["effective_tokens"], dtype=np.float64)
+                                - np.asarray(b["effective_tokens"], dtype=np.float64)
+                            )
+                        )
+                    ),
+                    abs(
+                        float(a["prefix_sharing_ratio"])
+                        - float(b["prefix_sharing_ratio"])
+                    ),
+                    abs(float(a["effective_kv_gb"]) - float(b["effective_kv_gb"])),
+                )
+            ),
+        ),
+        (
+            "compute_multi_agent_credit",
+            lambda: compute_multi_agent_credit(
+                ma_local,
+                dependency_matrix=ma_dep,
+                team_reward=1.0,
+                agent_token_costs=ma_costs,
+                dependency_prop_alpha=0.50,
+                team_weight=0.60,
+                free_rider_threshold=0.05,
+            ),
+            lambda a, b: float(
+                max(
+                    float(
+                        np.max(
+                            np.abs(
+                                np.asarray(a["agent_credits"], dtype=np.float64)
+                                - np.asarray(b["agent_credits"], dtype=np.float64)
+                            )
+                        )
+                    ),
+                    abs(float(a["credit_gini"]) - float(b["credit_gini"])),
+                    abs(float(a["credit_entropy"]) - float(b["credit_entropy"])),
+                )
+            ),
+        ),
     ]
 
     kernels: dict[str, dict[str, float]] = {}
@@ -4977,6 +5429,8 @@ __all__ = [
     "compute_moe_router_health",
     "compute_reasoning_budget_efficiency",
     "compute_speculative_rollout_gate",
+    "compute_kv_cache_prefix_schedule",
+    "compute_multi_agent_credit",
     "compute_gae",
     "batch_compute_gae",
     "normalize_rewards",

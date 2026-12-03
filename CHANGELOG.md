@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **PagedAttention KV-Cache Prefix-Sharing Rollout Scheduler & Multi-Agent Tool-Dependency Credit Attribution** (`stateset_agents/training/kv_and_multi_agent.py`, `stateset_agents/training/frontier_rl.py`, `stateset_agents/cli_frontier.py`):
+  - Added zero-eager-`torch` `KVCacheScheduleConfig`, `KVCacheScheduleReport`, `schedule_kv_cache_rollouts` (prefix-group VRAM sharing ratio, raw vs. effective GiB utilization, max safe concurrency headroom, recommended batch scaling, and `KV_HEALTHY` / `THROTTLE_CONCURRENCY` / `EVICT_OR_PREEMPT` admission verdicts), and `MultiAgentCreditConfig`, `MultiAgentCreditReport`, `attribute_multi_agent_credit` (2-hop dependency-weighted multi-agent credit attribution across tool-calling DAGs, exact zero-sum Dr. GRPO team advantages, cost-adjusted efficiency, Gini/entropy diagnostics, free-rider & bottleneck detection, and `BALANCED_TEAM` / `FREE_RIDER_WARN` / `BOTTLENECK_COLLAPSE` verdicts).
+  - Wired per-round `kv_cache_verdict`, `kv_cache_utilization`, and `kv_prefix_sharing_ratio` telemetry on `FrontierRLRoundSummary`, keyword-only `kv_cache_budget_gb` and `kv_bytes_per_token` into `FrontierRLRunner.train_client_matters`, and `--kv-cache-budget-gb`, `--kv-bytes-per-token`, and `--kv-multi-agent-proof` CLI flags.
+- **Rust Core `stateset_rl_core` v0.14.0 — 30 Rayon-Parallel Native Kernels (Milestone)** (`rust_core/`, `stateset_agents/core/rust_accelerator.py`):
+  - Added zero-copy `compute_kv_cache_prefix_schedule` (**17.20x** vs. NumPy fallback, `0.00e+00` max abs error) and `compute_multi_agent_credit` (**65.10x** vs. NumPy fallback, `6.66e-16` max abs error) with bit-exact Python/NumPy fallbacks — **49/49** native Cargo tests passing and all **30** kernels benchmarked in `stateset-agents rl --rust-bench`.
+- **15-Section Tamper-Evident `benchmark-rl` Scorecard** (`stateset_agents/evaluation/rl_benchmark.py`, `stateset_agents/cli_frontier.py`, `benchmark_results/controlled_frontier_rl/v1_13_kv_multi_agent_scorecard/`):
+  - Added deterministic Section 14 (`KVMultiAgentProofResult`, `--kv-multi-agent-proof`), shifting the 30-kernel Rust micro-benchmark to Section 15: KV-Cache Prefix-Sharing Scheduler rescues 8 concurrent 8192-token rollouts inside a 4 GiB KV pool via **77.8%** prefix sharing (`50.0%` util, `KV_HEALTHY`) vs. unshared OOM pressure (`225.0%` util, `EVICT_OR_PREEMPT`, `0.33x` scale), while Multi-Agent Credit Attribution separates a balanced 4-agent team (`BALANCED_TEAM`, Gini `0.006`) from a star-bottleneck/free-rider DAG (`BOTTLENECK_COLLAPSE`, bottleneck `#0`, free-rider `[3]`) with a live credit-weighted PyTorch update (Param Δ L2 `0.452570`).
+- **3D Weight Studio Live RL Cockpit v1.13, 66 Stdio / 59 HTTP MCP Tools & `@stateset/agents@1.13.0` Parity** (`stateset_agents/weight_studio/{router,mcp_bridge}.py`, `static/js/autopilot_panel.js`, `stateset_agents/mcp_server.py`, `npm/`):
+  - Added `POST /api/weight-studio/rl/kv-cache-schedule`, `POST /api/weight-studio/rl/multi-agent-credit`, Live Cockpit v1.13 KV+Multi proof badge card, read-only `studio_kv_cache_schedule` and `studio_multi_agent_credit` across HTTP MCP (**59** canonical tools) & Stdio MCP (**66** annotated tools), and typed `scheduleKvCacheRollouts` / `attributeMultiAgentCredit` methods plus `include_kv_multi_agent_proof` support in `@stateset/agents@1.13.0`.
+  - Ratcheted strict `mypy` allowlist coverage to **436/436** packaged Python modules (`ALLOWLIST_FLOOR = 436`).
+
 ## [1.12.0] - 2026-12-02 — Adaptive Reasoning-Budget Controller, Speculative Draft-Verify Rollout Gate & Rust Core v0.13.0 (28 Kernels)
 
 ### Added
