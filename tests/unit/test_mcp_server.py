@@ -687,6 +687,8 @@ class TestLiveProtocolSession:
                     "studio_verifier_ensemble",
                     "studio_prm_beam",
                     "studio_rollout_mismatch",
+                    "studio_async_staleness",
+                    "studio_moe_router_health",
                 }
                 assert set(tool_by_name) == expected_tools
                 assert len(tools_result.tools) == len(expected_tools)

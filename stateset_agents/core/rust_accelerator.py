@@ -3511,6 +3511,349 @@ def compute_rollout_mismatch_calibration(
     }
 
 
+def compute_async_staleness_weights(
+    policy_lags: list[float] | list[int] | np.ndarray,
+    raw_advantages: list[float] | np.ndarray,
+    *,
+    seq_kls: list[float] | np.ndarray | None = None,
+    half_life: float = 2.0,
+    max_lag: float = 4.0,
+    kl_decay: float = 1.0,
+    min_weight: float = 0.05,
+) -> dict[str, Any]:
+    """Compute disaggregated async RL policy-lag staleness decay weights & staleness-aware advantages."""
+    lag_arr = np.ascontiguousarray(np.asarray(policy_lags, dtype=np.float64)).ravel()
+    adv_arr = np.ascontiguousarray(np.asarray(raw_advantages, dtype=np.float64)).ravel()
+    kl_arr = (
+        np.ascontiguousarray(np.asarray(seq_kls, dtype=np.float64)).ravel()
+        if seq_kls is not None
+        else None
+    )
+
+    hl = max(1e-6, float(half_life)) if math.isfinite(float(half_life)) else 2.0
+    max_l = max(0.0, float(max_lag)) if math.isfinite(float(max_lag)) else 4.0
+    kl_d = max(0.0, float(kl_decay)) if math.isfinite(float(kl_decay)) else 1.0
+    min_w = (
+        min(max(float(min_weight), 0.0), 1.0)
+        if math.isfinite(float(min_weight))
+        else 0.05
+    )
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_async_staleness_weights"):
+        raw = cast(
+            dict[str, Any],
+            _rust_core.compute_async_staleness_weights(
+                lag_arr, adv_arr, kl_arr, hl, max_l, kl_d, min_w
+            ),
+        )
+        raw["rust_accelerated"] = True
+        return raw
+
+    n = min(int(lag_arr.shape[0]), int(adv_arr.shape[0]))
+    if n == 0:
+        empty = np.zeros((0,), dtype=np.float64)
+        return {
+            "staleness_weights": empty,
+            "weighted_advantages": empty.copy(),
+            "dropped_mask": [],
+            "retained_count": 0,
+            "dropped_count": 0,
+            "retained_fraction": 1.0,
+            "mean_weight": 1.0,
+            "mean_retained_weight": 1.0,
+            "mean_retained_lag": 0.0,
+            "max_observed_lag": 0.0,
+            "staleness_ess_ratio": 1.0,
+            "verdict": "FRESH",
+            "num_samples": 0,
+            "rust_accelerated": False,
+        }
+
+    lag_list = lag_arr[:n].tolist()
+    adv_list = adv_arr[:n].tolist()
+    kl_list = (
+        kl_arr[:n].tolist()
+        if (kl_arr is not None and int(kl_arr.shape[0]) >= n)
+        else None
+    )
+
+    ln2 = math.log(2.0)
+    staleness_weights: list[float] = []
+    weighted_advantages: list[float] = []
+    dropped_mask: list[bool] = []
+    retained_cnt = 0
+    sum_w = 0.0
+    sum_w_sq = 0.0
+    sum_ret_lag = 0.0
+    max_obs_lag = 0.0
+
+    for i in range(n):
+        lv = float(lag_list[i])
+        lag = max(0.0, lv) if math.isfinite(lv) else 0.0
+        av = float(adv_list[i])
+        adv = av if math.isfinite(av) else 0.0
+        if kl_list is not None:
+            kv = float(kl_list[i])
+            kl = max(0.0, kv) if math.isfinite(kv) else 0.0
+        else:
+            kl = 0.0
+
+        if lag > max_obs_lag:
+            max_obs_lag = lag
+        if lag > max_l + 1e-12:
+            staleness_weights.append(0.0)
+            weighted_advantages.append(0.0)
+            dropped_mask.append(True)
+        else:
+            lag_w = math.exp(min(max(-ln2 * lag / hl, -40.0), 0.0))
+            kl_w = math.exp(min(max(-kl_d * kl, -40.0), 0.0))
+            w = min(max(lag_w * kl_w, min_w), 1.0)
+            staleness_weights.append(w)
+            weighted_advantages.append(w * adv)
+            dropped_mask.append(False)
+            retained_cnt += 1
+            sum_w += w
+            sum_w_sq += w * w
+            sum_ret_lag += lag
+
+    nf = float(n)
+    dropped_cnt = n - retained_cnt
+    retained_fraction = float(retained_cnt) / nf
+    mean_weight = sum_w / nf
+    if retained_cnt > 0:
+        rf = float(retained_cnt)
+        mean_retained_weight = sum_w / rf
+        mean_retained_lag = sum_ret_lag / rf
+        staleness_ess_ratio = (
+            min(max((sum_w * sum_w) / (rf * sum_w_sq), 0.0), 1.0)
+            if sum_w_sq > 1e-18
+            else 0.0
+        )
+    else:
+        mean_retained_weight = 0.0
+        mean_retained_lag = 0.0
+        staleness_ess_ratio = 0.0
+
+    if (
+        retained_fraction < 0.50
+        or staleness_ess_ratio < 0.40
+        or mean_retained_weight < 0.25
+    ):
+        verdict = "SYNC_REQUIRED"
+    elif (
+        retained_fraction < 0.85
+        or mean_retained_weight < 0.65
+        or staleness_ess_ratio < 0.75
+    ):
+        verdict = "STALE_WARN"
+    else:
+        verdict = "FRESH"
+
+    return {
+        "staleness_weights": np.asarray(staleness_weights, dtype=np.float64),
+        "weighted_advantages": np.asarray(weighted_advantages, dtype=np.float64),
+        "dropped_mask": dropped_mask,
+        "retained_count": retained_cnt,
+        "dropped_count": dropped_cnt,
+        "retained_fraction": retained_fraction,
+        "mean_weight": mean_weight,
+        "mean_retained_weight": mean_retained_weight,
+        "mean_retained_lag": mean_retained_lag,
+        "max_observed_lag": max_obs_lag,
+        "staleness_ess_ratio": staleness_ess_ratio,
+        "verdict": verdict,
+        "num_samples": n,
+        "rust_accelerated": False,
+    }
+
+
+def compute_moe_router_health(
+    router_probs: list[list[float]] | np.ndarray,
+    *,
+    mask: list[float] | np.ndarray | None = None,
+    top_k: int = 2,
+    aux_loss_coef: float = 0.01,
+    collapse_gini_threshold: float = 0.45,
+    dead_expert_ratio: float = 0.05,
+) -> dict[str, Any]:
+    """Compute Switch/DeepSeek MoE router load-balancing aux loss, Gini inequality & collapse guard."""
+    p_arr = np.ascontiguousarray(np.asarray(router_probs, dtype=np.float64))
+    if p_arr.ndim != 2:
+        raise ValueError("router_probs must be a 2D [T, E] array")
+    t_cnt, e_cnt = int(p_arr.shape[0]), int(p_arr.shape[1])
+
+    m_arr: np.ndarray | None = None
+    if mask is not None:
+        m_arr = np.ascontiguousarray(np.asarray(mask, dtype=np.float64)).ravel()
+        if int(m_arr.shape[0]) != t_cnt:
+            raise ValueError("mask length must match router_probs rows T")
+
+    k = max(1, min(int(top_k), max(1, e_cnt)))
+    aux_c = (
+        max(0.0, float(aux_loss_coef)) if math.isfinite(float(aux_loss_coef)) else 0.01
+    )
+    gini_thresh = (
+        min(max(float(collapse_gini_threshold), 0.0), 1.0)
+        if math.isfinite(float(collapse_gini_threshold))
+        else 0.45
+    )
+    dead_ratio = (
+        min(max(float(dead_expert_ratio), 0.0), 1.0)
+        if math.isfinite(float(dead_expert_ratio))
+        else 0.05
+    )
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_moe_router_health"):
+        raw = cast(
+            dict[str, Any],
+            _rust_core.compute_moe_router_health(
+                p_arr, m_arr, k, aux_c, gini_thresh, dead_ratio
+            ),
+        )
+        raw["rust_accelerated"] = True
+        return raw
+
+    if t_cnt == 0 or e_cnt == 0:
+        empty = np.zeros((0,), dtype=np.float64)
+        return {
+            "expert_load_fractions": empty,
+            "expert_mean_probs": empty.copy(),
+            "aux_loss_raw": 0.0,
+            "aux_loss_weighted": 0.0,
+            "normalized_load_entropy": 1.0,
+            "load_gini": 0.0,
+            "max_to_mean_load_ratio": 1.0,
+            "effective_experts": 0.0,
+            "dead_expert_indices": [],
+            "dead_expert_fraction": 0.0,
+            "verdict": "BALANCED",
+            "active_tokens": 0,
+            "num_experts": 0,
+            "top_k": 0,
+            "rust_accelerated": False,
+        }
+
+    rows = p_arr.tolist()
+    m_list = m_arr.tolist() if m_arr is not None else None
+    inv_e = 1.0 / float(e_cnt)
+
+    prob_sums = [0.0] * e_cnt
+    route_counts = [0] * e_cnt
+    active_tokens = 0
+
+    for t in range(t_cnt):
+        if m_list is not None:
+            mv = float(m_list[t])
+            if not (math.isfinite(mv) and mv > 0.0):
+                continue
+        row = rows[t]
+        clean = [max(0.0, float(v)) if math.isfinite(float(v)) else 0.0 for v in row]
+        r_sum = sum(clean)
+        if r_sum > 1e-12:
+            inv_s = 1.0 / r_sum
+            norm_row = [v * inv_s for v in clean]
+        else:
+            norm_row = [inv_e] * e_cnt
+        for e in range(e_cnt):
+            prob_sums[e] += norm_row[e]
+        order = sorted(range(e_cnt), key=lambda idx: (-norm_row[idx], idx))
+        for exp_idx in order[:k]:
+            route_counts[exp_idx] += 1
+        active_tokens += 1
+
+    if active_tokens == 0:
+        zeros = np.zeros((e_cnt,), dtype=np.float64)
+        return {
+            "expert_load_fractions": zeros,
+            "expert_mean_probs": zeros.copy(),
+            "aux_loss_raw": 0.0,
+            "aux_loss_weighted": 0.0,
+            "normalized_load_entropy": 1.0,
+            "load_gini": 0.0,
+            "max_to_mean_load_ratio": 1.0,
+            "effective_experts": 0.0,
+            "dead_expert_indices": [],
+            "dead_expert_fraction": 0.0,
+            "verdict": "BALANCED",
+            "active_tokens": 0,
+            "num_experts": e_cnt,
+            "top_k": k,
+            "rust_accelerated": False,
+        }
+
+    af = float(active_tokens)
+    total_routes = float(active_tokens * k)
+    ef = float(e_cnt)
+    expert_mean_probs = [ps / af for ps in prob_sums]
+    expert_load_fractions = [float(rc) / total_routes for rc in route_counts]
+
+    aux_dot = sum(expert_load_fractions[e] * expert_mean_probs[e] for e in range(e_cnt))
+    aux_loss_raw = ef * aux_dot
+    aux_loss_weighted = aux_c * aux_loss_raw
+
+    f_sq_sum = sum(f * f for f in expert_load_fractions)
+    max_f = max(expert_load_fractions)
+    entropy = -sum(f * math.log(f) for f in expert_load_fractions if f > 1e-15)
+    normalized_load_entropy = (
+        1.0 if e_cnt <= 1 else min(max(entropy / math.log(ef), 0.0), 1.0)
+    )
+
+    sorted_f = sorted(expert_load_fractions)
+    f_sum = sum(sorted_f)
+    if f_sum > 1e-15:
+        weighted_idx_sum = sum(float(idx + 1) * val for idx, val in enumerate(sorted_f))
+        load_gini = min(
+            max(
+                (2.0 * weighted_idx_sum) / (ef * f_sum) - (ef + 1.0) / ef,
+                0.0,
+            ),
+            1.0,
+        )
+    else:
+        load_gini = 0.0
+
+    max_to_mean_load_ratio = max_f * ef
+    effective_experts = min(max(1.0 / f_sq_sum, 0.0), ef) if f_sq_sum > 1e-18 else 0.0
+    dead_thresh = dead_ratio / ef
+    dead_expert_indices = [
+        e for e, f in enumerate(expert_load_fractions) if f < dead_thresh - 1e-15
+    ]
+    dead_expert_fraction = float(len(dead_expert_indices)) / ef
+
+    if (
+        load_gini > gini_thresh
+        or dead_expert_fraction >= 0.25
+        or normalized_load_entropy < 0.50
+    ):
+        verdict = "EXPERT_COLLAPSE"
+    elif (
+        load_gini > gini_thresh * 0.5
+        or bool(dead_expert_indices)
+        or max_to_mean_load_ratio > 1.75
+    ):
+        verdict = "IMBALANCED_WARN"
+    else:
+        verdict = "BALANCED"
+
+    return {
+        "expert_load_fractions": np.asarray(expert_load_fractions, dtype=np.float64),
+        "expert_mean_probs": np.asarray(expert_mean_probs, dtype=np.float64),
+        "aux_loss_raw": aux_loss_raw,
+        "aux_loss_weighted": aux_loss_weighted,
+        "normalized_load_entropy": normalized_load_entropy,
+        "load_gini": load_gini,
+        "max_to_mean_load_ratio": max_to_mean_load_ratio,
+        "effective_experts": effective_experts,
+        "dead_expert_indices": dead_expert_indices,
+        "dead_expert_fraction": dead_expert_fraction,
+        "verdict": verdict,
+        "active_tokens": active_tokens,
+        "num_experts": e_cnt,
+        "top_k": k,
+        "rust_accelerated": False,
+    }
+
+
 def compute_reward_statistics(rewards: list[float]) -> dict[str, float]:
     """Compute comprehensive reward statistics."""
     if _RUST_AVAILABLE:
@@ -3641,6 +3984,13 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
     prm_mask = (rng.random((2048, 12)) > 0.10).astype(np.float64)
     mm_trainer = rng.normal(-1.8, 0.7, size=(128, 256)).astype(np.float64)
     mm_rollout = mm_trainer + rng.normal(0.0, 0.08, size=(128, 256)).astype(np.float64)
+    async_lags = rng.integers(0, 6, size=(8192,)).astype(np.float64)
+    async_advs = rng.normal(0.0, 1.0, size=(8192,)).astype(np.float64)
+    async_kls = rng.uniform(0.0, 0.15, size=(8192,)).astype(np.float64)
+    moe_logits = rng.normal(0.0, 1.2, size=(2048, 16)).astype(np.float64)
+    moe_exp = np.exp(moe_logits - np.max(moe_logits, axis=-1, keepdims=True))
+    moe_probs = (moe_exp / np.sum(moe_exp, axis=-1, keepdims=True)).astype(np.float64)
+    moe_mask = (rng.random(2048) > 0.10).astype(np.float64)
 
     workloads: list[tuple[str, Any, Any]] = [
         (
@@ -4034,6 +4384,61 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
                 )
             ),
         ),
+        (
+            "compute_async_staleness_weights",
+            lambda: compute_async_staleness_weights(
+                async_lags,
+                async_advs,
+                seq_kls=async_kls,
+                half_life=2.0,
+                max_lag=4.0,
+                kl_decay=1.0,
+                min_weight=0.05,
+            ),
+            lambda a, b: float(
+                max(
+                    float(
+                        np.max(
+                            np.abs(
+                                np.asarray(a["staleness_weights"], dtype=np.float64)
+                                - np.asarray(b["staleness_weights"], dtype=np.float64)
+                            )
+                        )
+                    ),
+                    abs(
+                        float(a["staleness_ess_ratio"])
+                        - float(b["staleness_ess_ratio"])
+                    ),
+                )
+            ),
+        ),
+        (
+            "compute_moe_router_health",
+            lambda: compute_moe_router_health(
+                moe_probs,
+                mask=moe_mask,
+                top_k=2,
+                aux_loss_coef=0.01,
+                collapse_gini_threshold=0.45,
+                dead_expert_ratio=0.05,
+            ),
+            lambda a, b: float(
+                max(
+                    float(
+                        np.max(
+                            np.abs(
+                                np.asarray(a["expert_load_fractions"], dtype=np.float64)
+                                - np.asarray(
+                                    b["expert_load_fractions"], dtype=np.float64
+                                )
+                            )
+                        )
+                    ),
+                    abs(float(a["aux_loss_raw"]) - float(b["aux_loss_raw"])),
+                    abs(float(a["load_gini"]) - float(b["load_gini"])),
+                )
+            ),
+        ),
     ]
 
     kernels: dict[str, dict[str, float]] = {}
@@ -4081,6 +4486,8 @@ __all__ = [
     "compute_verifier_ensemble_scores",
     "compute_prm_beam_scores",
     "compute_rollout_mismatch_calibration",
+    "compute_async_staleness_weights",
+    "compute_moe_router_health",
     "compute_gae",
     "batch_compute_gae",
     "normalize_rewards",

@@ -3371,6 +3371,403 @@ pub fn compute_rollout_mismatch_calibration_internal(
     }
 }
 
+/// Output of disaggregated async RL policy-lag staleness decay & staleness-aware weighting.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AsyncStalenessResult {
+    pub staleness_weights: Vec<f64>,
+    pub weighted_advantages: Vec<f64>,
+    pub dropped_mask: Vec<bool>,
+    pub retained_count: usize,
+    pub dropped_count: usize,
+    pub retained_fraction: f64,
+    pub mean_weight: f64,
+    pub mean_retained_weight: f64,
+    pub mean_retained_lag: f64,
+    pub max_observed_lag: f64,
+    pub staleness_ess_ratio: f64,
+    pub verdict: String,
+    pub num_samples: usize,
+}
+
+/// Compute exponential policy-lag + sequence-KL staleness decay weights, hard-drop samples
+/// exceeding ``max_lag``, scale advantages, compute Kish ESS, and return ``FRESH`` /
+/// ``STALE_WARN`` / ``SYNC_REQUIRED`` verdict.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_async_staleness_weights_internal(
+    policy_lags: &[f64],
+    raw_advantages: &[f64],
+    seq_kls: &[f64],
+    half_life: f64,
+    max_lag: f64,
+    kl_decay: f64,
+    min_weight: f64,
+) -> AsyncStalenessResult {
+    let n = policy_lags.len().min(raw_advantages.len());
+    if n == 0 {
+        return AsyncStalenessResult {
+            staleness_weights: vec![],
+            weighted_advantages: vec![],
+            dropped_mask: vec![],
+            retained_count: 0,
+            dropped_count: 0,
+            retained_fraction: 1.0,
+            mean_weight: 1.0,
+            mean_retained_weight: 1.0,
+            mean_retained_lag: 0.0,
+            max_observed_lag: 0.0,
+            staleness_ess_ratio: 1.0,
+            verdict: "FRESH".to_string(),
+            num_samples: 0,
+        };
+    }
+
+    let hl = sanitize_f64(half_life).max(1e-6);
+    let max_l = sanitize_f64(max_lag).max(0.0);
+    let kl_d = sanitize_f64(kl_decay).max(0.0);
+    let min_w = sanitize_f64(min_weight).clamp(0.0, 1.0);
+    let has_kl = seq_kls.len() >= n;
+
+    let eval_item = |i: usize| -> (f64, f64, bool, f64) {
+        let lag = sanitize_f64(policy_lags[i]).max(0.0);
+        let adv = sanitize_f64(raw_advantages[i]);
+        let kl = if has_kl {
+            sanitize_f64(seq_kls[i]).max(0.0)
+        } else {
+            0.0
+        };
+        if lag > max_l + 1e-12 {
+            (0.0, 0.0, true, lag)
+        } else {
+            let lag_w = (-std::f64::consts::LN_2 * lag / hl).clamp(-40.0, 0.0).exp();
+            let kl_w = (-kl_d * kl).clamp(-40.0, 0.0).exp();
+            let w = (lag_w * kl_w).clamp(min_w, 1.0);
+            (w, w * adv, false, lag)
+        }
+    };
+
+    let rows: Vec<(f64, f64, bool, f64)> = if n >= 2048 {
+        (0..n).into_par_iter().map(eval_item).collect()
+    } else {
+        (0..n).map(eval_item).collect()
+    };
+
+    let mut staleness_weights = Vec::with_capacity(n);
+    let mut weighted_advantages = Vec::with_capacity(n);
+    let mut dropped_mask = Vec::with_capacity(n);
+
+    let mut retained_cnt = 0usize;
+    let mut sum_w = 0.0_f64;
+    let mut sum_w_sq = 0.0_f64;
+    let mut sum_ret_lag = 0.0_f64;
+    let mut max_obs_lag = 0.0_f64;
+
+    for (w, w_adv, dropped, lag) in rows {
+        staleness_weights.push(w);
+        weighted_advantages.push(w_adv);
+        dropped_mask.push(dropped);
+        if lag > max_obs_lag {
+            max_obs_lag = lag;
+        }
+        if !dropped {
+            retained_cnt += 1;
+            sum_w += w;
+            sum_w_sq += w * w;
+            sum_ret_lag += lag;
+        }
+    }
+
+    let nf = n as f64;
+    let dropped_cnt = n - retained_cnt;
+    let retained_fraction = (retained_cnt as f64) / nf;
+    let mean_weight = sum_w / nf;
+    let (mean_retained_weight, mean_retained_lag, staleness_ess_ratio) = if retained_cnt > 0 {
+        let rf = retained_cnt as f64;
+        let ess = if sum_w_sq > 1e-18 {
+            ((sum_w * sum_w) / (rf * sum_w_sq)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (sum_w / rf, sum_ret_lag / rf, ess)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+
+    let verdict = if retained_fraction < 0.50
+        || staleness_ess_ratio < 0.40
+        || mean_retained_weight < 0.25
+    {
+        "SYNC_REQUIRED"
+    } else if retained_fraction < 0.85
+        || mean_retained_weight < 0.65
+        || staleness_ess_ratio < 0.75
+    {
+        "STALE_WARN"
+    } else {
+        "FRESH"
+    };
+
+    AsyncStalenessResult {
+        staleness_weights,
+        weighted_advantages,
+        dropped_mask,
+        retained_count: retained_cnt,
+        dropped_count: dropped_cnt,
+        retained_fraction,
+        mean_weight,
+        mean_retained_weight,
+        mean_retained_lag,
+        max_observed_lag: max_obs_lag,
+        staleness_ess_ratio,
+        verdict: verdict.to_string(),
+        num_samples: n,
+    }
+}
+
+/// Output of Mixture-of-Experts (MoE) router load-balancing aux loss & collapse guard.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MoeRouterHealthResult {
+    pub expert_load_fractions: Vec<f64>,
+    pub expert_mean_probs: Vec<f64>,
+    pub aux_loss_raw: f64,
+    pub aux_loss_weighted: f64,
+    pub normalized_load_entropy: f64,
+    pub load_gini: f64,
+    pub max_to_mean_load_ratio: f64,
+    pub effective_experts: f64,
+    pub dead_expert_indices: Vec<usize>,
+    pub dead_expert_fraction: f64,
+    pub verdict: String,
+    pub active_tokens: usize,
+    pub num_experts: usize,
+    pub top_k: usize,
+}
+
+/// Compute Switch-Transformer / DeepSeek MoE load-balancing auxiliary loss
+/// ``E * sum_e f_e * P_e``, normalized load entropy, exact Gini inequality,
+/// dead-expert detection, and ``BALANCED`` / ``IMBALANCED_WARN`` / ``EXPERT_COLLAPSE`` guard.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_moe_router_health_internal(
+    router_probs: &[f64],
+    mask: &[f64],
+    num_tokens: usize,
+    num_experts: usize,
+    top_k: usize,
+    aux_loss_coef: f64,
+    collapse_gini_threshold: f64,
+    dead_expert_ratio: f64,
+) -> MoeRouterHealthResult {
+    if num_tokens == 0 || num_experts == 0 || router_probs.len() < num_tokens * num_experts {
+        return MoeRouterHealthResult {
+            expert_load_fractions: vec![],
+            expert_mean_probs: vec![],
+            aux_loss_raw: 0.0,
+            aux_loss_weighted: 0.0,
+            normalized_load_entropy: 1.0,
+            load_gini: 0.0,
+            max_to_mean_load_ratio: 1.0,
+            effective_experts: 0.0,
+            dead_expert_indices: vec![],
+            dead_expert_fraction: 0.0,
+            verdict: "BALANCED".to_string(),
+            active_tokens: 0,
+            num_experts: 0,
+            top_k: 0,
+        };
+    }
+
+    let t_cnt = num_tokens;
+    let e_cnt = num_experts;
+    let k = top_k.clamp(1, e_cnt);
+    let aux_c = sanitize_f64(aux_loss_coef).max(0.0);
+    let gini_thresh = sanitize_f64(collapse_gini_threshold).clamp(0.0, 1.0);
+    let dead_ratio = sanitize_f64(dead_expert_ratio).clamp(0.0, 1.0);
+    let has_mask = mask.len() >= t_cnt;
+    let inv_e = 1.0 / (e_cnt as f64);
+
+    let fold_range = |start: usize, end: usize| -> (Vec<f64>, Vec<usize>, usize) {
+        let mut p_sum = vec![0.0_f64; e_cnt];
+        let mut counts = vec![0usize; e_cnt];
+        let mut active = 0usize;
+        let mut row_buf = vec![0.0_f64; e_cnt];
+        let mut order: Vec<usize> = (0..e_cnt).collect();
+
+        for t in start..end {
+            if has_mask && sanitize_f64(mask[t]) <= 0.0 {
+                continue;
+            }
+            let base = t * e_cnt;
+            let mut r_sum = 0.0_f64;
+            for e in 0..e_cnt {
+                let v = sanitize_f64(router_probs[base + e]).max(0.0);
+                row_buf[e] = v;
+                r_sum += v;
+            }
+            if r_sum > 1e-12 {
+                let inv_s = 1.0 / r_sum;
+                for e in 0..e_cnt {
+                    row_buf[e] *= inv_s;
+                    p_sum[e] += row_buf[e];
+                }
+            } else {
+                for e in 0..e_cnt {
+                    row_buf[e] = inv_e;
+                    p_sum[e] += inv_e;
+                }
+            }
+            for e in 0..e_cnt {
+                order[e] = e;
+            }
+            order.sort_by(|&a, &b| {
+                row_buf[b]
+                    .partial_cmp(&row_buf[a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.cmp(&b))
+            });
+            for &exp_idx in order.iter().take(k) {
+                counts[exp_idx] += 1;
+            }
+            active += 1;
+        }
+        (p_sum, counts, active)
+    };
+
+    let (prob_sums, route_counts, active_tokens) = if t_cnt >= 512 && t_cnt * e_cnt >= 4096 {
+        let chunk = 256usize;
+        let num_chunks = t_cnt.div_ceil(chunk);
+        (0..num_chunks)
+            .into_par_iter()
+            .map(|c| {
+                let s = c * chunk;
+                let e = (s + chunk).min(t_cnt);
+                fold_range(s, e)
+            })
+            .reduce(
+                || (vec![0.0_f64; e_cnt], vec![0usize; e_cnt], 0usize),
+                |mut a, b| {
+                    for i in 0..e_cnt {
+                        a.0[i] += b.0[i];
+                        a.1[i] += b.1[i];
+                    }
+                    a.2 += b.2;
+                    a
+                },
+            )
+    } else {
+        fold_range(0, t_cnt)
+    };
+
+    if active_tokens == 0 {
+        return MoeRouterHealthResult {
+            expert_load_fractions: vec![0.0; e_cnt],
+            expert_mean_probs: vec![0.0; e_cnt],
+            aux_loss_raw: 0.0,
+            aux_loss_weighted: 0.0,
+            normalized_load_entropy: 1.0,
+            load_gini: 0.0,
+            max_to_mean_load_ratio: 1.0,
+            effective_experts: 0.0,
+            dead_expert_indices: vec![],
+            dead_expert_fraction: 0.0,
+            verdict: "BALANCED".to_string(),
+            active_tokens: 0,
+            num_experts: e_cnt,
+            top_k: k,
+        };
+    }
+
+    let af = active_tokens as f64;
+    let total_routes = (active_tokens * k) as f64;
+    let ef = e_cnt as f64;
+
+    let mut expert_mean_probs = Vec::with_capacity(e_cnt);
+    let mut expert_load_fractions = Vec::with_capacity(e_cnt);
+    let mut aux_dot = 0.0_f64;
+    let mut f_sq_sum = 0.0_f64;
+    let mut max_f = 0.0_f64;
+    let mut entropy = 0.0_f64;
+    let dead_thresh = dead_ratio / ef;
+    let mut dead_expert_indices = Vec::new();
+
+    for e in 0..e_cnt {
+        let p_e = prob_sums[e] / af;
+        let f_e = (route_counts[e] as f64) / total_routes;
+        expert_mean_probs.push(p_e);
+        expert_load_fractions.push(f_e);
+        aux_dot += f_e * p_e;
+        f_sq_sum += f_e * f_e;
+        if f_e > max_f {
+            max_f = f_e;
+        }
+        if f_e > 1e-15 {
+            entropy -= f_e * f_e.ln();
+        }
+        if f_e < dead_thresh - 1e-15 {
+            dead_expert_indices.push(e);
+        }
+    }
+
+    let aux_loss_raw = ef * aux_dot;
+    let aux_loss_weighted = aux_c * aux_loss_raw;
+    let normalized_load_entropy = if e_cnt <= 1 {
+        1.0
+    } else {
+        (entropy / ef.ln()).clamp(0.0, 1.0)
+    };
+
+    let mut sorted_f = expert_load_fractions.clone();
+    sorted_f.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let f_sum: f64 = sorted_f.iter().sum();
+    let load_gini = if f_sum > 1e-15 {
+        let weighted_idx_sum: f64 = sorted_f
+            .iter()
+            .enumerate()
+            .map(|(idx, &val)| ((idx + 1) as f64) * val)
+            .sum();
+        ((2.0 * weighted_idx_sum) / (ef * f_sum) - (ef + 1.0) / ef).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let max_to_mean_load_ratio = max_f * ef;
+    let effective_experts = if f_sq_sum > 1e-18 {
+        (1.0 / f_sq_sum).clamp(0.0, ef)
+    } else {
+        0.0
+    };
+    let dead_expert_fraction = (dead_expert_indices.len() as f64) / ef;
+
+    let verdict = if load_gini > gini_thresh
+        || dead_expert_fraction >= 0.25
+        || normalized_load_entropy < 0.50
+    {
+        "EXPERT_COLLAPSE"
+    } else if load_gini > gini_thresh * 0.5
+        || !dead_expert_indices.is_empty()
+        || max_to_mean_load_ratio > 1.75
+    {
+        "IMBALANCED_WARN"
+    } else {
+        "BALANCED"
+    };
+
+    MoeRouterHealthResult {
+        expert_load_fractions,
+        expert_mean_probs,
+        aux_loss_raw,
+        aux_loss_weighted,
+        normalized_load_entropy,
+        load_gini,
+        max_to_mean_load_ratio,
+        effective_experts,
+        dead_expert_indices,
+        dead_expert_fraction,
+        verdict: verdict.to_string(),
+        active_tokens,
+        num_experts: e_cnt,
+        top_k: k,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3986,5 +4383,62 @@ mod tests {
         assert_eq!(bad.verdict, "FALLBACK_BF16_ROLLOUT");
         assert!(bad.p95_abs_logp_gap > 0.50);
         assert!(bad.tis_clipped_fraction > 0.20);
+    }
+
+    #[test]
+    fn test_async_staleness_decay_and_hard_drop() {
+        let lags = vec![0.0, 1.0, 2.0, 6.0];
+        let advs = vec![1.0, 1.0, -1.0, 2.0];
+        let res = compute_async_staleness_weights_internal(&lags, &advs, &[], 2.0, 4.0, 0.0, 0.05);
+        assert_eq!(res.dropped_mask, vec![false, false, false, true]);
+        assert_eq!(res.retained_count, 3);
+        assert_eq!(res.dropped_count, 1);
+        assert!((res.staleness_weights[0] - 1.0).abs() < 1e-12);
+        assert!((res.staleness_weights[2] - 0.5).abs() < 1e-12);
+        assert!((res.staleness_weights[3] - 0.0).abs() < 1e-12);
+        assert!((res.weighted_advantages[2] - (-0.5)).abs() < 1e-12);
+        assert_eq!(res.verdict, "STALE_WARN");
+
+        // Fresh batch
+        let fresh = compute_async_staleness_weights_internal(
+            &[0.0, 0.0, 0.0, 0.0],
+            &advs,
+            &[],
+            2.0,
+            4.0,
+            0.0,
+            0.05,
+        );
+        assert_eq!(fresh.verdict, "FRESH");
+        assert!((fresh.staleness_ess_ratio - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_moe_router_health_balanced_vs_collapsed() {
+        // 4 tokens x 4 experts: perfectly balanced top-1 routing
+        let balanced = vec![
+            0.7, 0.1, 0.1, 0.1,
+            0.1, 0.7, 0.1, 0.1,
+            0.1, 0.1, 0.7, 0.1,
+            0.1, 0.1, 0.1, 0.7,
+        ];
+        let ok = compute_moe_router_health_internal(&balanced, &[], 4, 4, 1, 0.01, 0.45, 0.05);
+        assert_eq!(ok.verdict, "BALANCED");
+        assert!((ok.aux_loss_raw - 1.0).abs() < 1e-12);
+        assert!(ok.load_gini < 1e-12);
+        assert!(ok.dead_expert_indices.is_empty());
+
+        // Severe expert collapse: every token routes to expert 0
+        let collapsed = vec![
+            0.97, 0.01, 0.01, 0.01,
+            0.97, 0.01, 0.01, 0.01,
+            0.97, 0.01, 0.01, 0.01,
+            0.97, 0.01, 0.01, 0.01,
+        ];
+        let bad = compute_moe_router_health_internal(&collapsed, &[], 4, 4, 1, 0.01, 0.45, 0.05);
+        assert_eq!(bad.verdict, "EXPERT_COLLAPSE");
+        assert!(bad.aux_loss_raw > 3.5);
+        assert!(bad.load_gini > 0.70);
+        assert_eq!(bad.dead_expert_indices, vec![1, 2, 3]);
     }
 }

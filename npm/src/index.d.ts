@@ -147,6 +147,26 @@ export interface RlBenchmarkRequest {
   include_arena_promotion_proof?: boolean;
   include_preference_ensemble_proof?: boolean;
   include_prm_mismatch_proof?: boolean;
+  include_async_moe_proof?: boolean;
+}
+
+export interface AsyncStalenessRequest {
+  policy_lags: number[];
+  raw_advantages: number[];
+  seq_kls?: number[];
+  half_life?: number;
+  max_lag?: number;
+  kl_decay?: number;
+  min_weight?: number;
+}
+
+export interface MoERouterHealthRequest {
+  router_probs: number[][];
+  mask?: number[];
+  top_k?: number;
+  aux_loss_coef?: number;
+  collapse_gini_threshold?: number;
+  dead_expert_ratio?: number;
 }
 
 export interface PrmBeamRequest {
@@ -441,6 +461,14 @@ export class WeightStudioClient {
   ): Promise<T>;
   assessRolloutMismatch<T = Record<string, unknown>>(
     body: RolloutMismatchRequest,
+    options?: RequestOptions,
+  ): Promise<T>;
+  computeAsyncStaleness<T = Record<string, unknown>>(
+    body: AsyncStalenessRequest,
+    options?: RequestOptions,
+  ): Promise<T>;
+  assessMoERouterHealth<T = Record<string, unknown>>(
+    body: MoERouterHealthRequest,
     options?: RequestOptions,
   ): Promise<T>;
 }

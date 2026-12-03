@@ -573,6 +573,22 @@ export class WeightStudioClient {
       ...options,
     });
   }
+
+  computeAsyncStaleness(body, options) {
+    return this._client.request("/api/weight-studio/rl/async-staleness", {
+      method: "POST",
+      body,
+      ...options,
+    });
+  }
+
+  assessMoERouterHealth(body, options) {
+    return this._client.request("/api/weight-studio/rl/moe-router-health", {
+      method: "POST",
+      body,
+      ...options,
+    });
+  }
 }
 
 /** Typed JSON-RPC 2.0 client for the Streamable HTTP MCP endpoint. */

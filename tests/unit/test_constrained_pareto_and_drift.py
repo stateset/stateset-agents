@@ -144,7 +144,7 @@ def test_rust_v070_lagrangian_and_pareto_bit_exact_parity(
 
     monkeypatch.undo()
     bench = ra.benchmark_rust_kernels(repeats=1)
-    assert len(bench["kernels"]) == 24
+    assert len(bench["kernels"]) == 26
     assert "compute_lagrangian_constrained_rewards" in bench["kernels"]
     assert "compute_pareto_frontier_ranks" in bench["kernels"]
     for stats in bench["kernels"].values():
@@ -359,7 +359,7 @@ def test_benchmark_rl_section7_and_studio_mcp_cli_parity(tmp_path: Path) -> None
     )
 
     # 2. Weight Studio REST + Streamable HTTP MCP (49 tools) + Stdio MCP (56 tools)
-    assert len(STUDIO_MCP_TOOLS) == 53
+    assert len(STUDIO_MCP_TOOLS) == 55
     assert is_tool_read_only("studio_constrained_step") is True
     assert is_tool_read_only("studio_pareto_frontier") is True
 

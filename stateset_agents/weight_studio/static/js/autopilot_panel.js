@@ -790,6 +790,20 @@ export function initAutopilotAndMcpPanel({
         `(best=#${pm.prm_best_index ?? 0}) · TIS ${pm.aligned_verdict ?? '-'}→${pm.fallback_verdict ?? '-'}`;
       bodyEl.appendChild(pmCard);
     }
+
+    if (sc.async_moe_proof) {
+      const am = sc.async_moe_proof;
+      const amCard = document.createElement('div');
+      amCard.style.cssText =
+        'padding:5px 6px;border-radius:5px;background:rgba(249,115,22,0.16);margin-top:4px;font-size:10px;';
+      amCard.className = 'mono';
+      const amBadge = am.proof_passed ? '⚙️ ASYNC+MoE PASS' : '⚠️ ASYNC+MoE CHECK';
+      amCard.textContent =
+        `${amBadge} · lag ${am.fresh_verdict ?? '-'}→${am.stale_verdict ?? '-'} · ` +
+        `MoE aux ${Number(am.moe_pre_aux_loss ?? 0).toFixed(2)}→${Number(am.moe_post_aux_loss ?? 0).toFixed(2)} ` +
+        `(${am.moe_post_verdict ?? '-'})`;
+      bodyEl.appendChild(amCard);
+    }
   };
 
   const loadRlBenchmark = async () => {

@@ -143,7 +143,7 @@ def test_verifier_ensemble_suppresses_adversarial_judge_and_rust_parity() -> Non
     assert ens.pass_rate == pytest.approx(0.5)
 
     bench = rust_accelerator.benchmark_rust_kernels(repeats=1)
-    assert len(bench["kernels"]) == 24
+    assert len(bench["kernels"]) == 26
     assert "compute_preference_losses" in bench["kernels"]
     assert "compute_verifier_ensemble_scores" in bench["kernels"]
     assert bench["kernels"]["compute_preference_losses"]["max_abs_err"] <= 1e-9
@@ -267,7 +267,7 @@ def test_weight_studio_rest_and_mcp_preference_and_ensemble(tmp_path) -> None:
     )
     from stateset_agents.weight_studio.router import create_studio_app
 
-    assert len(STUDIO_MCP_TOOLS) == 53
+    assert len(STUDIO_MCP_TOOLS) == 55
     assert is_tool_read_only("studio_preference_losses") is True
     assert is_tool_read_only("studio_verifier_ensemble") is True
 

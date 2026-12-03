@@ -609,7 +609,7 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool_spec(
         "studio_rl_benchmark",
-        "Run a controlled 12-section multi-algorithm RL benchmark scorecard comparing dr_cispo, gspo, dapo, grpo, cispo, and dr_grpo from identical initial weights on compiled verifiable sandboxes with Rust v0.11.0 24-kernel suite, poisoned stale-batch stress testing, GiGPO credit, OPD, Zero-Teacher SDPO + TreeRPO, DAPO Replay + Entropy Watchdog, Primal-Dual Lagrangian + Pareto + Goodhart drift, CVaR + Best-of-N scaling, Bradley-Terry Elo + Paired Bootstrap promotion, DPO/SimPO/ORPO/IPO + Verifier Ensemble Meta-Judge, and PRM Beam Early-Pruning + FP8/MXFP4 Rollout Mismatch TIS proofs.",
+        "Run a controlled 13-section multi-algorithm RL benchmark scorecard comparing dr_cispo, gspo, dapo, grpo, cispo, and dr_grpo from identical initial weights on compiled verifiable sandboxes with Rust v0.12.0 26-kernel suite, poisoned stale-batch stress testing, GiGPO credit, OPD, Zero-Teacher SDPO + TreeRPO, DAPO Replay + Entropy Watchdog, Primal-Dual Lagrangian + Pareto + Goodhart drift, CVaR + Best-of-N scaling, Bradley-Terry Elo + Paired Bootstrap promotion, DPO/SimPO/ORPO/IPO + Verifier Ensemble Meta-Judge, PRM Beam Early-Pruning + FP8/MXFP4 Rollout Mismatch TIS, and Disaggregated Async Staleness Decay + MoE Router Load-Balancing proofs.",
         {
             "objectives": {"type": "array", "items": {"type": "string"}},
             "rounds": {"type": "integer", "default": 2},
@@ -627,6 +627,7 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
             "include_arena_promotion_proof": {"type": "boolean", "default": True},
             "include_preference_ensemble_proof": {"type": "boolean", "default": True},
             "include_prm_mismatch_proof": {"type": "boolean", "default": True},
+            "include_async_moe_proof": {"type": "boolean", "default": True},
         },
         [],
         read_only=True,
@@ -914,6 +915,35 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
             "include_weights": {"type": "boolean", "default": False},
         },
         ["trainer_logps", "rollout_logps"],
+        read_only=True,
+    ),
+    _tool_spec(
+        "studio_async_staleness",
+        "Compute disaggregated async policy-lag exponential staleness decay weights, hard-drop samples beyond max_lag, scale advantages, compute Kish ESS, and return FRESH/STALE_WARN/SYNC_REQUIRED verdict via Rust v0.12.0.",
+        {
+            "policy_lags": {"type": "array", "items": {"type": "number"}},
+            "raw_advantages": {"type": "array", "items": {"type": "number"}},
+            "seq_kls": {"type": "array", "items": {"type": "number"}},
+            "half_life": {"type": "number", "default": 2.0},
+            "max_lag": {"type": "number", "default": 4.0},
+            "kl_decay": {"type": "number", "default": 1.0},
+            "min_weight": {"type": "number", "default": 0.05},
+        },
+        ["policy_lags", "raw_advantages"],
+        read_only=True,
+    ),
+    _tool_spec(
+        "studio_moe_router_health",
+        "Audit Mixture-of-Experts (MoE) router gating probabilities for Switch/DeepSeek load-balancing aux loss, Gini inequality, dead-expert detection, and BALANCED/IMBALANCED_WARN/EXPERT_COLLAPSE verdict via Rust v0.12.0.",
+        {
+            "router_probs": {"type": "array"},
+            "mask": {"type": "array", "items": {"type": "number"}},
+            "top_k": {"type": "integer", "default": 2},
+            "aux_loss_coef": {"type": "number", "default": 0.01},
+            "collapse_gini_threshold": {"type": "number", "default": 0.45},
+            "dead_expert_ratio": {"type": "number", "default": 0.05},
+        },
+        ["router_probs"],
         read_only=True,
     ),
 ]
@@ -2055,6 +2085,7 @@ def _dispatch_studio_tool(
             include_prm_mismatch_proof=bool(
                 args.get("include_prm_mismatch_proof", True)
             ),
+            include_async_moe_proof=bool(args.get("include_async_moe_proof", True)),
         )
         scorecard = run_rl_benchmark(bench_cfg)
         payload = scorecard.to_dict()
@@ -2623,6 +2654,60 @@ def _dispatch_studio_tool(
             False,
             "forward",
             f"Rollout Mismatch: {mm_payload['verdict']} (p95={mm_payload['p95_abs_logp_gap']:.4f}, ESS={mm_payload['tis_ess_ratio']:.3f})",
+        )
+
+    if name == "studio_async_staleness":
+        from ..training.async_and_moe import apply_async_staleness_decay
+
+        lags_in = args.get("policy_lags")
+        advs_in = args.get("raw_advantages")
+        if (
+            not isinstance(lags_in, list)
+            or not isinstance(advs_in, list)
+            or not lags_in
+        ):
+            raise ValueError("policy_lags and raw_advantages must be non-empty lists")
+        raw_kls = args.get("seq_kls")
+        kls_in = [float(x) for x in raw_kls] if isinstance(raw_kls, list) else None
+        st_out = apply_async_staleness_decay(
+            [float(x) for x in lags_in],
+            [float(x) for x in advs_in],
+            seq_kls=kls_in,
+            half_life=float(args.get("half_life", 2.0)),
+            max_lag=float(args.get("max_lag", 4.0)),
+            kl_decay=float(args.get("kl_decay", 1.0)),
+            min_weight=float(args.get("min_weight", 0.05)),
+        )
+        st_payload = st_out.to_dict()
+        return (
+            st_payload,
+            False,
+            "forward",
+            f"Async Staleness: {st_payload['verdict']} (retained={st_payload['retained_count']}/{st_payload['num_samples']})",
+        )
+
+    if name == "studio_moe_router_health":
+        from ..training.async_and_moe import assess_moe_router_health
+
+        probs_in = args.get("router_probs")
+        if not isinstance(probs_in, list) or not probs_in:
+            raise ValueError("router_probs must be a non-empty 2D [T, E] array")
+        raw_m = args.get("mask")
+        m_in = [float(x) for x in raw_m] if isinstance(raw_m, list) else None
+        moe_out = assess_moe_router_health(
+            probs_in,
+            mask=m_in,
+            top_k=int(args.get("top_k", 2)),
+            aux_loss_coef=float(args.get("aux_loss_coef", 0.01)),
+            collapse_gini_threshold=float(args.get("collapse_gini_threshold", 0.45)),
+            dead_expert_ratio=float(args.get("dead_expert_ratio", 0.05)),
+        )
+        moe_payload = moe_out.to_dict()
+        return (
+            moe_payload,
+            False,
+            "forward",
+            f"MoE Router ({moe_payload['num_experts']} experts): {moe_payload['verdict']} (aux={moe_payload['aux_loss_raw']:.3f}, gini={moe_payload['load_gini']:.3f})",
         )
 
     raise KeyError(f"Unknown MCP tool: {name}")

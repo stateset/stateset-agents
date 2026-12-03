@@ -1991,6 +1991,139 @@ fn compute_rollout_mismatch_calibration<'py>(
     Ok(out)
 }
 
+/// Compute disaggregated async policy-lag staleness decay weights, hard-drop samples beyond
+/// ``max_lag``, scale advantages, compute Kish ESS, and return ``FRESH`` / ``STALE_WARN`` / ``SYNC_REQUIRED``.
+#[pyfunction]
+#[pyo3(signature = (policy_lags, raw_advantages, seq_kls=None, half_life=2.0, max_lag=4.0, kl_decay=1.0, min_weight=0.05))]
+#[allow(clippy::too_many_arguments)]
+fn compute_async_staleness_weights<'py>(
+    py: Python<'py>,
+    policy_lags: PyReadonlyArray1<'py, f64>,
+    raw_advantages: PyReadonlyArray1<'py, f64>,
+    seq_kls: Option<PyReadonlyArray1<'py, f64>>,
+    half_life: f64,
+    max_lag: f64,
+    kl_decay: f64,
+    min_weight: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let to_vec1 = |arr: ndarray::ArrayView1<'_, f64>| -> Vec<f64> {
+        if let Some(sl) = arr.as_slice() {
+            sl.to_vec()
+        } else {
+            arr.iter().copied().collect()
+        }
+    };
+    let lag_vec = to_vec1(policy_lags.as_array());
+    let adv_vec = to_vec1(raw_advantages.as_array());
+    let kl_vec = match seq_kls {
+        Some(k) => to_vec1(k.as_array()),
+        None => vec![],
+    };
+
+    let res = py.detach(|| {
+        advantage::compute_async_staleness_weights_internal(
+            &lag_vec, &adv_vec, &kl_vec, half_life, max_lag, kl_decay, min_weight,
+        )
+    });
+
+    let out = PyDict::new(py);
+    out.set_item(
+        "staleness_weights",
+        Array1::from(res.staleness_weights).to_pyarray(py),
+    )?;
+    out.set_item(
+        "weighted_advantages",
+        Array1::from(res.weighted_advantages).to_pyarray(py),
+    )?;
+    out.set_item("dropped_mask", res.dropped_mask)?;
+    out.set_item("retained_count", res.retained_count)?;
+    out.set_item("dropped_count", res.dropped_count)?;
+    out.set_item("retained_fraction", res.retained_fraction)?;
+    out.set_item("mean_weight", res.mean_weight)?;
+    out.set_item("mean_retained_weight", res.mean_retained_weight)?;
+    out.set_item("mean_retained_lag", res.mean_retained_lag)?;
+    out.set_item("max_observed_lag", res.max_observed_lag)?;
+    out.set_item("staleness_ess_ratio", res.staleness_ess_ratio)?;
+    out.set_item("verdict", res.verdict)?;
+    out.set_item("num_samples", res.num_samples)?;
+    Ok(out)
+}
+
+/// Compute Switch-Transformer / DeepSeek MoE expert router load-balancing aux loss,
+/// load entropy, exact Gini inequality, dead-expert detection, and collapse guard verdict.
+#[pyfunction]
+#[pyo3(signature = (router_probs, mask=None, top_k=2, aux_loss_coef=0.01, collapse_gini_threshold=0.45, dead_expert_ratio=0.05))]
+#[allow(clippy::too_many_arguments)]
+fn compute_moe_router_health<'py>(
+    py: Python<'py>,
+    router_probs: PyReadonlyArray2<'py, f64>,
+    mask: Option<PyReadonlyArray1<'py, f64>>,
+    top_k: usize,
+    aux_loss_coef: f64,
+    collapse_gini_threshold: f64,
+    dead_expert_ratio: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let p_arr = router_probs.as_array();
+    let (num_tokens, num_experts) = p_arr.dim();
+    let p_vec: Vec<f64> = if let Some(sl) = p_arr.as_slice() {
+        sl.to_vec()
+    } else {
+        p_arr.iter().copied().collect()
+    };
+    let m_vec: Vec<f64> = match mask {
+        Some(m_in) => {
+            let ma = m_in.as_array();
+            if ma.len() != num_tokens {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "mask length must match router_probs rows T",
+                ));
+            }
+            if let Some(sl) = ma.as_slice() {
+                sl.to_vec()
+            } else {
+                ma.iter().copied().collect()
+            }
+        }
+        None => vec![],
+    };
+
+    let res = py.detach(|| {
+        advantage::compute_moe_router_health_internal(
+            &p_vec,
+            &m_vec,
+            num_tokens,
+            num_experts,
+            top_k,
+            aux_loss_coef,
+            collapse_gini_threshold,
+            dead_expert_ratio,
+        )
+    });
+
+    let out = PyDict::new(py);
+    out.set_item(
+        "expert_load_fractions",
+        Array1::from(res.expert_load_fractions).to_pyarray(py),
+    )?;
+    out.set_item(
+        "expert_mean_probs",
+        Array1::from(res.expert_mean_probs).to_pyarray(py),
+    )?;
+    out.set_item("aux_loss_raw", res.aux_loss_raw)?;
+    out.set_item("aux_loss_weighted", res.aux_loss_weighted)?;
+    out.set_item("normalized_load_entropy", res.normalized_load_entropy)?;
+    out.set_item("load_gini", res.load_gini)?;
+    out.set_item("max_to_mean_load_ratio", res.max_to_mean_load_ratio)?;
+    out.set_item("effective_experts", res.effective_experts)?;
+    out.set_item("dead_expert_indices", res.dead_expert_indices)?;
+    out.set_item("dead_expert_fraction", res.dead_expert_fraction)?;
+    out.set_item("verdict", res.verdict)?;
+    out.set_item("active_tokens", res.active_tokens)?;
+    out.set_item("num_experts", res.num_experts)?;
+    out.set_item("top_k", res.top_k)?;
+    Ok(out)
+}
+
 /// Python module definition
 #[pymodule]
 fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -2014,6 +2147,8 @@ fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_verifier_ensemble_scores, m)?)?;
     m.add_function(wrap_pyfunction!(compute_prm_beam_scores, m)?)?;
     m.add_function(wrap_pyfunction!(compute_rollout_mismatch_calibration, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_async_staleness_weights, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_moe_router_health, m)?)?;
     m.add_function(wrap_pyfunction!(compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(batch_compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(normalize_rewards, m)?)?;

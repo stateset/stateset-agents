@@ -127,7 +127,7 @@ def test_rust_v050_fork_points_and_pass_at_k_bit_exact_parity(
 
     monkeypatch.undo()
     bench = ra.benchmark_rust_kernels(repeats=1)
-    assert len(bench["kernels"]) == 24
+    assert len(bench["kernels"]) == 26
     assert "select_entropy_fork_points" in bench["kernels"]
     assert "compute_pass_at_k_batch" in bench["kernels"]
     for stats in bench["kernels"].values():
@@ -422,7 +422,7 @@ def test_benchmark_rl_sdpo_branching_proof_and_studio_mcp_parity(
     assert "Zero-Teacher SDPO & Entropy-Guided Branching TreeRPO Proof" in md
 
     # 2. Weight Studio REST + Streamable HTTP MCP (49 tools) + Stdio MCP (56 tools)
-    assert len(STUDIO_MCP_TOOLS) == 53
+    assert len(STUDIO_MCP_TOOLS) == 55
     assert is_tool_read_only("studio_pass_at_k") is True
     assert is_tool_read_only("studio_select_fork_points") is True
 
@@ -479,10 +479,17 @@ def test_benchmark_rl_sdpo_branching_proof_and_studio_mcp_parity(
     assert stdio_fp["fork_turn_indices"] == [[1]]
 
     # CLI help exposes --sdpo-coef on frontier-rl and --sdpo-branching-proof on benchmark-rl
-    runner = CliRunner(env={"COLUMNS": "180", "NO_COLOR": "1"})
-    r_help_rl = runner.invoke(cli_app, ["frontier-rl", "--help"])
-    assert r_help_rl.exit_code == 0
-    assert "--sdpo-coef" in r_help_rl.stdout
-    r_help_bench = runner.invoke(cli_app, ["benchmark-rl", "--help"])
-    assert r_help_bench.exit_code == 0
-    assert "--sdpo-branching-proof" in r_help_bench.stdout
+    import typer.rich_utils as _ru
+
+    prev_width = _ru.MAX_WIDTH
+    _ru.MAX_WIDTH = 200
+    try:
+        runner = CliRunner(env={"COLUMNS": "200", "NO_COLOR": "1"})
+        r_help_rl = runner.invoke(cli_app, ["frontier-rl", "--help"])
+        assert r_help_rl.exit_code == 0
+        assert "--sdpo-coef" in r_help_rl.stdout
+        r_help_bench = runner.invoke(cli_app, ["benchmark-rl", "--help"])
+        assert r_help_bench.exit_code == 0
+        assert "--sdpo-branching-proof" in r_help_bench.stdout
+    finally:
+        _ru.MAX_WIDTH = prev_width

@@ -176,6 +176,20 @@ void client.studio.assessRolloutMismatch({
   warn_p95_gap: 0.08,
   include_weights: true,
 });
+void client.studio.computeAsyncStaleness({
+  policy_lags: [0, 1, 2, 6],
+  raw_advantages: [1.0, -1.0, 0.8, -0.8],
+  half_life: 2.0,
+  max_lag: 4.0,
+});
+void client.studio.assessMoERouterHealth({
+  router_probs: [
+    [0.7, 0.1, 0.1, 0.1],
+    [0.1, 0.7, 0.1, 0.1],
+  ],
+  top_k: 1,
+  aux_loss_coef: 0.01,
+});
 void client.mcp.listTools();
 void client.mcp.callTool("studio_list_models", {});
 void client.mcp.readResource("stateset://studio/traces");

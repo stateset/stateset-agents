@@ -62,7 +62,8 @@ const pool = await studio.studio.runSandboxPool({
 // Compile production traces into binary rubrics + canary separation proofs
 const compiled = await studio.studio.compileSandbox({ demo: true });
 
-// Benchmark Rust stateset_rl_core v0.11.0 kernels (24 kernels), assess Kish ESS/KL rollout health,
+// Benchmark Rust stateset_rl_core v0.12.0 kernels (26 kernels), assess Kish ESS/KL rollout health,
+// apply disaggregated async policy-lag staleness decay & audit MoE expert router collapse,
 // score multi-step PRM beams with early pruning & audit FP8/MXFP4 rollout-vs-BF16 trainer mismatch,
 // run DPO/SimPO/ORPO/IPO preference alignment & Verifier Ensemble meta-judges, Bradley-Terry Elo arena
 // ratings & paired bootstrap promotion gating, CVaR tail-safe advantages & Best-of-N test-time scaling,
@@ -180,6 +181,20 @@ const mismatch = await studio.studio.assessRolloutMismatch({
   tis_cap: 2.0,
   warn_p95_gap: 0.08,
 });
+const staleness = await studio.studio.computeAsyncStaleness({
+  policy_lags: [0, 1, 2, 6],
+  raw_advantages: [1.0, -1.0, 0.8, -0.8],
+  half_life: 2.0,
+  max_lag: 4.0,
+});
+const moeHealth = await studio.studio.assessMoERouterHealth({
+  router_probs: [
+    [0.7, 0.1, 0.1, 0.1],
+    [0.1, 0.7, 0.1, 0.1],
+  ],
+  top_k: 1,
+  aux_loss_coef: 0.01,
+});
 const scorecard = await studio.studio.runRlBenchmark({
   objectives: ["dr_cispo", "gspo", "dapo", "grpo"],
   rounds: 2,
@@ -193,6 +208,7 @@ const scorecard = await studio.studio.runRlBenchmark({
   include_arena_promotion_proof: true,
   include_preference_ensemble_proof: true,
   include_prm_mismatch_proof: true,
+  include_async_moe_proof: true,
 });
 
 // Inspect RL telemetry, query SQLite WAL ledger, and send live Pause/Rollback controls
@@ -207,7 +223,7 @@ const calibration = await studio.studio.auditRewardCalibration();
 
 ## Streamable HTTP MCP Client
 
-Invoke any of StateSet's 53 canonical annotated Weight Studio MCP tools and 8 live `stateset://studio/*` resources over HTTP JSON-RPC via `stateset.mcp`:
+Invoke any of StateSet's 55 canonical annotated Weight Studio MCP tools and 8 live `stateset://studio/*` resources over HTTP JSON-RPC via `stateset.mcp`:
 
 ```js
 await studio.mcp.initialize();

@@ -72,6 +72,7 @@ class RLBenchmarkConfig:
     include_arena_promotion_proof: bool = True
     include_preference_ensemble_proof: bool = True
     include_prm_mismatch_proof: bool = True
+    include_async_moe_proof: bool = True
 
     def __post_init__(self) -> None:
         if not self.objectives:
@@ -361,6 +362,33 @@ class PRMMismatchProofResult:
 
 
 @dataclass
+class AsyncMoEProofResult:
+    """Head-to-head proof of async policy-lag staleness decay & MoE router load-balancing collapse guard."""
+
+    fresh_verdict: str
+    fresh_ess_ratio: float
+    mixed_verdict: str
+    mixed_dropped_count: int
+    mixed_mean_weight: float
+    stale_verdict: str
+    staleness_parameter_l2_delta: float
+    moe_pre_verdict: str
+    moe_pre_aux_loss: float
+    moe_pre_load_gini: float
+    moe_pre_dead_experts: int
+    moe_post_verdict: str
+    moe_post_aux_loss: float
+    moe_post_load_gini: float
+    moe_post_dead_experts: int
+    moe_router_parameter_l2_delta: float
+    rust_accelerated: bool
+    proof_passed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class RLBenchmarkScorecard:
     """Tamper-evident multi-algorithm RL benchmark scorecard."""
 
@@ -386,6 +414,7 @@ class RLBenchmarkScorecard:
     arena_promotion_proof: ArenaPromotionProofResult | None = None
     preference_ensemble_proof: PreferenceEnsembleProofResult | None = None
     prm_mismatch_proof: PRMMismatchProofResult | None = None
+    async_moe_proof: AsyncMoEProofResult | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -445,6 +474,11 @@ class RLBenchmarkScorecard:
             "prm_mismatch_proof": (
                 self.prm_mismatch_proof.to_dict()
                 if self.prm_mismatch_proof is not None
+                else None
+            ),
+            "async_moe_proof": (
+                self.async_moe_proof.to_dict()
+                if self.async_moe_proof is not None
                 else None
             ),
             "rust_kernel_benchmark": self.rust_kernel_benchmark,
@@ -824,6 +858,48 @@ class RLBenchmarkScorecard:
                 ]
             )
 
+        if self.async_moe_proof is not None:
+            am = self.async_moe_proof
+            sec_am = (
+                3
+                + (1 if self.turn_credit_ablation is not None else 0)
+                + (1 if self.opd_distillation_proof is not None else 0)
+                + (1 if self.sdpo_branching_proof is not None else 0)
+                + (1 if self.dynamic_replay_proof is not None else 0)
+                + (1 if self.constrained_pareto_proof is not None else 0)
+                + (1 if self.risk_tts_proof is not None else 0)
+                + (1 if self.arena_promotion_proof is not None else 0)
+                + (1 if self.preference_ensemble_proof is not None else 0)
+                + (1 if self.prm_mismatch_proof is not None else 0)
+            )
+            lines.extend(
+                [
+                    "",
+                    f"## {sec_am}. Disaggregated Async Policy-Lag Staleness Decay & MoE Router Load-Balancing Proof",
+                    "",
+                    "| Mechanism | Key Measurement | Baseline / Control | Recovery / Verdict | Param Δ L2 | Proof |",
+                    "|---|---|---|---|---:|---|",
+                    (
+                        f"| Async Staleness Decay & Hard Lag Gate (Rust v0.12.0) | "
+                        f"Fresh=`{am.fresh_verdict}` (ESS `{am.fresh_ess_ratio:.3f}`) · "
+                        f"Mixed=`{am.mixed_verdict}` (mean_w=`{am.mixed_mean_weight:.3f}`, dropped=`{am.mixed_dropped_count}`) | "
+                        f"Stale batch=`{am.stale_verdict}` | "
+                        f"**`{am.fresh_verdict}` → `{am.mixed_verdict}` → `{am.stale_verdict}`** | "
+                        f"`{am.staleness_parameter_l2_delta:.6f}` | "
+                        f"{'PASS' if am.proof_passed else 'FAIL'} |"
+                    ),
+                    (
+                        f"| MoE Router Load-Balancing & Collapse Guard (Rust v0.12.0) | "
+                        f"Aux loss `{am.moe_pre_aux_loss:.3f}` → `{am.moe_post_aux_loss:.3f}` · "
+                        f"Gini `{am.moe_pre_load_gini:.3f}` → `{am.moe_post_load_gini:.3f}` | "
+                        f"Pre: `{am.moe_pre_verdict}` (`{am.moe_pre_dead_experts}` dead experts) | "
+                        f"Post: **`{am.moe_post_verdict}`** (`{am.moe_post_dead_experts}` dead experts) | "
+                        f"`{am.moe_router_parameter_l2_delta:.6f}` | "
+                        f"{'PASS' if am.proof_passed else 'FAIL'} |"
+                    ),
+                ]
+            )
+
         if self.rust_kernel_benchmark is not None:
             rb = self.rust_kernel_benchmark
             mode = (
@@ -842,6 +918,7 @@ class RLBenchmarkScorecard:
                 + (1 if self.arena_promotion_proof is not None else 0)
                 + (1 if self.preference_ensemble_proof is not None else 0)
                 + (1 if self.prm_mismatch_proof is not None else 0)
+                + (1 if self.async_moe_proof is not None else 0)
             )
             lines.extend(
                 [
@@ -2805,7 +2882,149 @@ def run_rl_benchmark(
                 ),
             )
 
-        # 12. Optional native Rust vs NumPy kernel benchmark
+        # 12. Optional Disaggregated Async Policy-Lag Staleness Decay & MoE Router Load-Balancing proof
+        async_moe_res: AsyncMoEProofResult | None = None
+        if cfg.include_async_moe_proof:
+            from stateset_agents.training.async_and_moe import (
+                apply_async_staleness_decay,
+                assess_moe_router_health,
+            )
+
+            fresh_st = apply_async_staleness_decay(
+                [0, 0, 0, 0],
+                [1.0, -1.0, 0.5, -0.5],
+                half_life=2.0,
+                max_lag=4.0,
+            )
+            mixed_st = apply_async_staleness_decay(
+                [0, 1, 2, 6],
+                [1.0, -1.0, 0.8, -0.8],
+                half_life=2.0,
+                max_lag=4.0,
+            )
+            stale_st = apply_async_staleness_decay(
+                [5, 6, 7, 8],
+                [1.0, -1.0, 0.5, -0.5],
+                half_life=2.0,
+                max_lag=4.0,
+            )
+
+            # Real staleness-weighted PyTorch update using mixed_st.weighted_advantages
+            st_model = _BenchmarkLM()
+            st_model.load_state_dict(base_state)
+            st_opt = torch.optim.AdamW(st_model.parameters(), lr=1e-2)
+            st_seqs = torch.tensor(
+                [
+                    [1, 3, 7, 11, 15, 19],
+                    [1, 4, 8, 12, 16, 20],
+                    [1, 5, 9, 13, 17, 21],
+                    [1, 6, 10, 14, 18, 22],
+                ],
+                dtype=torch.long,
+            )
+            st_opt.zero_grad()
+            st_logits = st_model(st_seqs).logits[:, :-1, :].to(torch.float32)
+            st_lsm = F.log_softmax(st_logits, dim=-1)
+            st_lp = st_lsm.gather(-1, st_seqs[:, 1:].unsqueeze(-1)).squeeze(-1)
+            st_adv_t = torch.tensor(
+                mixed_st.weighted_advantages, dtype=torch.float32
+            ).unsqueeze(-1)
+            st_loss = -(st_adv_t * st_lp[:, 1:]).mean()
+            st_loss.backward()
+            st_opt.step()
+
+            with torch.no_grad():
+                st_dsq = sum(
+                    float(
+                        torch.sum(
+                            (p.detach() - base_state[name]).to(torch.float64) ** 2
+                        ).item()
+                    )
+                    for name, p in st_model.named_parameters()
+                )
+            st_delta = round(math.sqrt(st_dsq), 6)
+
+            # Real PyTorch 8-expert MoE router gate recovery from EXPERT_COLLAPSE -> BALANCED
+            torch.manual_seed(cfg.seed + 1111)
+            moe_x = torch.randn((64, 16), dtype=torch.float32)
+            moe_gate = nn.Linear(16, 8)
+            with torch.no_grad():
+                moe_gate.weight.mul_(0.8)
+                moe_gate.bias.copy_(
+                    torch.tensor(
+                        [4.5, 4.2, -2.0, -2.0, -2.0, -2.0, -2.0, -2.0],
+                        dtype=torch.float32,
+                    )
+                )
+                moe_init_state = {
+                    k: v.detach().clone() for k, v in moe_gate.state_dict().items()
+                }
+                pre_probs = torch.softmax(moe_gate(moe_x), dim=-1).tolist()
+
+            moe_pre = assess_moe_router_health(
+                pre_probs, top_k=2, aux_loss_coef=0.01, collapse_gini_threshold=0.45
+            )
+            moe_opt = torch.optim.AdamW(moe_gate.parameters(), lr=0.30)
+            for _step in range(45):
+                moe_opt.zero_grad()
+                p_cur = torch.softmax(moe_gate(moe_x), dim=-1)
+                p_mean = p_cur.mean(dim=0)
+                bal_loss = 8.0 * torch.sum(p_mean * p_mean)
+                bal_loss.backward()
+                moe_opt.step()
+
+            with torch.no_grad():
+                post_probs = torch.softmax(moe_gate(moe_x), dim=-1).tolist()
+                moe_dsq = sum(
+                    float(
+                        torch.sum(
+                            (p.detach() - moe_init_state[name]).to(torch.float64) ** 2
+                        ).item()
+                    )
+                    for name, p in moe_gate.named_parameters()
+                )
+            moe_delta = round(math.sqrt(moe_dsq), 6)
+            moe_post = assess_moe_router_health(
+                post_probs, top_k=2, aux_loss_coef=0.01, collapse_gini_threshold=0.45
+            )
+
+            async_moe_res = AsyncMoEProofResult(
+                fresh_verdict=fresh_st.verdict,
+                fresh_ess_ratio=round(fresh_st.staleness_ess_ratio, 4),
+                mixed_verdict=mixed_st.verdict,
+                mixed_dropped_count=mixed_st.dropped_count,
+                mixed_mean_weight=round(mixed_st.mean_weight, 4),
+                stale_verdict=stale_st.verdict,
+                staleness_parameter_l2_delta=st_delta,
+                moe_pre_verdict=moe_pre.verdict,
+                moe_pre_aux_loss=round(moe_pre.aux_loss_raw, 4),
+                moe_pre_load_gini=round(moe_pre.load_gini, 4),
+                moe_pre_dead_experts=len(moe_pre.dead_expert_indices),
+                moe_post_verdict=moe_post.verdict,
+                moe_post_aux_loss=round(moe_post.aux_loss_raw, 4),
+                moe_post_load_gini=round(moe_post.load_gini, 4),
+                moe_post_dead_experts=len(moe_post.dead_expert_indices),
+                moe_router_parameter_l2_delta=moe_delta,
+                rust_accelerated=bool(
+                    mixed_st.rust_accelerated and moe_post.rust_accelerated
+                ),
+                proof_passed=(
+                    fresh_st.verdict == "FRESH"
+                    and mixed_st.verdict == "STALE_WARN"
+                    and mixed_st.dropped_count == 1
+                    and stale_st.verdict == "SYNC_REQUIRED"
+                    and st_delta > 0.0
+                    and moe_pre.verdict == "EXPERT_COLLAPSE"
+                    and len(moe_pre.dead_expert_indices) >= 4
+                    and moe_post.verdict == "BALANCED"
+                    and len(moe_post.dead_expert_indices) == 0
+                    and moe_post.aux_loss_raw < moe_pre.aux_loss_raw
+                    and moe_post.load_gini < moe_pre.load_gini
+                    and moe_delta > 0.0
+                ),
+            )
+
+        # 13. Optional native Rust vs NumPy kernel benchmark
         rust_bench = (
             rust_accelerator.benchmark_rust_kernels(repeats=cfg.rust_bench_repeats)
             if cfg.include_rust_kernel_bench
@@ -2843,6 +3062,7 @@ def run_rl_benchmark(
             arena_promotion_proof=arena_promo_res,
             preference_ensemble_proof=pref_ens_res,
             prm_mismatch_proof=prm_mm_res,
+            async_moe_proof=async_moe_res,
         )
 
         if out_path is not None:
@@ -2873,6 +3093,7 @@ __all__ = [
     "ArenaPromotionProofResult",
     "PreferenceEnsembleProofResult",
     "PRMMismatchProofResult",
+    "AsyncMoEProofResult",
     "RLBenchmarkScorecard",
     "run_rl_benchmark",
 ]

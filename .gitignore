@@ -283,6 +283,10 @@ benchmark_results/controlled_frontier_rl/v1_9_preference_ensemble_scorecard/*
 benchmark_results/controlled_frontier_rl/v1_10_prm_mismatch_scorecard/*
 !benchmark_results/controlled_frontier_rl/v1_10_prm_mismatch_scorecard/scorecard.json
 !benchmark_results/controlled_frontier_rl/v1_10_prm_mismatch_scorecard/scorecard.md
+!benchmark_results/controlled_frontier_rl/v1_11_async_moe_scorecard/
+benchmark_results/controlled_frontier_rl/v1_11_async_moe_scorecard/*
+!benchmark_results/controlled_frontier_rl/v1_11_async_moe_scorecard/scorecard.json
+!benchmark_results/controlled_frontier_rl/v1_11_async_moe_scorecard/scorecard.md
 !benchmark_results/training_contracts/
 benchmark_results/training_contracts/*
 !benchmark_results/training_contracts/20261201/

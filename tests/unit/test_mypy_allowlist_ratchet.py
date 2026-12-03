@@ -12,13 +12,14 @@ from pathlib import Path
 
 MYPY_INI = Path(__file__).resolve().parents[2] / "mypy.ini"
 
-# Floor = all 433 packaged Python files (the whole package is gated). Raised
-# from 432 in v1.10 to lock in stateset_agents/training/prm_and_mismatch.py
-# alongside preference_alignment.py, arena_promotion.py, risk_and_tts.py,
-# constrained_rl.py, dynamic_sampling.py, on_policy_distill.py, rl_benchmark.py,
-# the Controlled Multi-Model Frontier RL Stack, ClientMatterSandbox,
-# HierarchicalRubricReward, Tinker RL, and Trace-to-Sandbox Compiler.
-ALLOWLIST_FLOOR = 433
+# Floor = all 434 packaged Python files (the whole package is gated). Raised
+# from 433 in v1.11 to lock in stateset_agents/training/async_and_moe.py
+# alongside prm_and_mismatch.py, preference_alignment.py, arena_promotion.py,
+# risk_and_tts.py, constrained_rl.py, dynamic_sampling.py, on_policy_distill.py,
+# rl_benchmark.py, the Controlled Multi-Model Frontier RL Stack,
+# ClientMatterSandbox, HierarchicalRubricReward, Tinker RL, and
+# Trace-to-Sandbox Compiler.
+ALLOWLIST_FLOOR = 434
 
 
 def _allowlisted_files() -> list[str]:

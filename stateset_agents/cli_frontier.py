@@ -307,6 +307,17 @@ def frontier_rl(
         min=1.0,
         help="Truncated Importance Sampling (TIS) cap for rollout-vs-trainer mismatch correction.",
     ),
+    async_staleness_half_life: float | None = typer.Option(
+        None,
+        "--async-staleness-half-life",
+        help="Optional half-life in policy rounds for exponential async staleness decay weighting.",
+    ),
+    async_staleness_max_lag: int = typer.Option(
+        4,
+        "--async-staleness-max-lag",
+        min=0,
+        help="Maximum tolerated policy-version lag before hard-dropping stale async rollouts.",
+    ),
 ) -> None:
     """Preview, export cluster launch bundles, or execute rank-64 Dr. GRPO + CISPO RL."""
     from stateset_agents.core.client_matter_sandbox import load_client_matter_tasks
@@ -428,6 +439,8 @@ def frontier_rl(
                 preference_coef=preference_coef,
                 rollout_mismatch_warn_gap=rollout_mismatch_warn_gap,
                 rollout_mismatch_tis_cap=rollout_mismatch_tis_cap,
+                async_staleness_half_life=async_staleness_half_life,
+                async_staleness_max_lag=async_staleness_max_lag,
             )
             typer.echo(json.dumps(result.to_dict(), indent=2))
             return
@@ -790,6 +803,11 @@ def benchmark_rl(
         "--prm-mismatch-proof/--no-prm-mismatch-proof",
         help="Include PRM multi-step beam early-pruning and FP8/MXFP4 rollout-vs-trainer TIS mismatch calibration proof.",
     ),
+    async_moe_proof: bool = typer.Option(
+        True,
+        "--async-moe-proof/--no-async-moe-proof",
+        help="Include disaggregated async staleness decay and MoE expert router load-balancing collapse guard proof.",
+    ),
 ) -> None:
     """Run a controlled multi-algorithm RL benchmark scorecard (dr_cispo vs gspo vs dapo vs grpo)."""
     from stateset_agents.evaluation.rl_benchmark import (
@@ -817,6 +835,7 @@ def benchmark_rl(
             include_arena_promotion_proof=arena_promotion_proof,
             include_preference_ensemble_proof=preference_ensemble_proof,
             include_prm_mismatch_proof=prm_mismatch_proof,
+            include_async_moe_proof=async_moe_proof,
         )
         scorecard = run_rl_benchmark(cfg, output_dir=output_dir)
         if as_markdown:

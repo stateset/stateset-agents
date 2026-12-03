@@ -137,7 +137,7 @@ def test_rust_v060_overlong_shaping_and_entropy_health_bit_exact_parity(
     assert math.isclose(sat_res["clip_low_neg_fraction"], 1.0, abs_tol=1e-12)
 
     bench = ra.benchmark_rust_kernels(repeats=1)
-    assert len(bench["kernels"]) == 24
+    assert len(bench["kernels"]) == 26
     assert "compute_dapo_overlong_shaping" in bench["kernels"]
     assert "compute_entropy_health_stats" in bench["kernels"]
     for stats in bench["kernels"].values():
@@ -389,7 +389,7 @@ def test_benchmark_rl_section6_and_studio_mcp_cli_parity(tmp_path: Path) -> None
     )
 
     # 2. Weight Studio REST + Streamable HTTP MCP (49 tools) + Stdio MCP (56 tools)
-    assert len(STUDIO_MCP_TOOLS) == 53
+    assert len(STUDIO_MCP_TOOLS) == 55
     assert is_tool_read_only("studio_overlong_shaping") is True
     assert is_tool_read_only("studio_entropy_health") is True
 
@@ -463,12 +463,19 @@ def test_benchmark_rl_section6_and_studio_mcp_cli_parity(tmp_path: Path) -> None
     assert isinstance(shaped["shaped_rewards"], list)
 
     # CLI flags
-    runner = CliRunner(env={"COLUMNS": "180", "NO_COLOR": "1"})
-    r_help_rl = runner.invoke(cli_app, ["frontier-rl", "--help"])
-    assert r_help_rl.exit_code == 0
-    assert "--dynamic-sampling" in r_help_rl.stdout
-    assert "--verified-replay" in r_help_rl.stdout
-    assert "--overlong-penalty" in r_help_rl.stdout
-    r_help_bench = runner.invoke(cli_app, ["benchmark-rl", "--help"])
-    assert r_help_bench.exit_code == 0
-    assert "--dynamic-replay-proof" in r_help_bench.stdout
+    import typer.rich_utils as _ru
+
+    prev_width = _ru.MAX_WIDTH
+    _ru.MAX_WIDTH = 200
+    try:
+        runner = CliRunner(env={"COLUMNS": "200", "NO_COLOR": "1"})
+        r_help_rl = runner.invoke(cli_app, ["frontier-rl", "--help"])
+        assert r_help_rl.exit_code == 0
+        assert "--dynamic-sampling" in r_help_rl.stdout
+        assert "--verified-replay" in r_help_rl.stdout
+        assert "--overlong-penalty" in r_help_rl.stdout
+        r_help_bench = runner.invoke(cli_app, ["benchmark-rl", "--help"])
+        assert r_help_bench.exit_code == 0
+        assert "--dynamic-replay-proof" in r_help_bench.stdout
+    finally:
+        _ru.MAX_WIDTH = prev_width

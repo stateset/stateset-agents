@@ -1683,6 +1683,7 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
                 include_prm_mismatch_proof=bool(
                     body.get("include_prm_mismatch_proof", True)
                 ),
+                include_async_moe_proof=bool(body.get("include_async_moe_proof", True)),
             )
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2638,6 +2639,106 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
             summary=(
                 f"Rollout Mismatch: {payload['verdict']} · p95={payload['p95_abs_logp_gap']:.4f} · "
                 f"ESS={payload['tis_ess_ratio']:.3f}"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
+    @api.post("/rl/async-staleness")
+    async def post_rl_async_staleness(request: Request) -> dict[str, Any]:
+        from ..training.async_and_moe import apply_async_staleness_decay
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        lags = body.get("policy_lags")
+        advs = body.get("raw_advantages")
+        if not isinstance(lags, list) or not isinstance(advs, list) or not lags:
+            raise HTTPException(
+                status_code=400,
+                detail="policy_lags and raw_advantages must be non-empty lists.",
+            )
+        raw_kls = body.get("seq_kls")
+        seq_kls = [float(x) for x in raw_kls] if isinstance(raw_kls, list) else None
+        try:
+            res = apply_async_staleness_decay(
+                [float(x) for x in lags],
+                [float(x) for x in advs],
+                seq_kls=seq_kls,
+                half_life=float(body.get("half_life", 2.0)),
+                max_lag=float(body.get("max_lag", 4.0)),
+                kl_decay=float(body.get("kl_decay", 1.0)),
+                min_weight=float(body.get("min_weight", 0.05)),
+            )
+            payload = res.to_dict()
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt = _rt()
+        rt.events.publish(
+            "rl_async_staleness",
+            source="studio_api",
+            tool="studio_async_staleness",
+            summary=(
+                f"Async Staleness: {payload['verdict']} · retained={payload['retained_count']}/{payload['num_samples']} · "
+                f"ESS={payload['staleness_ess_ratio']:.3f}"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
+    @api.post("/rl/moe-router-health")
+    async def post_rl_moe_router_health(request: Request) -> dict[str, Any]:
+        from ..training.async_and_moe import assess_moe_router_health
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        probs = body.get("router_probs")
+        if not isinstance(probs, list) or not probs:
+            raise HTTPException(
+                status_code=400,
+                detail="router_probs must be a non-empty 2D [T, E] array.",
+            )
+        raw_mask = body.get("mask")
+        mask = [float(x) for x in raw_mask] if isinstance(raw_mask, list) else None
+        try:
+            res = assess_moe_router_health(
+                probs,
+                mask=mask,
+                top_k=int(body.get("top_k", 2)),
+                aux_loss_coef=float(body.get("aux_loss_coef", 0.01)),
+                collapse_gini_threshold=float(
+                    body.get("collapse_gini_threshold", 0.45)
+                ),
+                dead_expert_ratio=float(body.get("dead_expert_ratio", 0.05)),
+            )
+            payload = res.to_dict()
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt = _rt()
+        rt.events.publish(
+            "rl_moe_router_health",
+            source="studio_api",
+            tool="studio_moe_router_health",
+            summary=(
+                f"MoE Router ({payload['num_experts']} experts): {payload['verdict']} · "
+                f"aux={payload['aux_loss_raw']:.3f} · gini={payload['load_gini']:.3f}"
             ),
             mutated=False,
             pulse="forward",

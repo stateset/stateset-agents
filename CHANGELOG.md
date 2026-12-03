@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Disaggregated Async Policy-Lag Staleness Decay & MoE Expert Router Load-Balancing Collapse Guard** (`stateset_agents/training/async_and_moe.py`, `stateset_agents/training/frontier_rl.py`, `stateset_agents/cli_frontier.py`):
+  - Added zero-eager-`torch` `AsyncStalenessConfig`, `AsyncStalenessReport`, `apply_async_staleness_decay` (exponential policy-lag half-life + sequence-KL staleness weighting, hard `max_lag` dropping, retained Kish ESS diagnostics, and fail-closed `FRESH` / `STALE_WARN` / `SYNC_REQUIRED` sync verdicts), and `MoERouterConfig`, `MoERouterHealthReport`, `assess_moe_router_health` (Switch-Transformer/DeepSeek load-balancing auxiliary loss `E * sum_e f_e * P_e`, normalized load entropy, exact Gini inequality, dead-expert detection, and `BALANCED` / `IMBALANCED_WARN` / `EXPERT_COLLAPSE` collapse guard).
+  - Wired per-round `async_staleness_verdict`, `async_staleness_mean_weight`, and `async_staleness_dropped` telemetry on `FrontierRLRoundSummary`, keyword-only `async_staleness_half_life` and `async_staleness_max_lag` into `FrontierRLRunner.train_client_matters`, and `--async-staleness-half-life`, `--async-staleness-max-lag`, and `--async-moe-proof` CLI flags.
+- **Rust Core `stateset_rl_core` v0.12.0 — 26 Rayon-Parallel Native Kernels** (`rust_core/`, `stateset_agents/core/rust_accelerator.py`):
+  - Added zero-copy `compute_async_staleness_weights` (**23.66x** vs. NumPy fallback, `0.00e+00` max abs error) and `compute_moe_router_health` (**44.37x** vs. NumPy fallback, `2.22e-16` max abs error) with bit-exact Python/NumPy fallbacks — **45/45** native Cargo tests passing and all **26** kernels benchmarked in `stateset-agents rl --rust-bench`.
+- **13-Section Tamper-Evident `benchmark-rl` Scorecard** (`stateset_agents/evaluation/rl_benchmark.py`, `stateset_agents/cli_frontier.py`, `benchmark_results/controlled_frontier_rl/v1_11_async_moe_scorecard/`):
+  - Added deterministic Section 12 (`AsyncMoEProofResult`, `--async-moe-proof`), shifting the 26-kernel Rust micro-benchmark to Section 13: Async Staleness Decay cleanly separates `FRESH` (`ESS=1.000`), `STALE_WARN` (`mean_w=0.552`, `dropped=1`), and `SYNC_REQUIRED` with a live staleness-weighted PyTorch update (Param Δ L2 `0.445397`), while the MoE Router Load-Balancing Guard recovers an 8-expert PyTorch router gate from `EXPERT_COLLAPSE` (`6` dead experts, aux loss `3.979`, Gini `0.750`) to `BALANCED` (`0` dead experts, aux loss `0.999`, Gini `0.092`, Param Δ L2 `30.917326`).
+- **3D Weight Studio Live RL Cockpit v1.11, 62 Stdio / 55 HTTP MCP Tools & `@stateset/agents@1.11.0` Parity** (`stateset_agents/weight_studio/{router,mcp_bridge}.py`, `static/js/autopilot_panel.js`, `stateset_agents/mcp_server.py`, `npm/`):
+  - Added `POST /api/weight-studio/rl/async-staleness`, `POST /api/weight-studio/rl/moe-router-health`, Live Cockpit v1.11 Async+MoE proof badge card, read-only `studio_async_staleness` and `studio_moe_router_health` across HTTP MCP (**55** canonical tools) & Stdio MCP (**62** annotated tools), and typed `computeAsyncStaleness` / `assessMoERouterHealth` methods plus `include_async_moe_proof` support in `@stateset/agents@1.11.0`.
+  - Ratcheted strict `mypy` allowlist coverage to **434/434** packaged Python modules (`ALLOWLIST_FLOOR = 434`).
+
 ## [1.10.0] - 2026-12-02 — PRM Multi-Step Beam Early-Pruning, FP8/MXFP4 Rollout Mismatch Calibration (TIS) & Rust Core v0.11.0 (24 Kernels)
 
 ### Added

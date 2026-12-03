@@ -534,6 +534,9 @@ class FrontierRLRoundSummary:
     prm_prune_savings: float = 0.0
     rollout_mismatch_verdict: str = "ALIGNED"
     rollout_mismatch_p95_gap: float = 0.0
+    async_staleness_verdict: str = "FRESH"
+    async_staleness_mean_weight: float = 1.0
+    async_staleness_dropped: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1781,6 +1784,8 @@ class FrontierRLRunner:
         preference_coef: float = 0.0,
         rollout_mismatch_warn_gap: float | None = None,
         rollout_mismatch_tis_cap: float = 2.0,
+        async_staleness_half_life: float | None = None,
+        async_staleness_max_lag: int = 4,
     ) -> FrontierRLResult:
         """Execute multi-round rank-64 RL over StateSet Client Matter Sandboxes."""
         if rounds < 1:
@@ -2063,6 +2068,14 @@ class FrontierRLRunner:
                 "FALLBACK_BF16_ROLLOUT": 2,
             }
             worst_mismatch_verdict = "ALIGNED"
+            round_staleness_weights: list[float] = []
+            round_staleness_dropped = 0
+            staleness_severity = {
+                "FRESH": 0,
+                "STALE_WARN": 1,
+                "SYNC_REQUIRED": 2,
+            }
+            worst_staleness_verdict = "FRESH"
             entropy_severity = {
                 "HEALTHY": 0,
                 "CLIP_SATURATED": 1,
@@ -2380,6 +2393,47 @@ class FrontierRLRunner:
                     skipped_groups += 1
                     continue
 
+                if (
+                    async_staleness_half_life is not None
+                    and float(async_staleness_half_life) > 0.0
+                ):
+                    from stateset_agents.training.async_and_moe import (
+                        apply_async_staleness_decay,
+                    )
+
+                    sample_lags = [
+                        float(
+                            max(0, round_idx - int(s.policy_version))
+                            if s.policy_version is not None
+                            else 0
+                        )
+                        for s in group_samples
+                    ]
+                    st_rep = apply_async_staleness_decay(
+                        sample_lags,
+                        advantages,
+                        half_life=float(async_staleness_half_life),
+                        max_lag=float(max(0, int(async_staleness_max_lag))),
+                    )
+                    round_staleness_weights.append(float(st_rep.mean_weight))
+                    round_staleness_dropped += int(st_rep.dropped_count)
+                    if staleness_severity.get(
+                        st_rep.verdict, 0
+                    ) > staleness_severity.get(worst_staleness_verdict, 0):
+                        worst_staleness_verdict = st_rep.verdict
+                    if token_adv_2d is None:
+                        advantages = list(st_rep.weighted_advantages)
+                    else:
+                        token_adv_2d = [
+                            [float(v) * float(w) for v in row]
+                            for row, w in zip(
+                                token_adv_2d, st_rep.staleness_weights, strict=False
+                            )
+                        ]
+                    if st_rep.retained_count == 0:
+                        skipped_groups += 1
+                        continue
+
                 retained_groups += 1
                 group_lag = max(
                     (
@@ -2637,6 +2691,15 @@ class FrontierRLRunner:
                 rollout_mismatch_p95_gap=(
                     round(max(round_mismatch_gaps), 6) if round_mismatch_gaps else 0.0
                 ),
+                async_staleness_verdict=worst_staleness_verdict,
+                async_staleness_mean_weight=(
+                    round(
+                        sum(round_staleness_weights) / len(round_staleness_weights), 6
+                    )
+                    if round_staleness_weights
+                    else 1.0
+                ),
+                async_staleness_dropped=round_staleness_dropped,
             )
             round_summaries.append(summary)
 

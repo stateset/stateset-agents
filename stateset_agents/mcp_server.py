@@ -1708,6 +1708,7 @@ def studio_rl_benchmark(
     include_arena_promotion_proof: bool = True,
     include_preference_ensemble_proof: bool = True,
     include_prm_mismatch_proof: bool = True,
+    include_async_moe_proof: bool = True,
 ) -> dict[str, Any]:
     """Run a controlled multi-algorithm RL benchmark scorecard (dr_cispo vs gspo vs dapo vs grpo)."""
     rt = None
@@ -1745,6 +1746,7 @@ def studio_rl_benchmark(
             include_arena_promotion_proof=bool(include_arena_promotion_proof),
             include_preference_ensemble_proof=bool(include_preference_ensemble_proof),
             include_prm_mismatch_proof=bool(include_prm_mismatch_proof),
+            include_async_moe_proof=bool(include_async_moe_proof),
         )
         scorecard = run_rl_benchmark(cfg)
         payload = scorecard.to_dict()
@@ -2376,6 +2378,70 @@ def studio_rollout_mismatch(
         return _studio_err(exc, rt)
 
 
+def studio_async_staleness(
+    policy_lags: list[float],
+    raw_advantages: list[float],
+    seq_kls: list[float] | None = None,
+    half_life: float = 2.0,
+    max_lag: float = 4.0,
+    kl_decay: float = 1.0,
+    min_weight: float = 0.05,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Compute disaggregated async policy-lag staleness decay weights & advantages via Rust v0.12.0."""
+    rt = None
+    try:
+        from stateset_agents.training.async_and_moe import apply_async_staleness_decay
+
+        rt = _get_mcp_studio_runtime(workspace)
+        if (
+            not isinstance(policy_lags, list)
+            or not isinstance(raw_advantages, list)
+            or not policy_lags
+        ):
+            raise ValueError("policy_lags and raw_advantages must be non-empty lists")
+        return apply_async_staleness_decay(
+            [float(x) for x in policy_lags],
+            [float(x) for x in raw_advantages],
+            seq_kls=[float(x) for x in seq_kls] if isinstance(seq_kls, list) else None,
+            half_life=float(half_life),
+            max_lag=float(max_lag),
+            kl_decay=float(kl_decay),
+            min_weight=float(min_weight),
+        ).to_dict()
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
+def studio_moe_router_health(
+    router_probs: list[list[float]],
+    mask: list[float] | None = None,
+    top_k: int = 2,
+    aux_loss_coef: float = 0.01,
+    collapse_gini_threshold: float = 0.45,
+    dead_expert_ratio: float = 0.05,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Audit MoE router load-balancing aux loss, Gini inequality & collapse guard via Rust v0.12.0."""
+    rt = None
+    try:
+        from stateset_agents.training.async_and_moe import assess_moe_router_health
+
+        rt = _get_mcp_studio_runtime(workspace)
+        if not isinstance(router_probs, list) or not router_probs:
+            raise ValueError("router_probs must be a non-empty 2D [T, E] array")
+        return assess_moe_router_health(
+            router_probs,
+            mask=[float(x) for x in mask] if isinstance(mask, list) else None,
+            top_k=int(top_k),
+            aux_loss_coef=float(aux_loss_coef),
+            collapse_gini_threshold=float(collapse_gini_threshold),
+            dead_expert_ratio=float(dead_expert_ratio),
+        ).to_dict()
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
 # ---------------------------------------------------------------------------
 # Live MCP Resources (stateset://studio/*)
 # ---------------------------------------------------------------------------
@@ -2737,6 +2803,8 @@ def create_server(*, workspace: str | Path | None = None) -> Any:
     mcp.tool(annotations=ro)(studio_verifier_ensemble)
     mcp.tool(annotations=ro)(studio_prm_beam)
     mcp.tool(annotations=ro)(studio_rollout_mismatch)
+    mcp.tool(annotations=ro)(studio_async_staleness)
+    mcp.tool(annotations=ro)(studio_moe_router_health)
 
     # Live MCP Resources (8)
     mcp.resource(

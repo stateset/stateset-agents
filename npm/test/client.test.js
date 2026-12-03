@@ -344,8 +344,22 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
     tis_cap: 2.0,
     warn_p95_gap: 0.08,
   });
+  await client.studio.computeAsyncStaleness({
+    policy_lags: [0, 1, 2, 6],
+    raw_advantages: [1.0, -1.0, 0.8, -0.8],
+    half_life: 2.0,
+    max_lag: 4.0,
+  });
+  await client.studio.assessMoERouterHealth({
+    router_probs: [
+      [0.7, 0.1, 0.1, 0.1],
+      [0.1, 0.7, 0.1, 0.1],
+    ],
+    top_k: 1,
+    aux_loss_coef: 0.01,
+  });
 
-  assert.equal(calls.length, 30);
+  assert.equal(calls.length, 32);
   assert.equal(
     calls[0].url,
     "http://127.0.0.1:8765/api/weight-studio/rl/telemetry?limit=25&run_name=gspo-1",
@@ -425,4 +439,10 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
   assert.equal(calls[29].url, "http://127.0.0.1:8765/api/weight-studio/rl/rollout-mismatch");
   assert.equal(calls[29].method, "POST");
   assert.equal(calls[29].body.tis_cap, 2.0);
+  assert.equal(calls[30].url, "http://127.0.0.1:8765/api/weight-studio/rl/async-staleness");
+  assert.equal(calls[30].method, "POST");
+  assert.equal(calls[30].body.half_life, 2.0);
+  assert.equal(calls[31].url, "http://127.0.0.1:8765/api/weight-studio/rl/moe-router-health");
+  assert.equal(calls[31].method, "POST");
+  assert.equal(calls[31].body.top_k, 1);
 });
