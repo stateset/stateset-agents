@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.15.0] - 2026-12-02 — Verifier Reward-Hacking Auditor, Tool-Call Latency/Cost SLA Circuit Breaker & Rust Core v0.16.0 (34 Kernels)
+
 ### Added
 
 - **Verifier Reward-Hacking Auditor & Tool-Call Latency/Cost SLA Router / Circuit Breaker** (`stateset_agents/training/reward_hacking_and_tool_sla.py`, `stateset_agents/training/frontier_rl.py`, `stateset_agents/cli_frontier.py`):
