@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.14.0] - 2026-12-02 — Context-Window Compaction Auditor, LoRA Spectral Plasticity / Forgetting Guard & Rust Core v0.15.0 (32 Kernels)
+
 ### Added
 
 - **Context-Window Compaction Auditor & LoRA Spectral Plasticity / Catastrophic-Forgetting Guard** (`stateset_agents/training/context_and_lora_plasticity.py`, `stateset_agents/training/frontier_rl.py`, `stateset_agents/cli_frontier.py`):

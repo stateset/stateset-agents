@@ -146,7 +146,7 @@ and retained evidence lives in the [proof ledger](docs/PROOFS.md).
   CoreWeave, and Nebius reports now carry the exact clean harness commit and
   framework version. Historical schema-v1 or unrelated fresh canaries cannot
   satisfy the A+ gate.
-- **Current Python release:** `stateset-agents==1.13.0`, published from the
+- **Current Python release:** `stateset-agents==1.14.0`, published from the
   annotated release tag with build attestation and an isolated wheel smoke test.
 - **Node client:** the typed, zero-runtime-dependency `@stateset/agents`
   package is tested and release-wired in [`npm/`](npm/). Its first registry
@@ -402,7 +402,11 @@ coverage, live hardware attempts, and successful inference by provider.
 
 ## What's new
 
-**v1.13.0 (latest release; publication triggered by tag):**
+**v1.14.0 (latest release; publication triggered by tag):**
+
+Adds zero-eager-torch long-horizon trajectory context-window compaction planning (plan_context_compaction: turn-level reward, novelty, and recency signal-density knapsack selection under hard token budgets, pinned system and recent turn protection, compression and retained signal ratios, and fail-closed CONTEXT_FITS/COMPACT_TURNS/OVERFLOW_DROP verdicts) plus LoRA spectral effective-rank plasticity and catastrophic-forgetting auditing (audit_lora_plasticity: Roy-Vetterli spectral effective rank, update-to-base Frobenius norm ratios, anchor-weighted forgetting drift, per-layer rank reallocation and LR scaling, and PLASTICITY_HEALTHY/RANK_SATURATED/FORGETTING_RISK verdicts). Ships Rust Core stateset_rl_core v0.15.0 with 32 Rayon-parallel native kernels (compute_context_compaction_plan at 11.72x and compute_lora_plasticity_audit at 36.50x, 51/51 Cargo tests), a 16-section tamper-evident benchmark-rl scorecard (Section 15 proving 61.7% token compaction with 91.4% signal retention and live PyTorch SVD forgetting-risk detection), Weight Studio Live Cockpit v1.14 REST/card parity, 68 Stdio / 61 HTTP annotated MCP tools, @stateset/agents@1.14.0 SDK parity, and 437/437 strict mypy coverage.
+
+**v1.13.0:**
 
 Adds zero-eager-torch PagedAttention KV-cache prefix-sharing rollout scheduling (schedule_kv_cache_rollouts: prefix-group VRAM sharing ratio, raw vs effective GiB utilization, max safe concurrency headroom, recommended batch scaling, and fail-closed KV_HEALTHY/THROTTLE_CONCURRENCY/EVICT_OR_PREEMPT admission gating) plus 2-hop dependency-weighted multi-agent credit attribution across tool-calling DAGs (attribute_multi_agent_credit: exact zero-sum Dr. GRPO team advantages, cost-adjusted efficiency, Gini and entropy diagnostics, free-rider and bottleneck detection, and BALANCED_TEAM/FREE_RIDER_WARN/BOTTLENECK_COLLAPSE verdicts). Ships Rust Core stateset_rl_core v0.14.0 reaching the 30 Rayon-parallel native kernel milestone (compute_kv_cache_prefix_schedule at 17.20x and compute_multi_agent_credit at 65.10x, 49/49 Cargo tests), a 15-section tamper-evident benchmark-rl scorecard (Section 14 proving 77.8% prefix-sharing KV savings rescuing 8 concurrent 8192-token rollouts inside 4 GiB and live credit-weighted PyTorch updates separating BALANCED_TEAM from BOTTLENECK_COLLAPSE), Weight Studio Live Cockpit v1.13 REST/card parity, 66 Stdio / 59 HTTP annotated MCP tools, @stateset/agents@1.13.0 SDK parity, and 436/436 strict mypy coverage.
 
@@ -1558,8 +1562,8 @@ asyncio.run(main())
 ### Core (lightweight, stub‑ready)
 
 ```bash
-pip install "stateset-agents==1.13.0" # current stable release
-pip install "stateset-agents @ git+https://github.com/stateset/stateset-agents.git@v1.13.0"
+pip install "stateset-agents==1.14.0" # current stable release
+pip install "stateset-agents @ git+https://github.com/stateset/stateset-agents.git@v1.14.0"
 ```
 
 That's enough for the [five-minute demo](#the-improvement-loop), the stub
@@ -2410,7 +2414,7 @@ For complex runs prefer the Python API and the examples folder.
 - [`docs/COOKBOOK.md`](docs/COOKBOOK.md) — copy-paste recipes for 8 common workflows (look up what you need).
 - [`notebooks/README.md`](notebooks/README.md) — a map of the **ten bundled Colab notebooks**: which to open when.
 - [`benchmark_results/whitepaper_v1/`](benchmark_results/whitepaper_v1/) — first-party result artifacts including the §11.7 canonical positive result.
-- [`CHANGELOG.md`](CHANGELOG.md) — what changed in each release (latest release `v1.13.0`).
+- [`CHANGELOG.md`](CHANGELOG.md) — what changed in each release (latest release `v1.14.0`).
 - [`docs/RELEASE_EVIDENCE.md`](docs/RELEASE_EVIDENCE.md) — exact test,
   provider, GPU, cleanup, and publication claims for the current release.
 
