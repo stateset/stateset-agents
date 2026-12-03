@@ -343,9 +343,18 @@ def test_weight_studio_rest_and_mcp_async_staleness_and_moe(tmp_path) -> None:
     from stateset_agents.cli import app as cli_app
 
     prev_width = _ru.MAX_WIDTH
+    prev_ft = _ru.FORCE_TERMINAL
     _ru.MAX_WIDTH = 200
+    _ru.FORCE_TERMINAL = False
     try:
-        runner = CliRunner(env={"COLUMNS": "200", "NO_COLOR": "1"})
+        runner = CliRunner(
+            env={
+                "TERM": "xterm-256color",
+                "COLUMNS": "200",
+                "NO_COLOR": "1",
+                "FORCE_COLOR": "0",
+            }
+        )
         r_help_rl = runner.invoke(cli_app, ["frontier-rl", "--help"])
         assert r_help_rl.exit_code == 0
         assert "--async-staleness-half-life" in r_help_rl.stdout
@@ -355,3 +364,4 @@ def test_weight_studio_rest_and_mcp_async_staleness_and_moe(tmp_path) -> None:
         assert "--async-moe-proof" in r_help_bench.stdout
     finally:
         _ru.MAX_WIDTH = prev_width
+        _ru.FORCE_TERMINAL = prev_ft

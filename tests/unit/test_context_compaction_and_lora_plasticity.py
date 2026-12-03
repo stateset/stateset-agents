@@ -392,9 +392,18 @@ def test_weight_studio_rest_mcp_and_cli_context_lora(tmp_path) -> None:
     from stateset_agents.cli import app as cli_app
 
     prev_width = _ru.MAX_WIDTH
+    prev_ft = _ru.FORCE_TERMINAL
     _ru.MAX_WIDTH = 200
+    _ru.FORCE_TERMINAL = False
     try:
-        cli = CliRunner()
+        cli = CliRunner(
+            env={
+                "TERM": "xterm-256color",
+                "COLUMNS": "200",
+                "NO_COLOR": "1",
+                "FORCE_COLOR": "0",
+            }
+        )
         h1 = cli.invoke(cli_app, ["frontier-rl", "--help"])
         assert h1.exit_code == 0
         assert "--context-budget-tokens" in h1.output
@@ -404,3 +413,4 @@ def test_weight_studio_rest_mcp_and_cli_context_lora(tmp_path) -> None:
         assert "--context-lora-proof" in h2.output
     finally:
         _ru.MAX_WIDTH = prev_width
+        _ru.FORCE_TERMINAL = prev_ft
