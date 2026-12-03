@@ -2429,6 +2429,176 @@ fn compute_multi_agent_credit<'py>(
     Ok(out)
 }
 
+/// Plan long-horizon context-window compaction by turn signal density under a hard token budget.
+#[pyfunction]
+#[pyo3(signature = (turn_tokens, turn_reward_signals=None, turn_novelty_scores=None, pinned_mask=None, context_budget_tokens=32768.0, recency_decay=0.85, pin_recent_turns=2, min_signal_retention=0.70))]
+#[allow(clippy::too_many_arguments)]
+fn compute_context_compaction_plan<'py>(
+    py: Python<'py>,
+    turn_tokens: PyReadonlyArray1<'py, f64>,
+    turn_reward_signals: Option<PyReadonlyArray1<'py, f64>>,
+    turn_novelty_scores: Option<PyReadonlyArray1<'py, f64>>,
+    pinned_mask: Option<Vec<bool>>,
+    context_budget_tokens: f64,
+    recency_decay: f64,
+    pin_recent_turns: usize,
+    min_signal_retention: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let to_vec_f = |arr: ndarray::ArrayView1<'_, f64>| -> Vec<f64> {
+        if let Some(sl) = arr.as_slice() {
+            sl.to_vec()
+        } else {
+            arr.iter().copied().collect()
+        }
+    };
+    let tok_vec = to_vec_f(turn_tokens.as_array());
+    let rew_vec = match turn_reward_signals {
+        Some(v) => to_vec_f(v.as_array()),
+        None => vec![],
+    };
+    let nov_vec = match turn_novelty_scores {
+        Some(v) => to_vec_f(v.as_array()),
+        None => vec![],
+    };
+    let pin_vec = pinned_mask.unwrap_or_default();
+
+    let res = py.detach(|| {
+        advantage::compute_context_compaction_plan_internal(
+            &tok_vec,
+            &rew_vec,
+            &nov_vec,
+            &pin_vec,
+            context_budget_tokens,
+            recency_decay,
+            pin_recent_turns,
+            min_signal_retention,
+        )
+    });
+
+    let out = PyDict::new(py);
+    out.set_item(
+        "importance_scores",
+        Array1::from(res.importance_scores).to_pyarray(py),
+    )?;
+    out.set_item(
+        "density_scores",
+        Array1::from(res.density_scores).to_pyarray(py),
+    )?;
+    out.set_item("keep_mask", res.keep_mask)?;
+    out.set_item("compacted_turn_indices", res.compacted_turn_indices)?;
+    out.set_item("raw_tokens", res.raw_tokens)?;
+    out.set_item("retained_tokens", res.retained_tokens)?;
+    out.set_item("compacted_tokens", res.compacted_tokens)?;
+    out.set_item("compression_ratio", res.compression_ratio)?;
+    out.set_item("retained_signal_ratio", res.retained_signal_ratio)?;
+    out.set_item("utilization_before", res.utilization_before)?;
+    out.set_item("utilization_after", res.utilization_after)?;
+    out.set_item("pinned_count", res.pinned_count)?;
+    out.set_item("compacted_count", res.compacted_count)?;
+    out.set_item("verdict", res.verdict)?;
+    out.set_item("num_turns", res.num_turns)?;
+    Ok(out)
+}
+
+/// Audit LoRA spectral effective-rank plasticity, update-to-base norm ratios,
+/// and anchor-weighted catastrophic-forgetting drift across layers.
+#[pyfunction]
+#[pyo3(signature = (singular_values, delta_norms=None, base_norms=None, anchor_sensitivities=None, nominal_ranks=None, rank_saturation_threshold=0.85, max_relative_update=0.15, max_forgetting_drift=0.20))]
+#[allow(clippy::too_many_arguments)]
+fn compute_lora_plasticity_audit<'py>(
+    py: Python<'py>,
+    singular_values: PyReadonlyArray2<'py, f64>,
+    delta_norms: Option<PyReadonlyArray1<'py, f64>>,
+    base_norms: Option<PyReadonlyArray1<'py, f64>>,
+    anchor_sensitivities: Option<PyReadonlyArray1<'py, f64>>,
+    nominal_ranks: Option<PyReadonlyArray1<'py, f64>>,
+    rank_saturation_threshold: f64,
+    max_relative_update: f64,
+    max_forgetting_drift: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let to_vec_f = |arr: ndarray::ArrayView1<'_, f64>| -> Vec<f64> {
+        if let Some(sl) = arr.as_slice() {
+            sl.to_vec()
+        } else {
+            arr.iter().copied().collect()
+        }
+    };
+    let sv_arr = singular_values.as_array();
+    let (num_layers, num_sv) = sv_arr.dim();
+    let sv_vec: Vec<f64> = if let Some(sl) = sv_arr.as_slice() {
+        sl.to_vec()
+    } else {
+        sv_arr.iter().copied().collect()
+    };
+    let dn_vec = match delta_norms {
+        Some(v) => to_vec_f(v.as_array()),
+        None => vec![],
+    };
+    let bn_vec = match base_norms {
+        Some(v) => to_vec_f(v.as_array()),
+        None => vec![],
+    };
+    let sens_vec = match anchor_sensitivities {
+        Some(v) => to_vec_f(v.as_array()),
+        None => vec![],
+    };
+    let nom_vec = match nominal_ranks {
+        Some(v) => to_vec_f(v.as_array()),
+        None => vec![],
+    };
+
+    let res = py.detach(|| {
+        advantage::compute_lora_plasticity_audit_internal(
+            &sv_vec,
+            &dn_vec,
+            &bn_vec,
+            &sens_vec,
+            &nom_vec,
+            num_layers,
+            num_sv,
+            rank_saturation_threshold,
+            max_relative_update,
+            max_forgetting_drift,
+        )
+    });
+
+    let out = PyDict::new(py);
+    out.set_item(
+        "effective_ranks",
+        Array1::from(res.effective_ranks).to_pyarray(py),
+    )?;
+    out.set_item(
+        "rank_utilizations",
+        Array1::from(res.rank_utilizations).to_pyarray(py),
+    )?;
+    out.set_item(
+        "relative_updates",
+        Array1::from(res.relative_updates).to_pyarray(py),
+    )?;
+    out.set_item(
+        "layer_forgetting_drifts",
+        Array1::from(res.layer_forgetting_drifts).to_pyarray(py),
+    )?;
+    out.set_item(
+        "recommended_ranks",
+        Array1::from(res.recommended_ranks).to_pyarray(py),
+    )?;
+    out.set_item("mean_effective_rank", res.mean_effective_rank)?;
+    out.set_item("mean_rank_utilization", res.mean_rank_utilization)?;
+    out.set_item("mean_relative_update", res.mean_relative_update)?;
+    out.set_item(
+        "max_relative_update_observed",
+        res.max_relative_update_observed,
+    )?;
+    out.set_item("forgetting_risk_score", res.forgetting_risk_score)?;
+    out.set_item("recommended_lr_scale", res.recommended_lr_scale)?;
+    out.set_item("saturated_layer_indices", res.saturated_layer_indices)?;
+    out.set_item("drifting_layer_indices", res.drifting_layer_indices)?;
+    out.set_item("verdict", res.verdict)?;
+    out.set_item("num_layers", res.num_layers)?;
+    Ok(out)
+}
+
 /// Python module definition
 #[pymodule]
 fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -2458,6 +2628,8 @@ fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_speculative_rollout_gate, m)?)?;
     m.add_function(wrap_pyfunction!(compute_kv_cache_prefix_schedule, m)?)?;
     m.add_function(wrap_pyfunction!(compute_multi_agent_credit, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_context_compaction_plan, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_lora_plasticity_audit, m)?)?;
     m.add_function(wrap_pyfunction!(compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(batch_compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(normalize_rewards, m)?)?;

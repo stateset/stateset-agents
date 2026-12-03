@@ -1711,6 +1711,7 @@ def studio_rl_benchmark(
     include_async_moe_proof: bool = True,
     include_reasoning_spec_proof: bool = True,
     include_kv_multi_agent_proof: bool = True,
+    include_context_lora_proof: bool = True,
 ) -> dict[str, Any]:
     """Run a controlled multi-algorithm RL benchmark scorecard (dr_cispo vs gspo vs dapo vs grpo)."""
     rt = None
@@ -1751,6 +1752,7 @@ def studio_rl_benchmark(
             include_async_moe_proof=bool(include_async_moe_proof),
             include_reasoning_spec_proof=bool(include_reasoning_spec_proof),
             include_kv_multi_agent_proof=bool(include_kv_multi_agent_proof),
+            include_context_lora_proof=bool(include_context_lora_proof),
         )
         scorecard = run_rl_benchmark(cfg)
         payload = scorecard.to_dict()
@@ -2626,6 +2628,102 @@ def studio_multi_agent_credit(
         return _studio_err(exc, rt)
 
 
+def studio_context_compaction(
+    turn_tokens: list[float],
+    turn_reward_signals: list[float] | None = None,
+    turn_novelty_scores: list[float] | None = None,
+    pinned_mask: list[bool] | None = None,
+    context_budget_tokens: float = 32768.0,
+    recency_decay: float = 0.85,
+    pin_recent_turns: int = 2,
+    min_signal_retention: float = 0.70,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Plan long-horizon trajectory context-window compaction via Rust v0.15.0."""
+    rt = None
+    try:
+        from stateset_agents.training.context_and_lora_plasticity import (
+            plan_context_compaction,
+        )
+
+        rt = _get_mcp_studio_runtime(workspace)
+        if not isinstance(turn_tokens, list) or not turn_tokens:
+            raise ValueError("turn_tokens must be a non-empty list")
+        return plan_context_compaction(
+            [float(x) for x in turn_tokens],
+            turn_reward_signals=(
+                [float(x) for x in turn_reward_signals]
+                if isinstance(turn_reward_signals, list)
+                else None
+            ),
+            turn_novelty_scores=(
+                [float(x) for x in turn_novelty_scores]
+                if isinstance(turn_novelty_scores, list)
+                else None
+            ),
+            pinned_mask=(
+                [bool(x) for x in pinned_mask]
+                if isinstance(pinned_mask, list)
+                else None
+            ),
+            context_budget_tokens=float(context_budget_tokens),
+            recency_decay=float(recency_decay),
+            pin_recent_turns=int(pin_recent_turns),
+            min_signal_retention=float(min_signal_retention),
+        ).to_dict()
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
+def studio_lora_plasticity(
+    singular_values: list[list[float]],
+    delta_norms: list[float] | None = None,
+    base_norms: list[float] | None = None,
+    anchor_sensitivities: list[float] | None = None,
+    nominal_ranks: list[float] | None = None,
+    rank_saturation_threshold: float = 0.85,
+    max_relative_update: float = 0.15,
+    max_forgetting_drift: float = 0.20,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Audit LoRA spectral plasticity & catastrophic-forgetting risk via Rust v0.15.0."""
+    rt = None
+    try:
+        from stateset_agents.training.context_and_lora_plasticity import (
+            audit_lora_plasticity,
+        )
+
+        rt = _get_mcp_studio_runtime(workspace)
+        if not isinstance(singular_values, list) or not singular_values:
+            raise ValueError("singular_values must be a non-empty 2D list")
+        return audit_lora_plasticity(
+            singular_values,
+            delta_norms=(
+                [float(x) for x in delta_norms]
+                if isinstance(delta_norms, list)
+                else None
+            ),
+            base_norms=(
+                [float(x) for x in base_norms] if isinstance(base_norms, list) else None
+            ),
+            anchor_sensitivities=(
+                [float(x) for x in anchor_sensitivities]
+                if isinstance(anchor_sensitivities, list)
+                else None
+            ),
+            nominal_ranks=(
+                [float(x) for x in nominal_ranks]
+                if isinstance(nominal_ranks, list)
+                else None
+            ),
+            rank_saturation_threshold=float(rank_saturation_threshold),
+            max_relative_update=float(max_relative_update),
+            max_forgetting_drift=float(max_forgetting_drift),
+        ).to_dict()
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
 # ---------------------------------------------------------------------------
 # Live MCP Resources (stateset://studio/*)
 # ---------------------------------------------------------------------------
@@ -2993,6 +3091,8 @@ def create_server(*, workspace: str | Path | None = None) -> Any:
     mcp.tool(annotations=ro)(studio_speculative_gate)
     mcp.tool(annotations=ro)(studio_kv_cache_schedule)
     mcp.tool(annotations=ro)(studio_multi_agent_credit)
+    mcp.tool(annotations=ro)(studio_context_compaction)
+    mcp.tool(annotations=ro)(studio_lora_plasticity)
 
     # Live MCP Resources (8)
     mcp.resource(

@@ -150,6 +150,29 @@ export interface RlBenchmarkRequest {
   include_async_moe_proof?: boolean;
   include_reasoning_spec_proof?: boolean;
   include_kv_multi_agent_proof?: boolean;
+  include_context_lora_proof?: boolean;
+}
+
+export interface ContextCompactionRequest {
+  turn_tokens: number[];
+  turn_reward_signals?: number[];
+  turn_novelty_scores?: number[];
+  pinned_mask?: boolean[];
+  context_budget_tokens?: number;
+  recency_decay?: number;
+  pin_recent_turns?: number;
+  min_signal_retention?: number;
+}
+
+export interface LoraPlasticityRequest {
+  singular_values: number[][];
+  delta_norms?: number[];
+  base_norms?: number[];
+  anchor_sensitivities?: number[];
+  nominal_ranks?: number[];
+  rank_saturation_threshold?: number;
+  max_relative_update?: number;
+  max_forgetting_drift?: number;
 }
 
 export interface KvCacheScheduleRequest {
@@ -530,6 +553,14 @@ export class WeightStudioClient {
   ): Promise<T>;
   attributeMultiAgentCredit<T = Record<string, unknown>>(
     body: MultiAgentCreditRequest,
+    options?: RequestOptions,
+  ): Promise<T>;
+  planContextCompaction<T = Record<string, unknown>>(
+    body: ContextCompactionRequest,
+    options?: RequestOptions,
+  ): Promise<T>;
+  auditLoraPlasticity<T = Record<string, unknown>>(
+    body: LoraPlasticityRequest,
     options?: RequestOptions,
   ): Promise<T>;
 }

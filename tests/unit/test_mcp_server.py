@@ -693,6 +693,8 @@ class TestLiveProtocolSession:
                     "studio_speculative_gate",
                     "studio_kv_cache_schedule",
                     "studio_multi_agent_credit",
+                    "studio_context_compaction",
+                    "studio_lora_plasticity",
                 }
                 assert set(tool_by_name) == expected_tools
                 assert len(tools_result.tools) == len(expected_tools)

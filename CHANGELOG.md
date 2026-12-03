@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Context-Window Compaction Auditor & LoRA Spectral Plasticity / Catastrophic-Forgetting Guard** (`stateset_agents/training/context_and_lora_plasticity.py`, `stateset_agents/training/frontier_rl.py`, `stateset_agents/cli_frontier.py`):
+  - Added zero-eager-`torch` `ContextCompactionConfig`, `ContextCompactionReport`, `plan_context_compaction` (turn-level reward/novelty/recency signal-density knapsack selection under hard token budgets, pinned system & recent turn protection, compression & retained signal ratios, and fail-closed `CONTEXT_FITS` / `COMPACT_TURNS` / `OVERFLOW_DROP` verdicts), and `LoRAPlasticityConfig`, `LoRAPlasticityReport`, `audit_lora_plasticity` (Roy-Vetterli spectral effective rank `exp(H(s^2 / sum s^2))`, update-to-base Frobenius norm ratios, anchor-weighted catastrophic forgetting drift, per-layer rank reallocation & LR scaling, and `PLASTICITY_HEALTHY` / `RANK_SATURATED` / `FORGETTING_RISK` verdicts).
+  - Wired per-round `context_compaction_verdict`, `context_compression_ratio`, `lora_plasticity_verdict`, and `lora_forgetting_risk` telemetry (with live PyTorch SVD on 2D trainable adapter weights) on `FrontierRLRoundSummary`, keyword-only `context_budget_tokens` and `lora_max_forgetting_drift` into `FrontierRLRunner.train_client_matters`, and `--context-budget-tokens`, `--lora-max-forgetting-drift`, and `--context-lora-proof` CLI flags.
+- **Rust Core `stateset_rl_core` v0.15.0 — 32 Rayon-Parallel Native Kernels** (`rust_core/`, `stateset_agents/core/rust_accelerator.py`):
+  - Added zero-copy `compute_context_compaction_plan` (**11.72x** vs. NumPy fallback, `0.00e+00` max abs error) and `compute_lora_plasticity_audit` (**36.50x** vs. NumPy fallback, `0.00e+00` max abs error) with bit-exact Python/NumPy fallbacks — **51/51** native Cargo tests passing and all **32** kernels benchmarked in `stateset-agents rl --rust-bench`.
+- **16-Section Tamper-Evident `benchmark-rl` Scorecard** (`stateset_agents/evaluation/rl_benchmark.py`, `stateset_agents/cli_frontier.py`, `benchmark_results/controlled_frontier_rl/v1_14_context_lora_scorecard/`):
+  - Added deterministic Section 15 (`ContextLoRAProofResult`, `--context-lora-proof`), shifting the 32-kernel Rust micro-benchmark to Section 16: Context-Window Compaction Auditor frees **61.7%** tokens (`[1, 2, 4]`, `COMPACT_TURNS`) while preserving **91.4%** trajectory signal vs. tight-budget `OVERFLOW_DROP`, while LoRA Spectral Plasticity separates `PLASTICITY_HEALTHY`, `RANK_SATURATED` (recommending rank `4 -> 8`), and live PyTorch SVD `FORGETTING_RISK` (drift `5.4046`, LR scale `0.10x`, Param Δ L2 `19.343708`).
+- **3D Weight Studio Live RL Cockpit v1.14, 68 Stdio / 61 HTTP MCP Tools & `@stateset/agents@1.14.0` Parity** (`stateset_agents/weight_studio/{router,mcp_bridge}.py`, `static/js/autopilot_panel.js`, `stateset_agents/mcp_server.py`, `npm/`):
+  - Added `POST /api/weight-studio/rl/context-compaction`, `POST /api/weight-studio/rl/lora-plasticity`, Live Cockpit v1.14 `CTX+LORA PASS` proof badge card, read-only `studio_context_compaction` and `studio_lora_plasticity` across HTTP MCP (**61** canonical tools) & Stdio MCP (**68** annotated tools), and typed `planContextCompaction` / `auditLoraPlasticity` methods plus `include_context_lora_proof` support in `@stateset/agents@1.14.0`.
+  - Ratcheted strict `mypy` allowlist coverage to **437/437** packaged Python modules (`ALLOWLIST_FLOOR = 437`).
+
 ## [1.13.0] - 2026-12-02 — PagedAttention KV-Cache Prefix-Sharing Scheduler, Multi-Agent Credit Attribution & Rust Core v0.14.0 (30 Kernels Milestone)
 
 ### Added

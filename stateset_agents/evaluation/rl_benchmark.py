@@ -75,6 +75,7 @@ class RLBenchmarkConfig:
     include_async_moe_proof: bool = True
     include_reasoning_spec_proof: bool = True
     include_kv_multi_agent_proof: bool = True
+    include_context_lora_proof: bool = True
 
     def __post_init__(self) -> None:
         if not self.objectives:
@@ -442,6 +443,29 @@ class KVMultiAgentProofResult:
 
 
 @dataclass
+class ContextLoRAProofResult:
+    """Section 15 proof: Context-Window Compaction Auditor & LoRA Plasticity / Forgetting Guard."""
+
+    context_compact_verdict: str
+    context_compression_ratio: float
+    context_retained_signal_ratio: float
+    context_compacted_turns: list[int]
+    context_overflow_verdict: str
+    lora_healthy_verdict: str
+    lora_saturated_verdict: str
+    lora_saturated_recommended_rank: float
+    lora_forgetting_verdict: str
+    lora_forgetting_risk_score: float
+    lora_recommended_lr_scale: float
+    lora_parameter_l2_delta: float
+    rust_accelerated: bool
+    proof_passed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class RLBenchmarkScorecard:
     """Tamper-evident multi-algorithm RL benchmark scorecard."""
 
@@ -470,6 +494,7 @@ class RLBenchmarkScorecard:
     async_moe_proof: AsyncMoEProofResult | None = None
     reasoning_spec_proof: ReasoningSpecProofResult | None = None
     kv_multi_agent_proof: KVMultiAgentProofResult | None = None
+    context_lora_proof: ContextLoRAProofResult | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -544,6 +569,11 @@ class RLBenchmarkScorecard:
             "kv_multi_agent_proof": (
                 self.kv_multi_agent_proof.to_dict()
                 if self.kv_multi_agent_proof is not None
+                else None
+            ),
+            "context_lora_proof": (
+                self.context_lora_proof.to_dict()
+                if self.context_lora_proof is not None
                 else None
             ),
             "rust_kernel_benchmark": self.rust_kernel_benchmark,
@@ -1052,6 +1082,52 @@ class RLBenchmarkScorecard:
                 ]
             )
 
+        if self.context_lora_proof is not None:
+            cl = self.context_lora_proof
+            sec_cl = (
+                3
+                + (1 if self.turn_credit_ablation is not None else 0)
+                + (1 if self.opd_distillation_proof is not None else 0)
+                + (1 if self.sdpo_branching_proof is not None else 0)
+                + (1 if self.dynamic_replay_proof is not None else 0)
+                + (1 if self.constrained_pareto_proof is not None else 0)
+                + (1 if self.risk_tts_proof is not None else 0)
+                + (1 if self.arena_promotion_proof is not None else 0)
+                + (1 if self.preference_ensemble_proof is not None else 0)
+                + (1 if self.prm_mismatch_proof is not None else 0)
+                + (1 if self.async_moe_proof is not None else 0)
+                + (1 if self.reasoning_spec_proof is not None else 0)
+                + (1 if self.kv_multi_agent_proof is not None else 0)
+            )
+            lines.extend(
+                [
+                    "",
+                    f"## {sec_cl}. Context-Window Compaction Auditor & LoRA Plasticity / Forgetting Guard Proof",
+                    "",
+                    "| Mechanism | Key Measurement | Baseline / Control | Compaction / Guard Action | Param Δ L2 | Proof |",
+                    "|---|---|---|---|---:|---|",
+                    (
+                        f"| Context-Window Compaction Auditor (Rust v0.15.0) | "
+                        f"Verdict=`{cl.context_compact_verdict}` · "
+                        f"Freed=`{cl.context_compression_ratio * 100.0:.1f}%` · "
+                        f"Signal retained=`{cl.context_retained_signal_ratio * 100.0:.1f}%` | "
+                        f"Tight budget=`{cl.context_overflow_verdict}` | "
+                        f"Compacted turns=`{cl.context_compacted_turns}` | "
+                        f"`—` | "
+                        f"{'PASS' if cl.proof_passed else 'FAIL'} |"
+                    ),
+                    (
+                        f"| LoRA Spectral Plasticity & Forgetting Guard (Rust v0.15.0) | "
+                        f"Healthy=`{cl.lora_healthy_verdict}` · "
+                        f"Saturated=`{cl.lora_saturated_verdict}` (rec r=`{cl.lora_saturated_recommended_rank:.0f}`) | "
+                        f"Live SVD drift=`{cl.lora_forgetting_risk_score:.3f}` | "
+                        f"**`{cl.lora_forgetting_verdict}`** (LR scale=`{cl.lora_recommended_lr_scale:.2f}x`) | "
+                        f"`{cl.lora_parameter_l2_delta:.6f}` | "
+                        f"{'PASS' if cl.proof_passed else 'FAIL'} |"
+                    ),
+                ]
+            )
+
         if self.rust_kernel_benchmark is not None:
             rb = self.rust_kernel_benchmark
             mode = (
@@ -1073,6 +1149,7 @@ class RLBenchmarkScorecard:
                 + (1 if self.async_moe_proof is not None else 0)
                 + (1 if self.reasoning_spec_proof is not None else 0)
                 + (1 if self.kv_multi_agent_proof is not None else 0)
+                + (1 if self.context_lora_proof is not None else 0)
             )
             lines.extend(
                 [
@@ -3421,7 +3498,152 @@ def run_rl_benchmark(
                 ),
             )
 
-        # 15. Optional native Rust vs NumPy kernel benchmark
+        # 15. Optional Context-Window Compaction & LoRA Plasticity / Forgetting Guard proof
+        context_lora_res: ContextLoRAProofResult | None = None
+        if cfg.include_context_lora_proof:
+            from stateset_agents.training.context_and_lora_plasticity import (
+                audit_lora_plasticity,
+                plan_context_compaction,
+            )
+
+            ctx_tokens = [600.0, 1400.0, 1300.0, 500.0, 1000.0, 400.0, 400.0, 400.0]
+            ctx_rewards = [0.2, 0.0, 0.0, 1.0, 0.0, 0.95, 0.5, 0.8]
+            ctx_novelty = [0.5, 0.05, 0.05, 0.95, 0.05, 0.90, 0.6, 0.8]
+            ctx_compact = plan_context_compaction(
+                ctx_tokens,
+                turn_reward_signals=ctx_rewards,
+                turn_novelty_scores=ctx_novelty,
+                context_budget_tokens=2500.0,
+                recency_decay=0.85,
+                pin_recent_turns=2,
+                min_signal_retention=0.70,
+            )
+            ctx_overflow = plan_context_compaction(
+                ctx_tokens,
+                turn_reward_signals=ctx_rewards,
+                turn_novelty_scores=ctx_novelty,
+                context_budget_tokens=1000.0,
+                recency_decay=0.85,
+                pin_recent_turns=2,
+                min_signal_retention=0.70,
+            )
+
+            lora_healthy = audit_lora_plasticity(
+                [
+                    [1.0, 0.45, 0.10, 0.05],
+                    [0.95, 0.40, 0.12, 0.04],
+                    [1.05, 0.50, 0.08, 0.03],
+                    [0.90, 0.42, 0.11, 0.05],
+                ],
+                base_norms=[28.0, 28.0, 28.0, 28.0],
+                anchor_sensitivities=[1.0, 1.0, 1.0, 1.0],
+                nominal_ranks=[4.0, 4.0, 4.0, 4.0],
+            )
+            lora_saturated = audit_lora_plasticity(
+                [[1.0, 1.0, 1.0, 1.0] for _ in range(4)],
+                base_norms=[40.0, 40.0, 40.0, 40.0],
+                anchor_sensitivities=[1.0, 1.0, 1.0, 1.0],
+                nominal_ranks=[4.0, 4.0, 4.0, 4.0],
+            )
+
+            # Live aggressive PyTorch RL update -> real SVD extraction -> FORGETTING_RISK guard
+            lora_model = _BenchmarkLM()
+            lora_model.load_state_dict(base_state)
+            lora_opt = torch.optim.AdamW(lora_model.parameters(), lr=0.25)
+            lora_seqs = torch.tensor(
+                [
+                    [1, 3, 7, 11, 15, 19],
+                    [1, 4, 8, 12, 16, 20],
+                ],
+                dtype=torch.long,
+            )
+            for _ in range(3):
+                lora_opt.zero_grad()
+                l_logits = lora_model(lora_seqs).logits[:, :-1, :].to(torch.float32)
+                l_lsm = F.log_softmax(l_logits, dim=-1)
+                l_lp = l_lsm.gather(-1, lora_seqs[:, 1:].unsqueeze(-1)).squeeze(-1)
+                l_loss = -l_lp.mean()
+                l_loss.backward()
+                lora_opt.step()
+
+            live_svs: list[list[float]] = []
+            live_dn: list[float] = []
+            live_bn: list[float] = []
+            lora_dsq = 0.0
+            with torch.no_grad():
+                for name, p in lora_model.named_parameters():
+                    diff = (p.detach() - base_state[name]).to(torch.float64)
+                    lora_dsq += float(torch.sum(diff * diff).item())
+                    if p.ndim == 2:
+                        sv_t = torch.linalg.svdvals(diff.to(torch.float32))
+                        sv_pad = [float(x) for x in sv_t[:8].cpu().tolist()]
+                        if len(sv_pad) < 8:
+                            sv_pad.extend([0.0] * (8 - len(sv_pad)))
+                        live_svs.append(sv_pad)
+                        live_dn.append(float(torch.linalg.norm(diff).item()))
+                        live_bn.append(
+                            max(
+                                float(
+                                    torch.linalg.norm(
+                                        base_state[name].to(torch.float64)
+                                    ).item()
+                                ),
+                                1e-6,
+                            )
+                        )
+            lora_delta = round(math.sqrt(lora_dsq), 6)
+            lora_forgetting = audit_lora_plasticity(
+                live_svs,
+                delta_norms=live_dn,
+                base_norms=live_bn,
+                anchor_sensitivities=[2.0] * len(live_svs),
+                nominal_ranks=[8.0] * len(live_svs),
+                max_relative_update=0.05,
+                max_forgetting_drift=0.08,
+            )
+
+            context_lora_res = ContextLoRAProofResult(
+                context_compact_verdict=ctx_compact.verdict,
+                context_compression_ratio=round(ctx_compact.compression_ratio, 4),
+                context_retained_signal_ratio=round(
+                    ctx_compact.retained_signal_ratio, 4
+                ),
+                context_compacted_turns=list(ctx_compact.compacted_turn_indices),
+                context_overflow_verdict=ctx_overflow.verdict,
+                lora_healthy_verdict=lora_healthy.verdict,
+                lora_saturated_verdict=lora_saturated.verdict,
+                lora_saturated_recommended_rank=round(
+                    lora_saturated.recommended_ranks[0], 2
+                ),
+                lora_forgetting_verdict=lora_forgetting.verdict,
+                lora_forgetting_risk_score=round(
+                    lora_forgetting.forgetting_risk_score, 4
+                ),
+                lora_recommended_lr_scale=round(
+                    lora_forgetting.recommended_lr_scale, 4
+                ),
+                lora_parameter_l2_delta=lora_delta,
+                rust_accelerated=bool(
+                    ctx_compact.rust_accelerated and lora_healthy.rust_accelerated
+                ),
+                proof_passed=(
+                    ctx_compact.verdict == "COMPACT_TURNS"
+                    and ctx_compact.compression_ratio > 0.50
+                    and ctx_compact.retained_signal_ratio >= 0.70
+                    and ctx_compact.keep_mask[0]
+                    and ctx_compact.keep_mask[3]
+                    and ctx_compact.keep_mask[5]
+                    and ctx_overflow.verdict == "OVERFLOW_DROP"
+                    and lora_healthy.verdict == "PLASTICITY_HEALTHY"
+                    and lora_saturated.verdict == "RANK_SATURATED"
+                    and lora_saturated.recommended_ranks[0] >= 8.0
+                    and lora_forgetting.verdict == "FORGETTING_RISK"
+                    and lora_forgetting.recommended_lr_scale < 0.75
+                    and lora_delta > 0.0
+                ),
+            )
+
+        # 16. Optional native Rust vs NumPy kernel benchmark
         rust_bench = (
             rust_accelerator.benchmark_rust_kernels(repeats=cfg.rust_bench_repeats)
             if cfg.include_rust_kernel_bench
@@ -3462,6 +3684,7 @@ def run_rl_benchmark(
             async_moe_proof=async_moe_res,
             reasoning_spec_proof=reasoning_spec_res,
             kv_multi_agent_proof=kv_multi_res,
+            context_lora_proof=context_lora_res,
         )
 
         if out_path is not None:
@@ -3495,6 +3718,7 @@ __all__ = [
     "AsyncMoEProofResult",
     "ReasoningSpecProofResult",
     "KVMultiAgentProofResult",
+    "ContextLoRAProofResult",
     "RLBenchmarkScorecard",
     "run_rl_benchmark",
 ]

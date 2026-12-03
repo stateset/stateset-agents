@@ -543,6 +543,10 @@ class FrontierRLRoundSummary:
     kv_cache_verdict: str = "KV_HEALTHY"
     kv_cache_utilization: float = 0.0
     kv_prefix_sharing_ratio: float = 0.0
+    context_compaction_verdict: str = "CONTEXT_FITS"
+    context_compression_ratio: float = 0.0
+    lora_plasticity_verdict: str = "PLASTICITY_HEALTHY"
+    lora_forgetting_risk: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1796,6 +1800,8 @@ class FrontierRLRunner:
         reasoning_efficiency_weight: float = 0.15,
         kv_cache_budget_gb: float | None = None,
         kv_bytes_per_token: float = 131072.0,
+        context_budget_tokens: float | None = None,
+        lora_max_forgetting_drift: float | None = None,
     ) -> FrontierRLResult:
         """Execute multi-round rank-64 RL over StateSet Client Matter Sandboxes."""
         if rounds < 1:
@@ -1911,6 +1917,14 @@ class FrontierRLRunner:
         optimizer = torch.optim.AdamW(
             trainable_params, lr=float(self.config.learning_rate)
         )
+        initial_2d_snapshots: list[tuple[Any, Any]] = []
+        if (
+            lora_max_forgetting_drift is not None
+            and float(lora_max_forgetting_drift) > 0.0
+        ):
+            for p in trainable_params:
+                if p.ndim == 2 and len(initial_2d_snapshots) < 16:
+                    initial_2d_snapshots.append((p, p.detach().float().clone()))
 
         round_summaries: list[FrontierRLRoundSummary] = []
         vllm_sync_history: list[dict[str, Any]] = []
@@ -2103,6 +2117,13 @@ class FrontierRLRunner:
                 "EVICT_OR_PREEMPT": 2,
             }
             worst_kv_verdict = "KV_HEALTHY"
+            round_ctx_compressions: list[float] = []
+            ctx_severity = {
+                "CONTEXT_FITS": 0,
+                "COMPACT_TURNS": 1,
+                "OVERFLOW_DROP": 2,
+            }
+            worst_ctx_verdict = "CONTEXT_FITS"
             entropy_severity = {
                 "HEALTHY": 0,
                 "CLIP_SATURATED": 1,
@@ -2357,6 +2378,26 @@ class FrontierRLRunner:
                         worst_kv_verdict, 0
                     ):
                         worst_kv_verdict = kv_rep.verdict
+
+                if (
+                    context_budget_tokens is not None
+                    and float(context_budget_tokens) > 0.0
+                ):
+                    from stateset_agents.training.context_and_lora_plasticity import (
+                        plan_context_compaction,
+                    )
+
+                    turn_tok_counts = [float(len(s.input_ids)) for s in group_samples]
+                    ctx_rep = plan_context_compaction(
+                        turn_tok_counts,
+                        turn_reward_signals=group_rewards,
+                        context_budget_tokens=float(context_budget_tokens),
+                    )
+                    round_ctx_compressions.append(float(ctx_rep.compression_ratio))
+                    if ctx_severity.get(ctx_rep.verdict, 0) > ctx_severity.get(
+                        worst_ctx_verdict, 0
+                    ):
+                        worst_ctx_verdict = ctx_rep.verdict
 
                 (
                     advantages,
@@ -2655,6 +2696,40 @@ class FrontierRLRunner:
                     round_rewards, promotion_baseline_scores
                 )
                 round_promo_verdict = str(promo_res["verdict"])
+
+            round_lora_verdict = "PLASTICITY_HEALTHY"
+            round_lora_forgetting_risk = 0.0
+            if (
+                lora_max_forgetting_drift is not None
+                and float(lora_max_forgetting_drift) > 0.0
+                and initial_2d_snapshots
+            ):
+                from stateset_agents.training.context_and_lora_plasticity import (
+                    audit_lora_plasticity,
+                )
+
+                sv_rows: list[list[float]] = []
+                dn_vals: list[float] = []
+                bn_vals: list[float] = []
+                max_sv_cols = 8
+                for param_ref, init_w in initial_2d_snapshots:
+                    delta_w = param_ref.detach().float() - init_w
+                    sv = torch.linalg.svdvals(delta_w).detach().cpu().tolist()
+                    sv_padded = [float(x) for x in sv[:max_sv_cols]]
+                    if len(sv_padded) < max_sv_cols:
+                        sv_padded.extend([0.0] * (max_sv_cols - len(sv_padded)))
+                    sv_rows.append(sv_padded)
+                    dn_vals.append(float(torch.linalg.norm(delta_w).item()))
+                    bn_vals.append(max(float(torch.linalg.norm(init_w).item()), 1e-6))
+                lora_rep = audit_lora_plasticity(
+                    sv_rows,
+                    delta_norms=dn_vals,
+                    base_norms=bn_vals,
+                    nominal_ranks=[float(max_sv_cols)] * len(sv_rows),
+                    max_forgetting_drift=float(lora_max_forgetting_drift),
+                )
+                round_lora_verdict = lora_rep.verdict
+                round_lora_forgetting_risk = float(lora_rep.forgetting_risk_score)
             round_ckpt_path: str | None = None
             synced_adapter_name: str | None = None
             summary = FrontierRLRoundSummary(
@@ -2800,6 +2875,14 @@ class FrontierRLRunner:
                     if round_kv_sharing
                     else 0.0
                 ),
+                context_compaction_verdict=worst_ctx_verdict,
+                context_compression_ratio=(
+                    round(sum(round_ctx_compressions) / len(round_ctx_compressions), 6)
+                    if round_ctx_compressions
+                    else 0.0
+                ),
+                lora_plasticity_verdict=round_lora_verdict,
+                lora_forgetting_risk=round(round_lora_forgetting_risk, 6),
             )
             round_summaries.append(summary)
 

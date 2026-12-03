@@ -379,8 +379,21 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
     team_reward: 1.0,
     team_weight: 0.6,
   });
+  await client.studio.planContextCompaction({
+    turn_tokens: [600, 1400, 1300, 500, 400, 400],
+    turn_reward_signals: [0.2, 0.0, 0.0, 1.0, 0.5, 0.8],
+    context_budget_tokens: 2500,
+  });
+  await client.studio.auditLoraPlasticity({
+    singular_values: [
+      [1.0, 0.45, 0.1, 0.05],
+      [0.95, 0.4, 0.12, 0.04],
+    ],
+    base_norms: [28.0, 28.0],
+    max_forgetting_drift: 0.2,
+  });
 
-  assert.equal(calls.length, 36);
+  assert.equal(calls.length, 38);
   assert.equal(
     calls[0].url,
     "http://127.0.0.1:8765/api/weight-studio/rl/telemetry?limit=25&run_name=gspo-1",
@@ -478,4 +491,10 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
   assert.equal(calls[35].url, "http://127.0.0.1:8765/api/weight-studio/rl/multi-agent-credit");
   assert.equal(calls[35].method, "POST");
   assert.equal(calls[35].body.team_weight, 0.6);
+  assert.equal(calls[36].url, "http://127.0.0.1:8765/api/weight-studio/rl/context-compaction");
+  assert.equal(calls[36].method, "POST");
+  assert.equal(calls[36].body.context_budget_tokens, 2500);
+  assert.equal(calls[37].url, "http://127.0.0.1:8765/api/weight-studio/rl/lora-plasticity");
+  assert.equal(calls[37].method, "POST");
+  assert.equal(calls[37].body.max_forgetting_drift, 0.2);
 });

@@ -121,9 +121,9 @@ Convert real production OpenAI-chat or normalized agent logs into deterministic 
   - Stdio & Streamable HTTP MCP: `studio_compile_sandbox`
   - TypeScript SDK (`@stateset/agents`): `await client.studio.compileSandbox({ traces, output_subdir })`
 
-## 7. Native Rust Accelerator (`stateset_rl_core` v0.14.0 — 30-Kernel Milestone)
+## 7. Native Rust Accelerator (`stateset_rl_core` v0.15.0 — 32 Rayon-Parallel Kernels)
 
-Build or install the optional `abi3-py310` PyO3 extension (`pip install "stateset-agents[rust]"` or `cd rust_core && maturin build --release`) for Rayon-parallel execution of all 30 kernels:
+Build or install the optional `abi3-py310` PyO3 extension (`pip install "stateset-agents[rust]"` or `cd rust_core && maturin build --release`) for Rayon-parallel execution of all 32 kernels:
 
 - `compute_dr_grpo_advantages` (unscaled group-mean centering)
 - `compute_cispo_surrogate` and `compute_dr_cispo_batch_loss` (detached upper-capped IS weights + constant-length normalization)
@@ -142,5 +142,6 @@ Build or install the optional `abi3-py310` PyO3 extension (`pip install "statese
 - `compute_async_staleness_weights` (23.7x zero-copy exponential policy-lag + sequence-KL staleness decay, hard lag gating, Kish ESS & `FRESH`/`STALE_WARN`/`SYNC_REQUIRED` sync verdicts) and `compute_moe_router_health` (44.4x Switch-Transformer/DeepSeek MoE load-balancing auxiliary loss `E * sum_e f_e * P_e`, normalized load entropy, exact Gini inequality, dead-expert detection & `BALANCED`/`IMBALANCED_WARN`/`EXPERT_COLLAPSE` guard)
 - `compute_reasoning_budget_efficiency` (18.1x zero-copy thinking-token utilization, overthinking waste, efficiency-calibrated reward shaping preserving `length_penalty == 0.0` on outcome rubrics, and adaptive next-round budget sizing -> `BUDGET_OPTIMAL`/`BUDGET_WARN`/`UNDER_BUDGETED`/`OVERTHINKING_COLLAPSE`) and `compute_speculative_rollout_gate` (67.9x draft-verify token acceptance rate, realized wall-clock speedup, draft-target KL drift, adaptive draft horizon `K`, and fail-closed `SPEC_FAST`/`SPEC_DEGRADED`/`DISABLE_DRAFT` routing gate)
 - `compute_kv_cache_prefix_schedule` (17.2x PagedAttention shared-prefix VRAM savings, memory utilization, max safe concurrency & `KV_HEALTHY`/`THROTTLE_CONCURRENCY`/`EVICT_OR_PREEMPT` scheduling gate) and `compute_multi_agent_credit` (65.1x 2-hop tool-dependency multi-agent credit attribution, zero-sum Dr. GRPO team advantages, Gini/entropy inequality, free-rider & bottleneck detection -> `BALANCED_TEAM`/`FREE_RIDER_WARN`/`BOTTLENECK_COLLAPSE`)
+- `compute_context_compaction_plan` (11.7x turn-level signal-density knapsack compaction under hard token budgets, pinned system/recent turn preservation, compression & retained signal ratios -> `CONTEXT_FITS`/`COMPACT_TURNS`/`OVERFLOW_DROP`) and `compute_lora_plasticity_audit` (36.5x Roy-Vetterli spectral effective-rank utilization, update-to-base norm ratios, anchor-weighted catastrophic forgetting drift, per-layer rank reallocation & LR scaling -> `PLASTICITY_HEALTHY`/`RANK_SATURATED`/`FORGETTING_RISK`)
 
 All functions automatically fall back to bit-exact NumPy/Python implementations when the Rust wheel is not installed.

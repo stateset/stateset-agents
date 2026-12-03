@@ -136,7 +136,7 @@ def test_moe_router_health_balanced_vs_collapsed_and_rust_parity() -> None:
     assert rep_bad.dead_expert_indices == [1, 2, 3]
 
     bench = rust_accelerator.benchmark_rust_kernels(repeats=1)
-    assert len(bench["kernels"]) == 30
+    assert len(bench["kernels"]) == 32
     assert "compute_async_staleness_weights" in bench["kernels"]
     assert "compute_moe_router_health" in bench["kernels"]
     assert bench["kernels"]["compute_async_staleness_weights"]["max_abs_err"] <= 1e-9
@@ -268,7 +268,7 @@ def test_weight_studio_rest_and_mcp_async_staleness_and_moe(tmp_path) -> None:
     )
     from stateset_agents.weight_studio.router import create_studio_app
 
-    assert len(STUDIO_MCP_TOOLS) == 59
+    assert len(STUDIO_MCP_TOOLS) == 61
     assert is_tool_read_only("studio_async_staleness") is True
     assert is_tool_read_only("studio_moe_router_health") is True
 

@@ -630,6 +630,7 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
             "include_async_moe_proof": {"type": "boolean", "default": True},
             "include_reasoning_spec_proof": {"type": "boolean", "default": True},
             "include_kv_multi_agent_proof": {"type": "boolean", "default": True},
+            "include_context_lora_proof": {"type": "boolean", "default": True},
         },
         [],
         read_only=True,
@@ -1009,6 +1010,38 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
             "free_rider_threshold": {"type": "number", "default": 0.05},
         },
         ["agent_local_rewards"],
+        read_only=True,
+    ),
+    _tool_spec(
+        "studio_context_compaction",
+        "Plan long-horizon multi-turn trajectory context-window compaction by turn signal density under a hard token budget, returning keep masks, compression ratio, retained signal ratio, and CONTEXT_FITS/COMPACT_TURNS/OVERFLOW_DROP verdict via Rust v0.15.0.",
+        {
+            "turn_tokens": {"type": "array", "items": {"type": "number"}},
+            "turn_reward_signals": {"type": "array", "items": {"type": "number"}},
+            "turn_novelty_scores": {"type": "array", "items": {"type": "number"}},
+            "pinned_mask": {"type": "array", "items": {"type": "boolean"}},
+            "context_budget_tokens": {"type": "number", "default": 32768.0},
+            "recency_decay": {"type": "number", "default": 0.85},
+            "pin_recent_turns": {"type": "integer", "default": 2},
+            "min_signal_retention": {"type": "number", "default": 0.70},
+        },
+        ["turn_tokens"],
+        read_only=True,
+    ),
+    _tool_spec(
+        "studio_lora_plasticity",
+        "Audit LoRA spectral effective-rank utilization, update-to-base norm ratios, anchor-weighted catastrophic forgetting drift, per-layer rank reallocation, and PLASTICITY_HEALTHY/RANK_SATURATED/FORGETTING_RISK verdict via Rust v0.15.0.",
+        {
+            "singular_values": {"type": "array"},
+            "delta_norms": {"type": "array", "items": {"type": "number"}},
+            "base_norms": {"type": "array", "items": {"type": "number"}},
+            "anchor_sensitivities": {"type": "array", "items": {"type": "number"}},
+            "nominal_ranks": {"type": "array", "items": {"type": "number"}},
+            "rank_saturation_threshold": {"type": "number", "default": 0.85},
+            "max_relative_update": {"type": "number", "default": 0.15},
+            "max_forgetting_drift": {"type": "number", "default": 0.20},
+        },
+        ["singular_values"],
         read_only=True,
     ),
 ]
@@ -2157,6 +2190,9 @@ def _dispatch_studio_tool(
             include_kv_multi_agent_proof=bool(
                 args.get("include_kv_multi_agent_proof", True)
             ),
+            include_context_lora_proof=bool(
+                args.get("include_context_lora_proof", True)
+            ),
         )
         scorecard = run_rl_benchmark(bench_cfg)
         payload = scorecard.to_dict()
@@ -2909,6 +2945,73 @@ def _dispatch_studio_tool(
             False,
             "forward",
             f"Multi-Agent Credit ({ma_payload['num_agents']} agents): {ma_payload['verdict']} (gini={ma_payload['credit_gini']:.3f})",
+        )
+
+    if name == "studio_context_compaction":
+        from ..training.context_and_lora_plasticity import plan_context_compaction
+
+        toks_in = args.get("turn_tokens")
+        if not isinstance(toks_in, list) or not toks_in:
+            raise ValueError("turn_tokens must be a non-empty list")
+        rew_in = args.get("turn_reward_signals")
+        nov_in = args.get("turn_novelty_scores")
+        pin_in = args.get("pinned_mask")
+        ctx_out = plan_context_compaction(
+            [float(x) for x in toks_in],
+            turn_reward_signals=(
+                [float(x) for x in rew_in] if isinstance(rew_in, list) else None
+            ),
+            turn_novelty_scores=(
+                [float(x) for x in nov_in] if isinstance(nov_in, list) else None
+            ),
+            pinned_mask=(
+                [bool(x) for x in pin_in] if isinstance(pin_in, list) else None
+            ),
+            context_budget_tokens=float(args.get("context_budget_tokens", 32768.0)),
+            recency_decay=float(args.get("recency_decay", 0.85)),
+            pin_recent_turns=int(args.get("pin_recent_turns", 2)),
+            min_signal_retention=float(args.get("min_signal_retention", 0.70)),
+        )
+        ctx_payload = ctx_out.to_dict()
+        return (
+            ctx_payload,
+            False,
+            "forward",
+            f"Context Compaction ({ctx_payload['num_turns']} turns): {ctx_payload['verdict']} (freed={ctx_payload['compression_ratio'] * 100.0:.1f}%)",
+        )
+
+    if name == "studio_lora_plasticity":
+        from ..training.context_and_lora_plasticity import audit_lora_plasticity
+
+        sv_in = args.get("singular_values")
+        if not isinstance(sv_in, list) or not sv_in:
+            raise ValueError("singular_values must be a non-empty 2D list")
+        dn_in = args.get("delta_norms")
+        bn_in = args.get("base_norms")
+        sens_in = args.get("anchor_sensitivities")
+        nom_in = args.get("nominal_ranks")
+        lora_out = audit_lora_plasticity(
+            sv_in,
+            delta_norms=[float(x) for x in dn_in] if isinstance(dn_in, list) else None,
+            base_norms=[float(x) for x in bn_in] if isinstance(bn_in, list) else None,
+            anchor_sensitivities=(
+                [float(x) for x in sens_in] if isinstance(sens_in, list) else None
+            ),
+            nominal_ranks=(
+                [float(x) for x in nom_in] if isinstance(nom_in, list) else None
+            ),
+            rank_saturation_threshold=float(
+                args.get("rank_saturation_threshold", 0.85)
+            ),
+            max_relative_update=float(args.get("max_relative_update", 0.15)),
+            max_forgetting_drift=float(args.get("max_forgetting_drift", 0.20)),
+        )
+        lora_payload = lora_out.to_dict()
+        return (
+            lora_payload,
+            False,
+            "forward",
+            f"LoRA Plasticity ({lora_payload['num_layers']} layers): {lora_payload['verdict']} (drift={lora_payload['forgetting_risk_score']:.3f})",
         )
 
     raise KeyError(f"Unknown MCP tool: {name}")

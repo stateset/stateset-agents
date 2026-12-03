@@ -1690,6 +1690,9 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
                 include_kv_multi_agent_proof=bool(
                     body.get("include_kv_multi_agent_proof", True)
                 ),
+                include_context_lora_proof=bool(
+                    body.get("include_context_lora_proof", True)
+                ),
             )
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2967,6 +2970,127 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
             summary=(
                 f"Multi-Agent Credit ({payload['num_agents']} agents): {payload['verdict']} · "
                 f"gini={payload['credit_gini']:.3f} · free_riders={payload['free_rider_indices']}"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
+    @api.post("/rl/context-compaction")
+    async def post_rl_context_compaction(request: Request) -> dict[str, Any]:
+        from ..training.context_and_lora_plasticity import plan_context_compaction
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        turn_toks = body.get("turn_tokens")
+        if not isinstance(turn_toks, list) or not turn_toks:
+            raise HTTPException(
+                status_code=400,
+                detail="turn_tokens must be a non-empty list.",
+            )
+        raw_rew = body.get("turn_reward_signals")
+        raw_nov = body.get("turn_novelty_scores")
+        raw_pin = body.get("pinned_mask")
+        try:
+            res = plan_context_compaction(
+                [float(x) for x in turn_toks],
+                turn_reward_signals=(
+                    [float(x) for x in raw_rew] if isinstance(raw_rew, list) else None
+                ),
+                turn_novelty_scores=(
+                    [float(x) for x in raw_nov] if isinstance(raw_nov, list) else None
+                ),
+                pinned_mask=(
+                    [bool(x) for x in raw_pin] if isinstance(raw_pin, list) else None
+                ),
+                context_budget_tokens=float(body.get("context_budget_tokens", 32768.0)),
+                recency_decay=float(body.get("recency_decay", 0.85)),
+                pin_recent_turns=int(body.get("pin_recent_turns", 2)),
+                min_signal_retention=float(body.get("min_signal_retention", 0.70)),
+            )
+            payload = res.to_dict()
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt = _rt()
+        rt.events.publish(
+            "rl_context_compaction",
+            source="studio_api",
+            tool="studio_context_compaction",
+            summary=(
+                f"Context Compaction ({payload['num_turns']} turns): {payload['verdict']} · "
+                f"freed={payload['compression_ratio'] * 100.0:.1f}% · "
+                f"signal={payload['retained_signal_ratio'] * 100.0:.1f}%"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
+    @api.post("/rl/lora-plasticity")
+    async def post_rl_lora_plasticity(request: Request) -> dict[str, Any]:
+        from ..training.context_and_lora_plasticity import audit_lora_plasticity
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        svs = body.get("singular_values")
+        if not isinstance(svs, list) or not svs:
+            raise HTTPException(
+                status_code=400,
+                detail="singular_values must be a non-empty 2D list.",
+            )
+        raw_dn = body.get("delta_norms")
+        raw_bn = body.get("base_norms")
+        raw_sens = body.get("anchor_sensitivities")
+        raw_nom = body.get("nominal_ranks")
+        try:
+            res = audit_lora_plasticity(
+                svs,
+                delta_norms=(
+                    [float(x) for x in raw_dn] if isinstance(raw_dn, list) else None
+                ),
+                base_norms=(
+                    [float(x) for x in raw_bn] if isinstance(raw_bn, list) else None
+                ),
+                anchor_sensitivities=(
+                    [float(x) for x in raw_sens] if isinstance(raw_sens, list) else None
+                ),
+                nominal_ranks=(
+                    [float(x) for x in raw_nom] if isinstance(raw_nom, list) else None
+                ),
+                rank_saturation_threshold=float(
+                    body.get("rank_saturation_threshold", 0.85)
+                ),
+                max_relative_update=float(body.get("max_relative_update", 0.15)),
+                max_forgetting_drift=float(body.get("max_forgetting_drift", 0.20)),
+            )
+            payload = res.to_dict()
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt = _rt()
+        rt.events.publish(
+            "rl_lora_plasticity",
+            source="studio_api",
+            tool="studio_lora_plasticity",
+            summary=(
+                f"LoRA Plasticity ({payload['num_layers']} layers): {payload['verdict']} · "
+                f"drift={payload['forgetting_risk_score']:.3f} · "
+                f"lr_scale={payload['recommended_lr_scale']:.2f}x"
             ),
             mutated=False,
             pulse="forward",

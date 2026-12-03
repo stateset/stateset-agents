@@ -4668,6 +4668,459 @@ def compute_multi_agent_credit(
     }
 
 
+def compute_context_compaction_plan(
+    turn_tokens: list[float] | np.ndarray,
+    *,
+    turn_reward_signals: list[float] | np.ndarray | None = None,
+    turn_novelty_scores: list[float] | np.ndarray | None = None,
+    pinned_mask: list[bool] | np.ndarray | None = None,
+    context_budget_tokens: float = 32768.0,
+    recency_decay: float = 0.85,
+    pin_recent_turns: int = 2,
+    min_signal_retention: float = 0.70,
+) -> dict[str, Any]:
+    """Plan long-horizon multi-turn trajectory compaction under a hard token budget."""
+    tok_arr = np.ascontiguousarray(np.asarray(turn_tokens, dtype=np.float64)).reshape(
+        -1
+    )
+    t_len = int(tok_arr.shape[0])
+
+    rew_arr: np.ndarray | None = None
+    if turn_reward_signals is not None:
+        rew_arr = np.ascontiguousarray(
+            np.asarray(turn_reward_signals, dtype=np.float64)
+        ).reshape(-1)
+        if int(rew_arr.shape[0]) != t_len:
+            raise ValueError("turn_reward_signals length must match turn_tokens")
+
+    nov_arr: np.ndarray | None = None
+    if turn_novelty_scores is not None:
+        nov_arr = np.ascontiguousarray(
+            np.asarray(turn_novelty_scores, dtype=np.float64)
+        ).reshape(-1)
+        if int(nov_arr.shape[0]) != t_len:
+            raise ValueError("turn_novelty_scores length must match turn_tokens")
+
+    pin_list: list[bool] | None = None
+    if pinned_mask is not None:
+        pin_list = [bool(x) for x in pinned_mask]
+        if len(pin_list) != t_len:
+            raise ValueError("pinned_mask length must match turn_tokens")
+
+    budget = (
+        float(context_budget_tokens)
+        if math.isfinite(float(context_budget_tokens))
+        and float(context_budget_tokens) > 0.0
+        else 32768.0
+    )
+    decay = min(
+        max(
+            float(recency_decay) if math.isfinite(float(recency_decay)) else 0.85,
+            0.05,
+        ),
+        1.0,
+    )
+    recent_n = max(0, int(pin_recent_turns))
+    min_ret = min(
+        max(
+            (
+                float(min_signal_retention)
+                if math.isfinite(float(min_signal_retention))
+                else 0.70
+            ),
+            0.0,
+        ),
+        1.0,
+    )
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_context_compaction_plan"):
+        raw = cast(
+            dict[str, Any],
+            _rust_core.compute_context_compaction_plan(
+                tok_arr,
+                rew_arr,
+                nov_arr,
+                pin_list,
+                budget,
+                decay,
+                recent_n,
+                min_ret,
+            ),
+        )
+        raw["rust_accelerated"] = True
+        return raw
+
+    if t_len == 0:
+        empty = np.zeros((0,), dtype=np.float64)
+        return {
+            "importance_scores": empty,
+            "density_scores": empty.copy(),
+            "keep_mask": [],
+            "compacted_turn_indices": [],
+            "raw_tokens": 0.0,
+            "retained_tokens": 0.0,
+            "compacted_tokens": 0.0,
+            "compression_ratio": 0.0,
+            "retained_signal_ratio": 1.0,
+            "utilization_before": 0.0,
+            "utilization_after": 0.0,
+            "pinned_count": 0,
+            "compacted_count": 0,
+            "verdict": "CONTEXT_FITS",
+            "num_turns": 0,
+            "rust_accelerated": False,
+        }
+
+    tok_list = tok_arr.tolist()
+    rew_list = rew_arr.tolist() if rew_arr is not None else None
+    nov_list = nov_arr.tolist() if nov_arr is not None else None
+    recent_start = max(0, t_len - recent_n)
+
+    tokens: list[float] = []
+    importance_scores: list[float] = []
+    density_scores: list[float] = []
+    pinned: list[bool] = []
+    raw_tokens = 0.0
+    total_importance = 0.0
+    pinned_count = 0
+
+    for i in range(t_len):
+        tv = float(tok_list[i])
+        tk = max(tv, 0.0) if math.isfinite(tv) else 0.0
+        if rew_list is not None:
+            rv = float(rew_list[i])
+            rw = abs(rv) if math.isfinite(rv) else 0.0
+        else:
+            rw = 0.0
+        if nov_list is not None:
+            nv_raw = float(nov_list[i])
+            nv = max(nv_raw, 0.0) if math.isfinite(nv_raw) else 0.0
+        else:
+            nv = 1.0
+        age = float(t_len - 1 - i)
+        rec = decay**age
+        imp = 0.50 * rw + 0.30 * nv + 0.20 * rec
+        dens = imp / (tk + 1.0)
+        is_pin = (
+            (i == 0)
+            or (recent_n > 0 and i >= recent_start)
+            or (pin_list is not None and pin_list[i])
+        )
+        tokens.append(tk)
+        importance_scores.append(imp)
+        density_scores.append(dens)
+        pinned.append(is_pin)
+        raw_tokens += tk
+        total_importance += imp
+        if is_pin:
+            pinned_count += 1
+
+    utilization_before = raw_tokens / budget
+    keep_mask = [False] * t_len
+    if raw_tokens <= budget + 1e-12:
+        keep_mask = [True] * t_len
+    else:
+        used = 0.0
+        candidates: list[int] = []
+        for i in range(t_len):
+            if pinned[i]:
+                keep_mask[i] = True
+                used += tokens[i]
+            else:
+                candidates.append(i)
+        candidates.sort(
+            key=lambda idx: (density_scores[idx], importance_scores[idx], idx),
+            reverse=True,
+        )
+        for i in candidates:
+            if used + tokens[i] <= budget + 1e-12:
+                keep_mask[i] = True
+                used += tokens[i]
+
+    retained_tokens = 0.0
+    retained_importance = 0.0
+    compacted_turn_indices: list[int] = []
+    for i in range(t_len):
+        if keep_mask[i]:
+            retained_tokens += tokens[i]
+            retained_importance += importance_scores[i]
+        else:
+            compacted_turn_indices.append(i)
+
+    compacted_tokens = max(raw_tokens - retained_tokens, 0.0)
+    compression_ratio = compacted_tokens / raw_tokens if raw_tokens > 1e-12 else 0.0
+    retained_signal_ratio = (
+        min(max(retained_importance / total_importance, 0.0), 1.0)
+        if total_importance > 1e-12
+        else 1.0
+    )
+    utilization_after = retained_tokens / budget
+
+    if raw_tokens <= budget + 1e-12:
+        verdict = "CONTEXT_FITS"
+    elif retained_tokens > budget + 1e-12 or retained_signal_ratio < min_ret - 1e-12:
+        verdict = "OVERFLOW_DROP"
+    else:
+        verdict = "COMPACT_TURNS"
+
+    return {
+        "importance_scores": np.asarray(importance_scores, dtype=np.float64),
+        "density_scores": np.asarray(density_scores, dtype=np.float64),
+        "keep_mask": keep_mask,
+        "compacted_turn_indices": compacted_turn_indices,
+        "raw_tokens": raw_tokens,
+        "retained_tokens": retained_tokens,
+        "compacted_tokens": compacted_tokens,
+        "compression_ratio": compression_ratio,
+        "retained_signal_ratio": retained_signal_ratio,
+        "utilization_before": utilization_before,
+        "utilization_after": utilization_after,
+        "pinned_count": pinned_count,
+        "compacted_count": len(compacted_turn_indices),
+        "verdict": verdict,
+        "num_turns": t_len,
+        "rust_accelerated": False,
+    }
+
+
+def compute_lora_plasticity_audit(
+    singular_values: list[list[float]] | np.ndarray,
+    *,
+    delta_norms: list[float] | np.ndarray | None = None,
+    base_norms: list[float] | np.ndarray | None = None,
+    anchor_sensitivities: list[float] | np.ndarray | None = None,
+    nominal_ranks: list[float] | np.ndarray | None = None,
+    rank_saturation_threshold: float = 0.85,
+    max_relative_update: float = 0.15,
+    max_forgetting_drift: float = 0.20,
+) -> dict[str, Any]:
+    """Audit LoRA spectral effective-rank plasticity and catastrophic-forgetting risk."""
+    sv_arr = np.ascontiguousarray(np.asarray(singular_values, dtype=np.float64))
+    if sv_arr.ndim != 2:
+        raise ValueError("singular_values must be a 2D [num_layers, num_sv] array")
+    num_layers, num_sv = int(sv_arr.shape[0]), int(sv_arr.shape[1])
+
+    def _opt_1d(vals: list[float] | np.ndarray | None, name: str) -> np.ndarray | None:
+        if vals is None:
+            return None
+        arr = cast(
+            np.ndarray,
+            np.ascontiguousarray(np.asarray(vals, dtype=np.float64)).reshape(-1),
+        )
+        if int(arr.shape[0]) != num_layers:
+            raise ValueError(f"{name} length must match num_layers ({num_layers})")
+        return arr
+
+    dn_arr = _opt_1d(delta_norms, "delta_norms")
+    bn_arr = _opt_1d(base_norms, "base_norms")
+    sens_arr = _opt_1d(anchor_sensitivities, "anchor_sensitivities")
+    nom_arr = _opt_1d(nominal_ranks, "nominal_ranks")
+
+    sat_thresh = min(
+        max(
+            (
+                float(rank_saturation_threshold)
+                if math.isfinite(float(rank_saturation_threshold))
+                else 0.85
+            ),
+            0.10,
+        ),
+        1.0,
+    )
+    max_rel = min(
+        max(
+            (
+                float(max_relative_update)
+                if math.isfinite(float(max_relative_update))
+                else 0.15
+            ),
+            1e-4,
+        ),
+        10.0,
+    )
+    max_forg = min(
+        max(
+            (
+                float(max_forgetting_drift)
+                if math.isfinite(float(max_forgetting_drift))
+                else 0.20
+            ),
+            1e-4,
+        ),
+        10.0,
+    )
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_lora_plasticity_audit"):
+        raw = cast(
+            dict[str, Any],
+            _rust_core.compute_lora_plasticity_audit(
+                sv_arr,
+                dn_arr,
+                bn_arr,
+                sens_arr,
+                nom_arr,
+                sat_thresh,
+                max_rel,
+                max_forg,
+            ),
+        )
+        raw["rust_accelerated"] = True
+        return raw
+
+    if num_layers == 0 or num_sv == 0:
+        empty = np.zeros((0,), dtype=np.float64)
+        return {
+            "effective_ranks": empty,
+            "rank_utilizations": empty.copy(),
+            "relative_updates": empty.copy(),
+            "layer_forgetting_drifts": empty.copy(),
+            "recommended_ranks": empty.copy(),
+            "mean_effective_rank": 0.0,
+            "mean_rank_utilization": 0.0,
+            "mean_relative_update": 0.0,
+            "max_relative_update_observed": 0.0,
+            "forgetting_risk_score": 0.0,
+            "recommended_lr_scale": 1.0,
+            "saturated_layer_indices": [],
+            "drifting_layer_indices": [],
+            "verdict": "PLASTICITY_HEALTHY",
+            "num_layers": 0,
+            "rust_accelerated": False,
+        }
+
+    sv_rows = sv_arr.tolist()
+    dn_list = dn_arr.tolist() if dn_arr is not None else None
+    bn_list = bn_arr.tolist() if bn_arr is not None else None
+    sens_list = sens_arr.tolist() if sens_arr is not None else None
+    nom_list = nom_arr.tolist() if nom_arr is not None else None
+    r_f = float(num_sv)
+
+    effective_ranks: list[float] = []
+    rank_utilizations: list[float] = []
+    relative_updates: list[float] = []
+    layer_forgetting_drifts: list[float] = []
+    recommended_ranks: list[float] = []
+    saturated_layer_indices: list[int] = []
+    drifting_layer_indices: list[int] = []
+
+    sum_erank = 0.0
+    sum_rutil = 0.0
+    sum_rel = 0.0
+    sum_drift = 0.0
+    max_rel_obs = 0.0
+
+    for idx in range(num_layers):
+        row = sv_rows[idx]
+        energies: list[float] = []
+        total_e = 0.0
+        for val in row:
+            fv = float(val)
+            s = max(fv, 0.0) if math.isfinite(fv) else 0.0
+            e = s * s
+            energies.append(e)
+            total_e += e
+        if total_e > 1e-18:
+            h = 0.0
+            for e in energies:
+                p = e / total_e
+                if p > 1e-18:
+                    h -= p * math.log(p)
+            erank = min(max(math.exp(h), 1.0), r_f)
+        else:
+            erank = 0.0
+
+        if nom_list is not None and math.isfinite(float(nom_list[idx])):
+            nom_r = max(float(nom_list[idx]), 1.0)
+        else:
+            nom_r = r_f
+        rank_util = min(max(erank / nom_r, 0.0), 1.0)
+
+        if dn_list is not None and math.isfinite(float(dn_list[idx])):
+            d_norm = max(float(dn_list[idx]), 0.0)
+        else:
+            d_norm = math.sqrt(total_e)
+        if bn_list is not None and math.isfinite(float(bn_list[idx])):
+            b_norm = max(float(bn_list[idx]), 1e-6)
+        else:
+            b_norm = 1.0
+        rel_upd = d_norm / b_norm
+
+        if sens_list is not None and math.isfinite(float(sens_list[idx])):
+            sens = max(float(sens_list[idx]), 0.0)
+        else:
+            sens = 1.0
+        drift = sens * rel_upd
+
+        if rank_util >= sat_thresh - 1e-12:
+            rec_rank = min(nom_r * 2.0, 256.0)
+        elif rank_util < 0.25 and nom_r > 4.0:
+            rec_rank = max(math.floor(nom_r * 0.5), 4.0)
+        else:
+            rec_rank = nom_r
+
+        effective_ranks.append(erank)
+        rank_utilizations.append(rank_util)
+        relative_updates.append(rel_upd)
+        layer_forgetting_drifts.append(drift)
+        recommended_ranks.append(rec_rank)
+        sum_erank += erank
+        sum_rutil += rank_util
+        sum_rel += rel_upd
+        sum_drift += drift
+        if rel_upd > max_rel_obs:
+            max_rel_obs = rel_upd
+        if rank_util >= sat_thresh - 1e-12:
+            saturated_layer_indices.append(idx)
+        if rel_upd > max_rel + 1e-12 or drift > max_forg + 1e-12:
+            drifting_layer_indices.append(idx)
+
+    lf = float(num_layers)
+    mean_effective_rank = sum_erank / lf
+    mean_rank_utilization = sum_rutil / lf
+    mean_relative_update = sum_rel / lf
+    forgetting_risk_score = sum_drift / lf
+    drift_frac = float(len(drifting_layer_indices)) / lf
+    sat_frac = float(len(saturated_layer_indices)) / lf
+
+    if (
+        forgetting_risk_score > max_forg + 1e-12
+        or max_rel_obs > max_rel * 1.5 + 1e-12
+        or drift_frac >= 0.25
+    ):
+        ratio = max(forgetting_risk_score / max_forg, max_rel_obs / max_rel)
+        recommended_lr_scale = min(max(1.0 / max(ratio, 1.0), 0.10), 0.75)
+        verdict = "FORGETTING_RISK"
+    elif bool(saturated_layer_indices) and (
+        sat_frac >= 0.25 or mean_rank_utilization >= sat_thresh - 1e-12
+    ):
+        recommended_lr_scale = 0.85
+        verdict = "RANK_SATURATED"
+    else:
+        recommended_lr_scale = 1.0
+        verdict = "PLASTICITY_HEALTHY"
+
+    return {
+        "effective_ranks": np.asarray(effective_ranks, dtype=np.float64),
+        "rank_utilizations": np.asarray(rank_utilizations, dtype=np.float64),
+        "relative_updates": np.asarray(relative_updates, dtype=np.float64),
+        "layer_forgetting_drifts": np.asarray(
+            layer_forgetting_drifts, dtype=np.float64
+        ),
+        "recommended_ranks": np.asarray(recommended_ranks, dtype=np.float64),
+        "mean_effective_rank": mean_effective_rank,
+        "mean_rank_utilization": mean_rank_utilization,
+        "mean_relative_update": mean_relative_update,
+        "max_relative_update_observed": max_rel_obs,
+        "forgetting_risk_score": forgetting_risk_score,
+        "recommended_lr_scale": recommended_lr_scale,
+        "saturated_layer_indices": saturated_layer_indices,
+        "drifting_layer_indices": drifting_layer_indices,
+        "verdict": verdict,
+        "num_layers": num_layers,
+        "rust_accelerated": False,
+    }
+
+
 def compute_reward_statistics(rewards: list[float]) -> dict[str, float]:
     """Compute comprehensive reward statistics."""
     if _RUST_AVAILABLE:
@@ -4818,6 +5271,16 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
     ma_dep = rng.uniform(0.0, 1.0, size=(256, 256)).astype(np.float64)
     np.fill_diagonal(ma_dep, 0.0)
     ma_costs = rng.uniform(100.0, 2000.0, size=(256,)).astype(np.float64)
+    ctx_tokens = rng.uniform(80.0, 600.0, size=(8192,)).astype(np.float64)
+    ctx_rewards = rng.uniform(0.0, 1.0, size=(8192,)).astype(np.float64)
+    ctx_novelty = rng.uniform(0.0, 1.0, size=(8192,)).astype(np.float64)
+    lora_sv = np.ascontiguousarray(
+        np.sort(rng.uniform(0.01, 2.0, size=(512, 32)), axis=1)[:, ::-1],
+        dtype=np.float64,
+    )
+    lora_base = rng.uniform(15.0, 45.0, size=(512,)).astype(np.float64)
+    lora_sens = rng.uniform(0.2, 2.0, size=(512,)).astype(np.float64)
+    lora_nom = np.full((512,), 32.0, dtype=np.float64)
 
     workloads: list[tuple[str, Any, Any]] = [
         (
@@ -5378,6 +5841,67 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
                 )
             ),
         ),
+        (
+            "compute_context_compaction_plan",
+            lambda: compute_context_compaction_plan(
+                ctx_tokens,
+                turn_reward_signals=ctx_rewards,
+                turn_novelty_scores=ctx_novelty,
+                context_budget_tokens=1_200_000.0,
+                recency_decay=0.85,
+                pin_recent_turns=4,
+                min_signal_retention=0.70,
+            ),
+            lambda a, b: float(
+                max(
+                    float(
+                        np.max(
+                            np.abs(
+                                np.asarray(a["importance_scores"], dtype=np.float64)
+                                - np.asarray(b["importance_scores"], dtype=np.float64)
+                            )
+                        )
+                    ),
+                    abs(float(a["compression_ratio"]) - float(b["compression_ratio"])),
+                    abs(
+                        float(a["retained_signal_ratio"])
+                        - float(b["retained_signal_ratio"])
+                    ),
+                )
+            ),
+        ),
+        (
+            "compute_lora_plasticity_audit",
+            lambda: compute_lora_plasticity_audit(
+                lora_sv,
+                base_norms=lora_base,
+                anchor_sensitivities=lora_sens,
+                nominal_ranks=lora_nom,
+                rank_saturation_threshold=0.85,
+                max_relative_update=0.15,
+                max_forgetting_drift=0.20,
+            ),
+            lambda a, b: float(
+                max(
+                    float(
+                        np.max(
+                            np.abs(
+                                np.asarray(a["effective_ranks"], dtype=np.float64)
+                                - np.asarray(b["effective_ranks"], dtype=np.float64)
+                            )
+                        )
+                    ),
+                    abs(
+                        float(a["forgetting_risk_score"])
+                        - float(b["forgetting_risk_score"])
+                    ),
+                    abs(
+                        float(a["mean_rank_utilization"])
+                        - float(b["mean_rank_utilization"])
+                    ),
+                )
+            ),
+        ),
     ]
 
     kernels: dict[str, dict[str, float]] = {}
@@ -5431,6 +5955,8 @@ __all__ = [
     "compute_speculative_rollout_gate",
     "compute_kv_cache_prefix_schedule",
     "compute_multi_agent_credit",
+    "compute_context_compaction_plan",
+    "compute_lora_plasticity_audit",
     "compute_gae",
     "batch_compute_gae",
     "normalize_rewards",

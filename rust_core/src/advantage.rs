@@ -4503,6 +4503,435 @@ pub fn compute_multi_agent_credit_internal(
     }
 }
 
+/// Output of context-window compaction & long-horizon trajectory truncation planning.
+#[derive(Debug, Clone)]
+pub struct ContextCompactionPlanResult {
+    pub importance_scores: Vec<f64>,
+    pub density_scores: Vec<f64>,
+    pub keep_mask: Vec<bool>,
+    pub compacted_turn_indices: Vec<usize>,
+    pub raw_tokens: f64,
+    pub retained_tokens: f64,
+    pub compacted_tokens: f64,
+    pub compression_ratio: f64,
+    pub retained_signal_ratio: f64,
+    pub utilization_before: f64,
+    pub utilization_after: f64,
+    pub pinned_count: usize,
+    pub compacted_count: usize,
+    pub verdict: String,
+    pub num_turns: usize,
+}
+
+/// Plan long-horizon multi-turn trajectory compaction under a hard token budget.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_context_compaction_plan_internal(
+    turn_tokens: &[f64],
+    turn_reward_signals: &[f64],
+    turn_novelty_scores: &[f64],
+    pinned_mask: &[bool],
+    context_budget_tokens: f64,
+    recency_decay: f64,
+    pin_recent_turns: usize,
+    min_signal_retention: f64,
+) -> ContextCompactionPlanResult {
+    let t_len = turn_tokens.len();
+    let budget = if context_budget_tokens.is_finite() && context_budget_tokens > 0.0 {
+        context_budget_tokens
+    } else {
+        32768.0
+    };
+    let decay = if recency_decay.is_finite() {
+        recency_decay.clamp(0.05, 1.0)
+    } else {
+        0.85
+    };
+    let min_ret = if min_signal_retention.is_finite() {
+        min_signal_retention.clamp(0.0, 1.0)
+    } else {
+        0.70
+    };
+
+    if t_len == 0 {
+        return ContextCompactionPlanResult {
+            importance_scores: vec![],
+            density_scores: vec![],
+            keep_mask: vec![],
+            compacted_turn_indices: vec![],
+            raw_tokens: 0.0,
+            retained_tokens: 0.0,
+            compacted_tokens: 0.0,
+            compression_ratio: 0.0,
+            retained_signal_ratio: 1.0,
+            utilization_before: 0.0,
+            utilization_after: 0.0,
+            pinned_count: 0,
+            compacted_count: 0,
+            verdict: "CONTEXT_FITS".to_string(),
+            num_turns: 0,
+        };
+    }
+
+    let has_rew = turn_reward_signals.len() == t_len;
+    let has_nov = turn_novelty_scores.len() == t_len;
+    let has_pin = pinned_mask.len() == t_len;
+    let recent_start = t_len.saturating_sub(pin_recent_turns);
+
+    let per_turn: Vec<(f64, f64, f64, bool)> = (0..t_len)
+        .into_par_iter()
+        .map(|i| {
+            let tk = if turn_tokens[i].is_finite() {
+                turn_tokens[i].max(0.0)
+            } else {
+                0.0
+            };
+            let rw = if has_rew && turn_reward_signals[i].is_finite() {
+                turn_reward_signals[i].abs()
+            } else {
+                0.0
+            };
+            let nv = if has_nov {
+                if turn_novelty_scores[i].is_finite() {
+                    turn_novelty_scores[i].max(0.0)
+                } else {
+                    0.0
+                }
+            } else {
+                1.0
+            };
+            let age = (t_len - 1 - i) as f64;
+            let rec = decay.powf(age);
+            let imp = 0.50 * rw + 0.30 * nv + 0.20 * rec;
+            let dens = imp / (tk + 1.0);
+            let is_pin = (i == 0)
+                || (pin_recent_turns > 0 && i >= recent_start)
+                || (has_pin && pinned_mask[i]);
+            (tk, imp, dens, is_pin)
+        })
+        .collect();
+
+    let mut tokens = Vec::with_capacity(t_len);
+    let mut importance_scores = Vec::with_capacity(t_len);
+    let mut density_scores = Vec::with_capacity(t_len);
+    let mut pinned = Vec::with_capacity(t_len);
+    let mut raw_tokens = 0.0_f64;
+    let mut total_importance = 0.0_f64;
+    let mut pinned_count = 0usize;
+
+    for (tk, imp, dens, is_pin) in per_turn {
+        tokens.push(tk);
+        importance_scores.push(imp);
+        density_scores.push(dens);
+        pinned.push(is_pin);
+        raw_tokens += tk;
+        total_importance += imp;
+        if is_pin {
+            pinned_count += 1;
+        }
+    }
+
+    let utilization_before = raw_tokens / budget;
+    let mut keep_mask = vec![false; t_len];
+
+    if raw_tokens <= budget + 1e-12 {
+        keep_mask.fill(true);
+    } else {
+        let mut used = 0.0_f64;
+        let mut candidates: Vec<usize> = Vec::with_capacity(t_len.saturating_sub(pinned_count));
+        for i in 0..t_len {
+            if pinned[i] {
+                keep_mask[i] = true;
+                used += tokens[i];
+            } else {
+                candidates.push(i);
+            }
+        }
+        candidates.sort_by(|&a, &b| {
+            density_scores[b]
+                .partial_cmp(&density_scores[a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    importance_scores[b]
+                        .partial_cmp(&importance_scores[a])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| b.cmp(&a))
+        });
+        for i in candidates {
+            if used + tokens[i] <= budget + 1e-12 {
+                keep_mask[i] = true;
+                used += tokens[i];
+            }
+        }
+    }
+
+    let mut retained_tokens = 0.0_f64;
+    let mut retained_importance = 0.0_f64;
+    let mut compacted_turn_indices = Vec::new();
+    for i in 0..t_len {
+        if keep_mask[i] {
+            retained_tokens += tokens[i];
+            retained_importance += importance_scores[i];
+        } else {
+            compacted_turn_indices.push(i);
+        }
+    }
+    let compacted_tokens = (raw_tokens - retained_tokens).max(0.0);
+    let compression_ratio = if raw_tokens > 1e-12 {
+        compacted_tokens / raw_tokens
+    } else {
+        0.0
+    };
+    let retained_signal_ratio = if total_importance > 1e-12 {
+        (retained_importance / total_importance).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let utilization_after = retained_tokens / budget;
+    let compacted_count = compacted_turn_indices.len();
+
+    let verdict = if raw_tokens <= budget + 1e-12 {
+        "CONTEXT_FITS"
+    } else if retained_tokens > budget + 1e-12 || retained_signal_ratio < min_ret - 1e-12 {
+        "OVERFLOW_DROP"
+    } else {
+        "COMPACT_TURNS"
+    };
+
+    ContextCompactionPlanResult {
+        importance_scores,
+        density_scores,
+        keep_mask,
+        compacted_turn_indices,
+        raw_tokens,
+        retained_tokens,
+        compacted_tokens,
+        compression_ratio,
+        retained_signal_ratio,
+        utilization_before,
+        utilization_after,
+        pinned_count,
+        compacted_count,
+        verdict: verdict.to_string(),
+        num_turns: t_len,
+    }
+}
+
+/// Output of LoRA spectral effective-rank plasticity & catastrophic-forgetting audit.
+#[derive(Debug, Clone)]
+pub struct LoRAPlasticityAuditResult {
+    pub effective_ranks: Vec<f64>,
+    pub rank_utilizations: Vec<f64>,
+    pub relative_updates: Vec<f64>,
+    pub layer_forgetting_drifts: Vec<f64>,
+    pub recommended_ranks: Vec<f64>,
+    pub mean_effective_rank: f64,
+    pub mean_rank_utilization: f64,
+    pub mean_relative_update: f64,
+    pub max_relative_update_observed: f64,
+    pub forgetting_risk_score: f64,
+    pub recommended_lr_scale: f64,
+    pub saturated_layer_indices: Vec<usize>,
+    pub drifting_layer_indices: Vec<usize>,
+    pub verdict: String,
+    pub num_layers: usize,
+}
+
+/// Audit LoRA adapter spectral rank utilization, update-to-base norm ratios,
+/// and anchor-weighted catastrophic forgetting drift across layers.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_lora_plasticity_audit_internal(
+    singular_values: &[f64],
+    delta_norms: &[f64],
+    base_norms: &[f64],
+    anchor_sensitivities: &[f64],
+    nominal_ranks: &[f64],
+    num_layers: usize,
+    num_sv: usize,
+    rank_saturation_threshold: f64,
+    max_relative_update: f64,
+    max_forgetting_drift: f64,
+) -> LoRAPlasticityAuditResult {
+    let sat_thresh = if rank_saturation_threshold.is_finite() {
+        rank_saturation_threshold.clamp(0.10, 1.0)
+    } else {
+        0.85
+    };
+    let max_rel = if max_relative_update.is_finite() {
+        max_relative_update.clamp(1e-4, 10.0)
+    } else {
+        0.15
+    };
+    let max_forg = if max_forgetting_drift.is_finite() {
+        max_forgetting_drift.clamp(1e-4, 10.0)
+    } else {
+        0.20
+    };
+
+    if num_layers == 0 || num_sv == 0 || singular_values.len() < num_layers * num_sv {
+        return LoRAPlasticityAuditResult {
+            effective_ranks: vec![],
+            rank_utilizations: vec![],
+            relative_updates: vec![],
+            layer_forgetting_drifts: vec![],
+            recommended_ranks: vec![],
+            mean_effective_rank: 0.0,
+            mean_rank_utilization: 0.0,
+            mean_relative_update: 0.0,
+            max_relative_update_observed: 0.0,
+            forgetting_risk_score: 0.0,
+            recommended_lr_scale: 1.0,
+            saturated_layer_indices: vec![],
+            drifting_layer_indices: vec![],
+            verdict: "PLASTICITY_HEALTHY".to_string(),
+            num_layers: 0,
+        };
+    }
+
+    let has_dn = delta_norms.len() == num_layers;
+    let has_bn = base_norms.len() == num_layers;
+    let has_sens = anchor_sensitivities.len() == num_layers;
+    let has_nom = nominal_ranks.len() == num_layers;
+    let r_f = num_sv as f64;
+
+    let layer_stats: Vec<(f64, f64, f64, f64, f64)> = (0..num_layers)
+        .into_par_iter()
+        .map(|l| {
+            let row = &singular_values[l * num_sv..(l + 1) * num_sv];
+            let mut total_e = 0.0_f64;
+            let mut energies = Vec::with_capacity(num_sv);
+            for &sv in row {
+                let s = if sv.is_finite() { sv.max(0.0) } else { 0.0 };
+                let e = s * s;
+                energies.push(e);
+                total_e += e;
+            }
+            let erank = if total_e > 1e-18 {
+                let mut h = 0.0_f64;
+                for &e in &energies {
+                    let p = e / total_e;
+                    if p > 1e-18 {
+                        h -= p * p.ln();
+                    }
+                }
+                h.exp().clamp(1.0, r_f)
+            } else {
+                0.0
+            };
+
+            let nom_r = if has_nom && nominal_ranks[l].is_finite() {
+                nominal_ranks[l].max(1.0)
+            } else {
+                r_f
+            };
+            let rank_util = (erank / nom_r).clamp(0.0, 1.0);
+            let d_norm = if has_dn && delta_norms[l].is_finite() {
+                delta_norms[l].max(0.0)
+            } else {
+                total_e.sqrt()
+            };
+            let b_norm = if has_bn && base_norms[l].is_finite() {
+                base_norms[l].max(1e-6)
+            } else {
+                1.0
+            };
+            let rel_upd = d_norm / b_norm;
+            let sens = if has_sens && anchor_sensitivities[l].is_finite() {
+                anchor_sensitivities[l].max(0.0)
+            } else {
+                1.0
+            };
+            let drift = sens * rel_upd;
+
+            let rec_rank = if rank_util >= sat_thresh - 1e-12 {
+                (nom_r * 2.0).min(256.0)
+            } else if rank_util < 0.25 && nom_r > 4.0 {
+                (nom_r * 0.5).floor().max(4.0)
+            } else {
+                nom_r
+            };
+            (erank, rank_util, rel_upd, drift, rec_rank)
+        })
+        .collect();
+
+    let mut effective_ranks = Vec::with_capacity(num_layers);
+    let mut rank_utilizations = Vec::with_capacity(num_layers);
+    let mut relative_updates = Vec::with_capacity(num_layers);
+    let mut layer_forgetting_drifts = Vec::with_capacity(num_layers);
+    let mut recommended_ranks = Vec::with_capacity(num_layers);
+    let mut saturated_layer_indices = Vec::new();
+    let mut drifting_layer_indices = Vec::new();
+
+    let mut sum_erank = 0.0_f64;
+    let mut sum_rutil = 0.0_f64;
+    let mut sum_rel = 0.0_f64;
+    let mut sum_drift = 0.0_f64;
+    let mut max_rel_obs = 0.0_f64;
+
+    for (l, (er, ru, rel, dr, rr)) in layer_stats.into_iter().enumerate() {
+        effective_ranks.push(er);
+        rank_utilizations.push(ru);
+        relative_updates.push(rel);
+        layer_forgetting_drifts.push(dr);
+        recommended_ranks.push(rr);
+        sum_erank += er;
+        sum_rutil += ru;
+        sum_rel += rel;
+        sum_drift += dr;
+        if rel > max_rel_obs {
+            max_rel_obs = rel;
+        }
+        if ru >= sat_thresh - 1e-12 {
+            saturated_layer_indices.push(l);
+        }
+        if rel > max_rel + 1e-12 || dr > max_forg + 1e-12 {
+            drifting_layer_indices.push(l);
+        }
+    }
+
+    let lf = num_layers as f64;
+    let mean_effective_rank = sum_erank / lf;
+    let mean_rank_utilization = sum_rutil / lf;
+    let mean_relative_update = sum_rel / lf;
+    let forgetting_risk_score = sum_drift / lf;
+
+    let drift_frac = drifting_layer_indices.len() as f64 / lf;
+    let sat_frac = saturated_layer_indices.len() as f64 / lf;
+
+    let (verdict, recommended_lr_scale) = if forgetting_risk_score > max_forg + 1e-12
+        || max_rel_obs > max_rel * 1.5 + 1e-12
+        || drift_frac >= 0.25
+    {
+        let ratio = (forgetting_risk_score / max_forg).max(max_rel_obs / max_rel);
+        let lr_s = (1.0 / ratio.max(1.0)).clamp(0.10, 0.75);
+        ("FORGETTING_RISK", lr_s)
+    } else if !saturated_layer_indices.is_empty()
+        && (sat_frac >= 0.25 || mean_rank_utilization >= sat_thresh - 1e-12)
+    {
+        ("RANK_SATURATED", 0.85)
+    } else {
+        ("PLASTICITY_HEALTHY", 1.0)
+    };
+
+    LoRAPlasticityAuditResult {
+        effective_ranks,
+        rank_utilizations,
+        relative_updates,
+        layer_forgetting_drifts,
+        recommended_ranks,
+        mean_effective_rank,
+        mean_rank_utilization,
+        mean_relative_update,
+        max_relative_update_observed: max_rel_obs,
+        forgetting_risk_score,
+        recommended_lr_scale,
+        saturated_layer_indices,
+        drifting_layer_indices,
+        verdict: verdict.to_string(),
+        num_layers,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5316,5 +5745,79 @@ mod tests {
         assert_eq!(bad.bottleneck_agent_index, 0);
         assert!(bad.agent_credits[0] > bad.agent_credits[3]);
         assert!(bad.verdict == "FREE_RIDER_WARN" || bad.verdict == "BOTTLENECK_COLLAPSE");
+    }
+
+    #[test]
+    fn test_context_compaction_plan_fits_compacts_and_overflow() {
+        // 6 turns totaling 4000 tokens: turn 0 (system=500), turn 1 (redundant tool=1200, rew=0, nov=0.05),
+        // turn 2 (redundant=1100, rew=0, nov=0.05), turn 3 (critical discovery=400, rew=1.0, nov=0.95),
+        // turn 4 (recent=400), turn 5 (recent=400).
+        let tokens = vec![500.0, 1200.0, 1100.0, 400.0, 400.0, 400.0];
+        let rew = vec![0.1, 0.0, 0.0, 1.0, 0.4, 0.6];
+        let nov = vec![0.5, 0.05, 0.05, 0.95, 0.6, 0.7];
+
+        // Budget 8192 -> CONTEXT_FITS
+        let fits = compute_context_compaction_plan_internal(
+            &tokens, &rew, &nov, &[], 8192.0, 0.85, 2, 0.70,
+        );
+        assert_eq!(fits.verdict, "CONTEXT_FITS");
+        assert_eq!(fits.compacted_count, 0);
+        assert!((fits.retained_signal_ratio - 1.0).abs() < 1e-12);
+
+        // Budget 2000 -> compacts low-density turns 1 & 2, keeps system (0), discovery (3), and recent (4, 5) = 1700 tokens
+        let compact = compute_context_compaction_plan_internal(
+            &tokens, &rew, &nov, &[], 2000.0, 0.85, 2, 0.70,
+        );
+        assert_eq!(compact.verdict, "COMPACT_TURNS");
+        assert!(compact.keep_mask[0]);
+        assert!(compact.keep_mask[3]);
+        assert!(compact.keep_mask[4] && compact.keep_mask[5]);
+        assert!(!compact.keep_mask[1] && !compact.keep_mask[2]);
+        assert!(compact.retained_tokens <= 2000.0);
+        assert!(compact.retained_signal_ratio >= 0.70);
+        assert!(compact.compression_ratio > 0.50);
+
+        // Tiny budget 1000 < pinned turns (500 + 400 + 400 = 1300) -> OVERFLOW_DROP
+        let overflow = compute_context_compaction_plan_internal(
+            &tokens, &rew, &nov, &[], 1000.0, 0.85, 2, 0.70,
+        );
+        assert_eq!(overflow.verdict, "OVERFLOW_DROP");
+    }
+
+    #[test]
+    fn test_lora_plasticity_audit_healthy_saturated_and_forgetting() {
+        // 4 layers x rank 4:
+        // Healthy: concentrated spectrum (erank ~ 2.0/4 = 0.50), small rel update 0.04, low drift
+        let sv_healthy = vec![
+            1.0, 0.5, 0.1, 0.05,
+            1.0, 0.4, 0.1, 0.05,
+            0.9, 0.5, 0.1, 0.05,
+            1.0, 0.45, 0.1, 0.05,
+        ];
+        let base_ok = vec![28.0; 4];
+        let ok = compute_lora_plasticity_audit_internal(
+            &sv_healthy, &[], &base_ok, &[1.0; 4], &[4.0; 4], 4, 4, 0.85, 0.15, 0.20,
+        );
+        assert_eq!(ok.verdict, "PLASTICITY_HEALTHY");
+        assert!((ok.recommended_lr_scale - 1.0).abs() < 1e-12);
+        assert!(ok.saturated_layer_indices.is_empty());
+
+        // Saturated: flat singular values [1, 1, 1, 1] -> erank == 4.0 -> rank_util == 1.0 >= 0.85
+        let sv_sat = vec![1.0; 16];
+        let sat = compute_lora_plasticity_audit_internal(
+            &sv_sat, &[], &[40.0; 4], &[1.0; 4], &[4.0; 4], 4, 4, 0.85, 0.15, 0.20,
+        );
+        assert_eq!(sat.verdict, "RANK_SATURATED");
+        assert_eq!(sat.saturated_layer_indices, vec![0, 1, 2, 3]);
+        assert!((sat.recommended_ranks[0] - 8.0).abs() < 1e-12);
+
+        // Forgetting risk: huge relative update + high anchor sensitivity
+        let forg = compute_lora_plasticity_audit_internal(
+            &sv_healthy, &[4.0; 4], &[10.0; 4], &[1.5; 4], &[4.0; 4], 4, 4, 0.85, 0.15, 0.20,
+        );
+        assert_eq!(forg.verdict, "FORGETTING_RISK");
+        assert!(forg.forgetting_risk_score > 0.50);
+        assert!(forg.recommended_lr_scale < 0.75);
+        assert_eq!(forg.drifting_layer_indices, vec![0, 1, 2, 3]);
     }
 }

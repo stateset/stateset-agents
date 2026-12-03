@@ -621,6 +621,22 @@ export class WeightStudioClient {
       ...options,
     });
   }
+
+  planContextCompaction(body, options) {
+    return this._client.request("/api/weight-studio/rl/context-compaction", {
+      method: "POST",
+      body,
+      ...options,
+    });
+  }
+
+  auditLoraPlasticity(body, options) {
+    return this._client.request("/api/weight-studio/rl/lora-plasticity", {
+      method: "POST",
+      body,
+      ...options,
+    });
+  }
 }
 
 /** Typed JSON-RPC 2.0 client for the Streamable HTTP MCP endpoint. */

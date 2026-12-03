@@ -831,6 +831,20 @@ export function initAutopilotAndMcpPanel({
         `team ${km.multi_agent_balanced_verdict ?? '-'} vs ${km.multi_agent_imbalanced_verdict ?? '-'}`;
       bodyEl.appendChild(kmCard);
     }
+
+    if (sc.context_lora_proof) {
+      const cl = sc.context_lora_proof;
+      const clCard = document.createElement('div');
+      clCard.style.cssText =
+        'padding:5px 6px;border-radius:5px;background:rgba(249,115,22,0.16);margin-top:4px;font-size:10px;';
+      clCard.className = 'mono';
+      const clBadge = cl.proof_passed ? '✂️ CTX+LORA PASS' : '⚠️ CTX+LORA CHECK';
+      clCard.textContent =
+        `${clBadge} · ctx freed=${Math.round(Number(cl.context_compression_ratio ?? 0) * 100)}% ` +
+        `(sig=${Math.round(Number(cl.context_retained_signal_ratio ?? 0) * 100)}%, ${cl.context_compact_verdict ?? '-'}) · ` +
+        `LoRA ${cl.lora_healthy_verdict ?? '-'}→${cl.lora_forgetting_verdict ?? '-'} (lr=${Number(cl.lora_recommended_lr_scale ?? 1).toFixed(2)}x)`;
+      bodyEl.appendChild(clCard);
+    }
   };
 
   const loadRlBenchmark = async () => {
