@@ -73,6 +73,7 @@ class RLBenchmarkConfig:
     include_preference_ensemble_proof: bool = True
     include_prm_mismatch_proof: bool = True
     include_async_moe_proof: bool = True
+    include_reasoning_spec_proof: bool = True
 
     def __post_init__(self) -> None:
         if not self.objectives:
@@ -389,6 +390,34 @@ class AsyncMoEProofResult:
 
 
 @dataclass
+class ReasoningSpecProofResult:
+    """Section 13 proof: Adaptive Reasoning-Budget Controller & Speculative Rollout Gate."""
+
+    optimal_verdict: str
+    optimal_mean_utilization: float
+    optimal_recommended_budget: float
+    overthink_verdict: str
+    overthink_fraction: float
+    overthink_wasted_fraction: float
+    overthink_recommended_budget: float
+    budget_parameter_l2_delta: float
+    spec_fast_verdict: str
+    spec_fast_acceptance_rate: float
+    spec_fast_speedup: float
+    spec_fast_recommended_k: int
+    spec_degraded_verdict: str
+    spec_degraded_speedup: float
+    spec_disable_verdict: str
+    spec_disable_speedup: float
+    spec_disable_recommended_k: int
+    rust_accelerated: bool
+    proof_passed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class RLBenchmarkScorecard:
     """Tamper-evident multi-algorithm RL benchmark scorecard."""
 
@@ -415,6 +444,7 @@ class RLBenchmarkScorecard:
     preference_ensemble_proof: PreferenceEnsembleProofResult | None = None
     prm_mismatch_proof: PRMMismatchProofResult | None = None
     async_moe_proof: AsyncMoEProofResult | None = None
+    reasoning_spec_proof: ReasoningSpecProofResult | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -479,6 +509,11 @@ class RLBenchmarkScorecard:
             "async_moe_proof": (
                 self.async_moe_proof.to_dict()
                 if self.async_moe_proof is not None
+                else None
+            ),
+            "reasoning_spec_proof": (
+                self.reasoning_spec_proof.to_dict()
+                if self.reasoning_spec_proof is not None
                 else None
             ),
             "rust_kernel_benchmark": self.rust_kernel_benchmark,
@@ -900,6 +935,49 @@ class RLBenchmarkScorecard:
                 ]
             )
 
+        if self.reasoning_spec_proof is not None:
+            rs = self.reasoning_spec_proof
+            sec_rs = (
+                3
+                + (1 if self.turn_credit_ablation is not None else 0)
+                + (1 if self.opd_distillation_proof is not None else 0)
+                + (1 if self.sdpo_branching_proof is not None else 0)
+                + (1 if self.dynamic_replay_proof is not None else 0)
+                + (1 if self.constrained_pareto_proof is not None else 0)
+                + (1 if self.risk_tts_proof is not None else 0)
+                + (1 if self.arena_promotion_proof is not None else 0)
+                + (1 if self.preference_ensemble_proof is not None else 0)
+                + (1 if self.prm_mismatch_proof is not None else 0)
+                + (1 if self.async_moe_proof is not None else 0)
+            )
+            lines.extend(
+                [
+                    "",
+                    f"## {sec_rs}. Adaptive Reasoning-Budget Controller & Speculative Draft-Verify Rollout Gate Proof",
+                    "",
+                    "| Mechanism | Key Measurement | Baseline / Control | Adaptation / Verdict | Param Δ L2 | Proof |",
+                    "|---|---|---|---|---:|---|",
+                    (
+                        f"| Adaptive Reasoning-Budget Controller (Rust v0.13.0) | "
+                        f"Optimal util=`{rs.optimal_mean_utilization:.2f}` (`{rs.optimal_verdict}`) · "
+                        f"Collapse waste=`{rs.overthink_wasted_fraction * 100.0:.1f}%` (`{rs.overthink_verdict}`) | "
+                        f"Budget `1024` → `{rs.overthink_recommended_budget:.0f}` | "
+                        f"**`{rs.optimal_verdict}` vs `{rs.overthink_verdict}`** | "
+                        f"`{rs.budget_parameter_l2_delta:.6f}` | "
+                        f"{'PASS' if rs.proof_passed else 'FAIL'} |"
+                    ),
+                    (
+                        f"| Speculative Draft-Verify Gate (Rust v0.13.0) | "
+                        f"Fast acc=`{rs.spec_fast_acceptance_rate * 100.0:.1f}%` (`{rs.spec_fast_speedup:.2f}x`, K=`{rs.spec_fast_recommended_k}`) · "
+                        f"Degraded=`{rs.spec_degraded_speedup:.2f}x` (`{rs.spec_degraded_verdict}`) | "
+                        f"Drifted=`{rs.spec_disable_speedup:.2f}x` → K=`{rs.spec_disable_recommended_k}` | "
+                        f"**`{rs.spec_fast_verdict}` → `{rs.spec_degraded_verdict}` → `{rs.spec_disable_verdict}`** | "
+                        f"`—` | "
+                        f"{'PASS' if rs.proof_passed else 'FAIL'} |"
+                    ),
+                ]
+            )
+
         if self.rust_kernel_benchmark is not None:
             rb = self.rust_kernel_benchmark
             mode = (
@@ -919,6 +997,7 @@ class RLBenchmarkScorecard:
                 + (1 if self.preference_ensemble_proof is not None else 0)
                 + (1 if self.prm_mismatch_proof is not None else 0)
                 + (1 if self.async_moe_proof is not None else 0)
+                + (1 if self.reasoning_spec_proof is not None else 0)
             )
             lines.extend(
                 [
@@ -3024,7 +3103,139 @@ def run_rl_benchmark(
                 ),
             )
 
-        # 13. Optional native Rust vs NumPy kernel benchmark
+        # 13. Optional Adaptive Reasoning-Budget Controller & Speculative Draft-Verify Rollout Gate proof
+        reasoning_spec_res: ReasoningSpecProofResult | None = None
+        if cfg.include_reasoning_spec_proof:
+            from stateset_agents.training.reasoning_and_speculative import (
+                assess_speculative_rollout,
+                evaluate_reasoning_budget,
+            )
+
+            opt_rb = evaluate_reasoning_budget(
+                [320, 440, 510, 460],
+                answer_tokens=[120, 140, 150, 130],
+                rewards=[1.0, 1.0, 0.9, 0.85],
+                default_budget=1024.0,
+                overthink_ratio_threshold=1.25,
+                efficiency_bonus_weight=0.15,
+            )
+            over_rb = evaluate_reasoning_budget(
+                [2100, 2450, 1900, 2300],
+                answer_tokens=[80, 60, 90, 50],
+                rewards=[0.0, 0.0, 1.0, 0.0],
+                default_budget=1024.0,
+                overthink_ratio_threshold=1.25,
+                efficiency_bonus_weight=0.15,
+            )
+
+            # Real budget-efficiency-shaped PyTorch update contrasting concise vs overthinking rollouts
+            rb_model = _BenchmarkLM()
+            rb_model.load_state_dict(base_state)
+            rb_opt = torch.optim.AdamW(rb_model.parameters(), lr=1e-2)
+            rb_seqs = torch.tensor(
+                [
+                    [1, 3, 7, 11, 15, 19],
+                    [1, 4, 8, 12, 16, 20],
+                    [1, 5, 9, 13, 17, 21],
+                    [1, 6, 10, 14, 18, 22],
+                ],
+                dtype=torch.long,
+            )
+            contrast_rb = evaluate_reasoning_budget(
+                [300, 450, 1950, 2300],
+                answer_tokens=[120, 130, 80, 70],
+                rewards=[1.0, 1.0, 1.0, 0.0],
+                default_budget=1024.0,
+                overthink_ratio_threshold=1.25,
+                efficiency_bonus_weight=0.15,
+            )
+            mean_sr = sum(contrast_rb.shaped_rewards) / len(contrast_rb.shaped_rewards)
+            rb_adv = torch.tensor(
+                [sr - mean_sr for sr in contrast_rb.shaped_rewards], dtype=torch.float32
+            ).unsqueeze(-1)
+            rb_opt.zero_grad()
+            rb_logits = rb_model(rb_seqs).logits[:, :-1, :].to(torch.float32)
+            rb_lsm = F.log_softmax(rb_logits, dim=-1)
+            rb_lp = rb_lsm.gather(-1, rb_seqs[:, 1:].unsqueeze(-1)).squeeze(-1)
+            rb_loss = -(rb_adv * rb_lp[:, 1:]).mean()
+            rb_loss.backward()
+            rb_opt.step()
+
+            with torch.no_grad():
+                rb_dsq = sum(
+                    float(
+                        torch.sum(
+                            (p.detach() - base_state[name]).to(torch.float64) ** 2
+                        ).item()
+                    )
+                    for name, p in rb_model.named_parameters()
+                )
+            rb_delta = round(math.sqrt(rb_dsq), 6)
+
+            spec_fast = assess_speculative_rollout(
+                [4, 4, 3, 4],
+                [4, 4, 4, 4],
+                draft_kl_divs=[0.02, 0.01, 0.03, 0.02],
+                target_cost_ratio=4.0,
+                min_acceptance_rate=0.45,
+                min_speedup=1.20,
+                max_draft_kl=0.25,
+            )
+            spec_deg = assess_speculative_rollout(
+                [2, 1, 2, 1],
+                [4, 4, 4, 4],
+                draft_kl_divs=[0.22, 0.28, 0.24, 0.26],
+                target_cost_ratio=4.0,
+                min_acceptance_rate=0.45,
+                min_speedup=1.20,
+                max_draft_kl=0.25,
+            )
+            spec_dis = assess_speculative_rollout(
+                [0, 1, 0, 0],
+                [4, 4, 4, 4],
+                draft_kl_divs=[0.80, 0.72, 0.90, 0.85],
+                target_cost_ratio=4.0,
+                min_acceptance_rate=0.45,
+                min_speedup=1.20,
+                max_draft_kl=0.25,
+            )
+
+            reasoning_spec_res = ReasoningSpecProofResult(
+                optimal_verdict=opt_rb.verdict,
+                optimal_mean_utilization=round(opt_rb.mean_utilization, 4),
+                optimal_recommended_budget=round(opt_rb.recommended_budget, 2),
+                overthink_verdict=over_rb.verdict,
+                overthink_fraction=round(over_rb.overthinking_fraction, 4),
+                overthink_wasted_fraction=round(over_rb.wasted_thinking_fraction, 4),
+                overthink_recommended_budget=round(over_rb.recommended_budget, 2),
+                budget_parameter_l2_delta=rb_delta,
+                spec_fast_verdict=spec_fast.verdict,
+                spec_fast_acceptance_rate=round(spec_fast.mean_acceptance_rate, 4),
+                spec_fast_speedup=round(spec_fast.realized_speedup, 4),
+                spec_fast_recommended_k=spec_fast.recommended_draft_k,
+                spec_degraded_verdict=spec_deg.verdict,
+                spec_degraded_speedup=round(spec_deg.realized_speedup, 4),
+                spec_disable_verdict=spec_dis.verdict,
+                spec_disable_speedup=round(spec_dis.realized_speedup, 4),
+                spec_disable_recommended_k=spec_dis.recommended_draft_k,
+                rust_accelerated=bool(
+                    opt_rb.rust_accelerated and spec_fast.rust_accelerated
+                ),
+                proof_passed=(
+                    opt_rb.verdict == "BUDGET_OPTIMAL"
+                    and over_rb.verdict == "OVERTHINKING_COLLAPSE"
+                    and over_rb.recommended_budget < 1024.0
+                    and contrast_rb.shaped_rewards[0] > contrast_rb.shaped_rewards[2]
+                    and rb_delta > 0.0
+                    and spec_fast.verdict == "SPEC_FAST"
+                    and spec_fast.realized_speedup > 2.0
+                    and spec_deg.verdict == "SPEC_DEGRADED"
+                    and spec_dis.verdict == "DISABLE_DRAFT"
+                    and spec_dis.recommended_draft_k == 0
+                ),
+            )
+
+        # 14. Optional native Rust vs NumPy kernel benchmark
         rust_bench = (
             rust_accelerator.benchmark_rust_kernels(repeats=cfg.rust_bench_repeats)
             if cfg.include_rust_kernel_bench
@@ -3063,6 +3274,7 @@ def run_rl_benchmark(
             preference_ensemble_proof=pref_ens_res,
             prm_mismatch_proof=prm_mm_res,
             async_moe_proof=async_moe_res,
+            reasoning_spec_proof=reasoning_spec_res,
         )
 
         if out_path is not None:
@@ -3094,6 +3306,7 @@ __all__ = [
     "PreferenceEnsembleProofResult",
     "PRMMismatchProofResult",
     "AsyncMoEProofResult",
+    "ReasoningSpecProofResult",
     "RLBenchmarkScorecard",
     "run_rl_benchmark",
 ]

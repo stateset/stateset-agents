@@ -358,8 +358,18 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
     top_k: 1,
     aux_loss_coef: 0.01,
   });
+  await client.studio.evaluateReasoningBudget({
+    thinking_tokens: [320, 440, 2100],
+    rewards: [1.0, 1.0, 0.0],
+    default_budget: 1024,
+  });
+  await client.studio.assessSpeculativeRollout({
+    accepted_tokens: [4, 3, 4],
+    proposed_tokens: [4, 4, 4],
+    target_cost_ratio: 4.0,
+  });
 
-  assert.equal(calls.length, 32);
+  assert.equal(calls.length, 34);
   assert.equal(
     calls[0].url,
     "http://127.0.0.1:8765/api/weight-studio/rl/telemetry?limit=25&run_name=gspo-1",
@@ -445,4 +455,10 @@ test("studio client calls Open-Weight RL Cockpit, Plan & Sandbox Pool endpoints"
   assert.equal(calls[31].url, "http://127.0.0.1:8765/api/weight-studio/rl/moe-router-health");
   assert.equal(calls[31].method, "POST");
   assert.equal(calls[31].body.top_k, 1);
+  assert.equal(calls[32].url, "http://127.0.0.1:8765/api/weight-studio/rl/reasoning-budget");
+  assert.equal(calls[32].method, "POST");
+  assert.equal(calls[32].body.default_budget, 1024);
+  assert.equal(calls[33].url, "http://127.0.0.1:8765/api/weight-studio/rl/speculative-gate");
+  assert.equal(calls[33].method, "POST");
+  assert.equal(calls[33].body.target_cost_ratio, 4.0);
 });

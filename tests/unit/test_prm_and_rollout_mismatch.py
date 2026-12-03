@@ -158,7 +158,7 @@ def test_rollout_mismatch_calibration_verdicts_and_rust_parity() -> None:
     assert "BF16" in rep.recommended_action
 
     bench = rust_accelerator.benchmark_rust_kernels(repeats=1)
-    assert len(bench["kernels"]) == 26
+    assert len(bench["kernels"]) == 28
     assert "compute_prm_beam_scores" in bench["kernels"]
     assert "compute_rollout_mismatch_calibration" in bench["kernels"]
     assert bench["kernels"]["compute_prm_beam_scores"]["max_abs_err"] <= 1e-9
@@ -290,7 +290,7 @@ def test_weight_studio_rest_and_mcp_prm_and_mismatch(tmp_path) -> None:
     )
     from stateset_agents.weight_studio.router import create_studio_app
 
-    assert len(STUDIO_MCP_TOOLS) == 55
+    assert len(STUDIO_MCP_TOOLS) == 57
     assert is_tool_read_only("studio_prm_beam") is True
     assert is_tool_read_only("studio_rollout_mismatch") is True
 

@@ -195,6 +195,16 @@ const moeHealth = await studio.studio.assessMoERouterHealth({
   top_k: 1,
   aux_loss_coef: 0.01,
 });
+const budgetAudit = await studio.studio.evaluateReasoningBudget({
+  thinking_tokens: [320, 440, 2100],
+  rewards: [1.0, 1.0, 0.0],
+  default_budget: 1024,
+});
+const specGate = await studio.studio.assessSpeculativeRollout({
+  accepted_tokens: [4, 3, 4],
+  proposed_tokens: [4, 4, 4],
+  target_cost_ratio: 4.0,
+});
 const scorecard = await studio.studio.runRlBenchmark({
   objectives: ["dr_cispo", "gspo", "dapo", "grpo"],
   rounds: 2,
@@ -209,6 +219,7 @@ const scorecard = await studio.studio.runRlBenchmark({
   include_preference_ensemble_proof: true,
   include_prm_mismatch_proof: true,
   include_async_moe_proof: true,
+  include_reasoning_spec_proof: true,
 });
 
 // Inspect RL telemetry, query SQLite WAL ledger, and send live Pause/Rollback controls
@@ -223,7 +234,7 @@ const calibration = await studio.studio.auditRewardCalibration();
 
 ## Streamable HTTP MCP Client
 
-Invoke any of StateSet's 55 canonical annotated Weight Studio MCP tools and 8 live `stateset://studio/*` resources over HTTP JSON-RPC via `stateset.mcp`:
+Invoke any of StateSet's 57 canonical annotated Weight Studio MCP tools and 8 live `stateset://studio/*` resources over HTTP JSON-RPC via `stateset.mcp`:
 
 ```js
 await studio.mcp.initialize();

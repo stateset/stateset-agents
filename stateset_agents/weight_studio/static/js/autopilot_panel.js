@@ -804,6 +804,19 @@ export function initAutopilotAndMcpPanel({
         `(${am.moe_post_verdict ?? '-'})`;
       bodyEl.appendChild(amCard);
     }
+
+    if (sc.reasoning_spec_proof) {
+      const rs = sc.reasoning_spec_proof;
+      const rsCard = document.createElement('div');
+      rsCard.style.cssText =
+        'padding:5px 6px;border-radius:5px;background:rgba(168,85,247,0.16);margin-top:4px;font-size:10px;';
+      rsCard.className = 'mono';
+      const rsBadge = rs.proof_passed ? '🧠 REASON+SPEC PASS' : '⚠️ REASON+SPEC CHECK';
+      rsCard.textContent =
+        `${rsBadge} · budget ${rs.optimal_verdict ?? '-'} vs ${rs.overthink_verdict ?? '-'} · ` +
+        `spec ${Number(rs.spec_fast_speedup ?? 0).toFixed(2)}x (${rs.spec_fast_verdict ?? '-'}→${rs.spec_disable_verdict ?? '-'})`;
+      bodyEl.appendChild(rsCard);
+    }
   };
 
   const loadRlBenchmark = async () => {

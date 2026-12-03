@@ -628,6 +628,7 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
             "include_preference_ensemble_proof": {"type": "boolean", "default": True},
             "include_prm_mismatch_proof": {"type": "boolean", "default": True},
             "include_async_moe_proof": {"type": "boolean", "default": True},
+            "include_reasoning_spec_proof": {"type": "boolean", "default": True},
         },
         [],
         read_only=True,
@@ -944,6 +945,39 @@ STUDIO_MCP_TOOLS: list[dict[str, Any]] = [
             "dead_expert_ratio": {"type": "number", "default": 0.05},
         },
         ["router_probs"],
+        read_only=True,
+    ),
+    _tool_spec(
+        "studio_reasoning_budget",
+        "Evaluate adaptive reasoning-token budget utilization, overthinking waste, efficiency-calibrated reward shaping, and next-round budget recommendation (BUDGET_OPTIMAL/BUDGET_WARN/UNDER_BUDGETED/OVERTHINKING_COLLAPSE) via Rust v0.13.0.",
+        {
+            "thinking_tokens": {"type": "array", "items": {"type": "number"}},
+            "answer_tokens": {"type": "array", "items": {"type": "number"}},
+            "rewards": {"type": "array", "items": {"type": "number"}},
+            "target_budgets": {"type": "array", "items": {"type": "number"}},
+            "default_budget": {"type": "number", "default": 1024.0},
+            "overthink_ratio_threshold": {"type": "number", "default": 1.25},
+            "efficiency_bonus_weight": {"type": "number", "default": 0.15},
+            "pass_threshold": {"type": "number", "default": 0.5},
+        },
+        ["thinking_tokens"],
+        read_only=True,
+    ),
+    _tool_spec(
+        "studio_speculative_gate",
+        "Audit speculative draft-verify rollout token acceptance rate, realized wall-clock speedup, draft-target KL drift, adaptive draft horizon K, and fail-closed SPEC_FAST/SPEC_DEGRADED/DISABLE_DRAFT routing verdict via Rust v0.13.0.",
+        {
+            "accepted_tokens": {"type": "array", "items": {"type": "number"}},
+            "proposed_tokens": {"type": "array", "items": {"type": "number"}},
+            "draft_step_ms": {"type": "array", "items": {"type": "number"}},
+            "target_verify_ms": {"type": "array", "items": {"type": "number"}},
+            "draft_kl_divs": {"type": "array", "items": {"type": "number"}},
+            "target_cost_ratio": {"type": "number", "default": 4.0},
+            "min_acceptance_rate": {"type": "number", "default": 0.45},
+            "min_speedup": {"type": "number", "default": 1.20},
+            "max_draft_kl": {"type": "number", "default": 0.25},
+        },
+        ["accepted_tokens", "proposed_tokens"],
         read_only=True,
     ),
 ]
@@ -2086,6 +2120,9 @@ def _dispatch_studio_tool(
                 args.get("include_prm_mismatch_proof", True)
             ),
             include_async_moe_proof=bool(args.get("include_async_moe_proof", True)),
+            include_reasoning_spec_proof=bool(
+                args.get("include_reasoning_spec_proof", True)
+            ),
         )
         scorecard = run_rl_benchmark(bench_cfg)
         payload = scorecard.to_dict()
@@ -2708,6 +2745,76 @@ def _dispatch_studio_tool(
             False,
             "forward",
             f"MoE Router ({moe_payload['num_experts']} experts): {moe_payload['verdict']} (aux={moe_payload['aux_loss_raw']:.3f}, gini={moe_payload['load_gini']:.3f})",
+        )
+
+    if name == "studio_reasoning_budget":
+        from ..training.reasoning_and_speculative import evaluate_reasoning_budget
+
+        thinking_in = args.get("thinking_tokens")
+        if not isinstance(thinking_in, list) or not thinking_in:
+            raise ValueError("thinking_tokens must be a non-empty list")
+        raw_ans = args.get("answer_tokens")
+        raw_rew = args.get("rewards")
+        raw_bud = args.get("target_budgets")
+        rb_out = evaluate_reasoning_budget(
+            [float(x) for x in thinking_in],
+            answer_tokens=(
+                [float(x) for x in raw_ans] if isinstance(raw_ans, list) else None
+            ),
+            rewards=[float(x) for x in raw_rew] if isinstance(raw_rew, list) else None,
+            target_budgets=(
+                [float(x) for x in raw_bud] if isinstance(raw_bud, list) else None
+            ),
+            default_budget=float(args.get("default_budget", 1024.0)),
+            overthink_ratio_threshold=float(
+                args.get("overthink_ratio_threshold", 1.25)
+            ),
+            efficiency_bonus_weight=float(args.get("efficiency_bonus_weight", 0.15)),
+            pass_threshold=float(args.get("pass_threshold", 0.5)),
+        )
+        rb_payload = rb_out.to_dict()
+        return (
+            rb_payload,
+            False,
+            "forward",
+            f"Reasoning Budget: {rb_payload['verdict']} (util={rb_payload['mean_utilization']:.2f}, rec={rb_payload['recommended_budget']:.0f})",
+        )
+
+    if name == "studio_speculative_gate":
+        from ..training.reasoning_and_speculative import assess_speculative_rollout
+
+        acc_in = args.get("accepted_tokens")
+        prop_in = args.get("proposed_tokens")
+        if not isinstance(acc_in, list) or not isinstance(prop_in, list) or not acc_in:
+            raise ValueError(
+                "accepted_tokens and proposed_tokens must be non-empty lists"
+            )
+        raw_d = args.get("draft_step_ms")
+        raw_t = args.get("target_verify_ms")
+        raw_kl = args.get("draft_kl_divs")
+        sp_out = assess_speculative_rollout(
+            [float(x) for x in acc_in],
+            [float(x) for x in prop_in],
+            draft_step_ms=(
+                [float(x) for x in raw_d] if isinstance(raw_d, list) else None
+            ),
+            target_verify_ms=(
+                [float(x) for x in raw_t] if isinstance(raw_t, list) else None
+            ),
+            draft_kl_divs=(
+                [float(x) for x in raw_kl] if isinstance(raw_kl, list) else None
+            ),
+            target_cost_ratio=float(args.get("target_cost_ratio", 4.0)),
+            min_acceptance_rate=float(args.get("min_acceptance_rate", 0.45)),
+            min_speedup=float(args.get("min_speedup", 1.20)),
+            max_draft_kl=float(args.get("max_draft_kl", 0.25)),
+        )
+        sp_payload = sp_out.to_dict()
+        return (
+            sp_payload,
+            False,
+            "forward",
+            f"Speculative Gate: {sp_payload['verdict']} (speedup={sp_payload['realized_speedup']:.2f}x, K={sp_payload['recommended_draft_k']})",
         )
 
     raise KeyError(f"Unknown MCP tool: {name}")

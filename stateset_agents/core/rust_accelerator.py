@@ -3854,6 +3854,430 @@ def compute_moe_router_health(
     }
 
 
+def compute_reasoning_budget_efficiency(
+    thinking_tokens: list[float] | np.ndarray,
+    *,
+    answer_tokens: list[float] | np.ndarray | None = None,
+    rewards: list[float] | np.ndarray | None = None,
+    target_budgets: list[float] | np.ndarray | None = None,
+    default_budget: float = 1024.0,
+    overthink_ratio_threshold: float = 1.25,
+    efficiency_bonus_weight: float = 0.15,
+    pass_threshold: float = 0.5,
+) -> dict[str, Any]:
+    """Evaluate reasoning-token budget utilization, overthinking waste, and adaptive budget sizing."""
+    t_arr = np.ascontiguousarray(np.asarray(thinking_tokens, dtype=np.float64)).reshape(
+        -1
+    )
+    n = int(t_arr.shape[0])
+    a_arr: np.ndarray | None = None
+    if answer_tokens is not None:
+        a_arr = np.ascontiguousarray(
+            np.asarray(answer_tokens, dtype=np.float64)
+        ).reshape(-1)
+        if int(a_arr.shape[0]) != n:
+            raise ValueError("answer_tokens length must match thinking_tokens")
+    r_arr: np.ndarray | None = None
+    if rewards is not None:
+        r_arr = np.ascontiguousarray(np.asarray(rewards, dtype=np.float64)).reshape(-1)
+        if int(r_arr.shape[0]) != n:
+            raise ValueError("rewards length must match thinking_tokens")
+    b_arr: np.ndarray | None = None
+    if target_budgets is not None:
+        b_arr = np.ascontiguousarray(
+            np.asarray(target_budgets, dtype=np.float64)
+        ).reshape(-1)
+        if int(b_arr.shape[0]) != n:
+            raise ValueError("target_budgets length must match thinking_tokens")
+
+    def_b = max(
+        1.0,
+        float(default_budget) if math.isfinite(float(default_budget)) else 1024.0,
+    )
+    over_thresh = max(
+        1e-3,
+        (
+            float(overthink_ratio_threshold)
+            if math.isfinite(float(overthink_ratio_threshold))
+            else 1.25
+        ),
+    )
+    eff_w = min(
+        max(
+            (
+                float(efficiency_bonus_weight)
+                if math.isfinite(float(efficiency_bonus_weight))
+                else 0.15
+            ),
+            0.0,
+        ),
+        1.0,
+    )
+    pass_t = min(
+        max(
+            float(pass_threshold) if math.isfinite(float(pass_threshold)) else 0.5,
+            0.0,
+        ),
+        1.0,
+    )
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_reasoning_budget_efficiency"):
+        raw = cast(
+            dict[str, Any],
+            _rust_core.compute_reasoning_budget_efficiency(
+                t_arr,
+                a_arr,
+                r_arr,
+                b_arr,
+                def_b,
+                over_thresh,
+                eff_w,
+                pass_t,
+            ),
+        )
+        raw["rust_accelerated"] = True
+        return raw
+
+    if n == 0:
+        empty = np.zeros((0,), dtype=np.float64)
+        return {
+            "utilizations": empty,
+            "think_shares": empty.copy(),
+            "efficiency_deltas": empty.copy(),
+            "shaped_rewards": empty.copy(),
+            "overthinking_mask": [],
+            "mean_thinking_tokens": 0.0,
+            "mean_utilization": 0.0,
+            "p95_utilization": 0.0,
+            "overthinking_fraction": 0.0,
+            "wasted_thinking_tokens": 0.0,
+            "wasted_thinking_fraction": 0.0,
+            "pass_rate": 0.0,
+            "mean_pass_thinking_tokens": 0.0,
+            "recommended_budget": def_b,
+            "verdict": "BUDGET_OPTIMAL",
+            "num_samples": 0,
+            "rust_accelerated": False,
+        }
+
+    t_list = t_arr.tolist()
+    a_list = a_arr.tolist() if a_arr is not None else None
+    r_list = r_arr.tolist() if r_arr is not None else [1.0] * n
+    b_list = b_arr.tolist() if b_arr is not None else None
+
+    utilizations: list[float] = []
+    think_shares: list[float] = []
+    efficiency_deltas: list[float] = []
+    shaped_rewards: list[float] = []
+    overthinking_mask: list[bool] = []
+    sum_think = 0.0
+    sum_util = 0.0
+    sum_wasted = 0.0
+    over_cnt = 0
+    pass_cnt = 0
+    sum_pass_think = 0.0
+
+    for i in range(n):
+        tv = float(t_list[i])
+        think = max(0.0, tv) if math.isfinite(tv) else 0.0
+        if a_list is not None:
+            av = float(a_list[i])
+            ans = max(0.0, av) if math.isfinite(av) else 0.0
+        else:
+            ans = 0.0
+        rv = float(r_list[i])
+        rew = rv if math.isfinite(rv) else 0.0
+        if b_list is not None:
+            bv = float(b_list[i])
+            budget = max(1.0, bv) if math.isfinite(bv) else 1.0
+        else:
+            budget = def_b
+
+        util = think / budget
+        share = think / max(think + ans, 1.0)
+        passed = rew >= pass_t
+        over = util > over_thresh
+        if passed:
+            eff_delta = eff_w * min(max(1.0 - util, -1.0), 1.0)
+        elif over:
+            eff_delta = -eff_w * min(util - over_thresh, 1.0)
+        else:
+            eff_delta = 0.0
+        shaped = rew + eff_delta
+        if over:
+            wasted = max(think - budget, 0.0) if passed else think
+        else:
+            wasted = 0.0
+
+        utilizations.append(util)
+        think_shares.append(share)
+        efficiency_deltas.append(eff_delta)
+        shaped_rewards.append(shaped)
+        overthinking_mask.append(over)
+        sum_think += think
+        sum_util += util
+        sum_wasted += wasted
+        if over:
+            over_cnt += 1
+        if passed:
+            pass_cnt += 1
+            sum_pass_think += think
+
+    nf = float(n)
+    mean_thinking_tokens = sum_think / nf
+    mean_utilization = sum_util / nf
+    sorted_u = sorted(utilizations)
+    p95_idx = min(int(math.floor(float(n - 1) * 0.95 + 0.5)), n - 1)
+    p95_utilization = sorted_u[p95_idx]
+    overthinking_fraction = float(over_cnt) / nf
+    wasted_thinking_fraction = (
+        min(max(sum_wasted / sum_think, 0.0), 1.0) if sum_think > 1e-12 else 0.0
+    )
+    pass_rate = float(pass_cnt) / nf
+    mean_pass_thinking_tokens = (
+        sum_pass_think / float(pass_cnt) if pass_cnt > 0 else 0.0
+    )
+
+    if overthinking_fraction >= 0.40 or wasted_thinking_fraction >= 0.45:
+        verdict = "OVERTHINKING_COLLAPSE"
+    elif pass_rate < 0.30 and mean_utilization >= 0.90:
+        verdict = "UNDER_BUDGETED"
+    elif overthinking_fraction >= 0.20 or wasted_thinking_fraction >= 0.25:
+        verdict = "BUDGET_WARN"
+    else:
+        verdict = "BUDGET_OPTIMAL"
+
+    if overthinking_fraction >= 0.30 or wasted_thinking_fraction >= 0.35:
+        recommended_budget = max(def_b * 0.75, 64.0)
+    elif pass_rate < 0.30 and mean_utilization >= 0.90:
+        recommended_budget = def_b * 1.5
+    elif pass_cnt > 0:
+        recommended_budget = max(
+            0.70 * def_b + 0.30 * max(mean_pass_thinking_tokens * 1.15, 64.0), 64.0
+        )
+    else:
+        recommended_budget = def_b
+
+    return {
+        "utilizations": np.asarray(utilizations, dtype=np.float64),
+        "think_shares": np.asarray(think_shares, dtype=np.float64),
+        "efficiency_deltas": np.asarray(efficiency_deltas, dtype=np.float64),
+        "shaped_rewards": np.asarray(shaped_rewards, dtype=np.float64),
+        "overthinking_mask": overthinking_mask,
+        "mean_thinking_tokens": mean_thinking_tokens,
+        "mean_utilization": mean_utilization,
+        "p95_utilization": p95_utilization,
+        "overthinking_fraction": overthinking_fraction,
+        "wasted_thinking_tokens": sum_wasted,
+        "wasted_thinking_fraction": wasted_thinking_fraction,
+        "pass_rate": pass_rate,
+        "mean_pass_thinking_tokens": mean_pass_thinking_tokens,
+        "recommended_budget": recommended_budget,
+        "verdict": verdict,
+        "num_samples": n,
+        "rust_accelerated": False,
+    }
+
+
+def compute_speculative_rollout_gate(
+    accepted_tokens: list[float] | np.ndarray,
+    proposed_tokens: list[float] | np.ndarray,
+    *,
+    draft_step_ms: list[float] | np.ndarray | None = None,
+    target_verify_ms: list[float] | np.ndarray | None = None,
+    draft_kl_divs: list[float] | np.ndarray | None = None,
+    target_cost_ratio: float = 4.0,
+    min_acceptance_rate: float = 0.45,
+    min_speedup: float = 1.20,
+    max_draft_kl: float = 0.25,
+) -> dict[str, Any]:
+    """Audit draft-verify speculative rollout acceptance, speedup, KL drift, and routing gate."""
+    acc_arr = np.ascontiguousarray(
+        np.asarray(accepted_tokens, dtype=np.float64)
+    ).reshape(-1)
+    prop_arr = np.ascontiguousarray(
+        np.asarray(proposed_tokens, dtype=np.float64)
+    ).reshape(-1)
+    if acc_arr.shape != prop_arr.shape:
+        raise ValueError("accepted_tokens and proposed_tokens must have matching shape")
+    n = int(acc_arr.shape[0])
+
+    d_arr: np.ndarray | None = None
+    t_arr: np.ndarray | None = None
+    if draft_step_ms is not None:
+        d_arr = np.ascontiguousarray(
+            np.asarray(draft_step_ms, dtype=np.float64)
+        ).reshape(-1)
+        if int(d_arr.shape[0]) != n:
+            raise ValueError("draft_step_ms length must match accepted_tokens")
+    if target_verify_ms is not None:
+        t_arr = np.ascontiguousarray(
+            np.asarray(target_verify_ms, dtype=np.float64)
+        ).reshape(-1)
+        if int(t_arr.shape[0]) != n:
+            raise ValueError("target_verify_ms length must match accepted_tokens")
+    kl_arr: np.ndarray | None = None
+    if draft_kl_divs is not None:
+        kl_arr = np.ascontiguousarray(
+            np.asarray(draft_kl_divs, dtype=np.float64)
+        ).reshape(-1)
+        if int(kl_arr.shape[0]) != n:
+            raise ValueError("draft_kl_divs length must match accepted_tokens")
+
+    t_ratio = max(
+        1.0,
+        float(target_cost_ratio) if math.isfinite(float(target_cost_ratio)) else 4.0,
+    )
+    min_acc = min(
+        max(
+            (
+                float(min_acceptance_rate)
+                if math.isfinite(float(min_acceptance_rate))
+                else 0.45
+            ),
+            0.0,
+        ),
+        1.0,
+    )
+    min_spd = max(
+        0.5, float(min_speedup) if math.isfinite(float(min_speedup)) else 1.20
+    )
+    max_kl = max(
+        0.0, float(max_draft_kl) if math.isfinite(float(max_draft_kl)) else 0.25
+    )
+
+    if _RUST_AVAILABLE and hasattr(_rust_core, "compute_speculative_rollout_gate"):
+        raw = cast(
+            dict[str, Any],
+            _rust_core.compute_speculative_rollout_gate(
+                acc_arr,
+                prop_arr,
+                d_arr,
+                t_arr,
+                kl_arr,
+                t_ratio,
+                min_acc,
+                min_spd,
+                max_kl,
+            ),
+        )
+        raw["rust_accelerated"] = True
+        return raw
+
+    if n == 0:
+        empty = np.zeros((0,), dtype=np.float64)
+        return {
+            "step_acceptance_rates": empty,
+            "step_speedups": empty.copy(),
+            "mean_acceptance_rate": 0.0,
+            "mean_emitted_tokens": 1.0,
+            "realized_speedup": 1.0,
+            "mean_draft_kl": 0.0,
+            "max_draft_kl_observed": 0.0,
+            "recommended_draft_k": 4,
+            "verdict": "SPEC_FAST",
+            "num_steps": 0,
+            "rust_accelerated": False,
+        }
+
+    acc_list = acc_arr.tolist()
+    prop_list = prop_arr.tolist()
+    has_timing = d_arr is not None and t_arr is not None
+    d_list = d_arr.tolist() if has_timing and d_arr is not None else None
+    t_list = t_arr.tolist() if has_timing and t_arr is not None else None
+    kl_list = kl_arr.tolist() if kl_arr is not None else None
+
+    step_acceptance_rates: list[float] = []
+    step_speedups: list[float] = []
+    sum_acc = 0.0
+    sum_prop = 0.0
+    sum_emitted = 0.0
+    sum_spec = 0.0
+    sum_base = 0.0
+    sum_kl = 0.0
+    max_kl_obs = 0.0
+
+    for i in range(n):
+        pv = float(prop_list[i])
+        prop = max(1.0, pv) if math.isfinite(pv) else 1.0
+        av = float(acc_list[i])
+        acc = min(max(av if math.isfinite(av) else 0.0, 0.0), prop)
+        alpha = acc / prop
+        emitted = acc + 1.0
+        if d_list is not None and t_list is not None:
+            dv = float(d_list[i])
+            tv = float(t_list[i])
+            d_ms = max(0.0, dv) if math.isfinite(dv) else 0.0
+            t_ms = max(1e-6, tv) if math.isfinite(tv) else 1e-6
+            spec_cost = max(d_ms + t_ms, 1e-6)
+            base_cost = emitted * t_ms
+        else:
+            spec_cost = prop + t_ratio
+            base_cost = emitted * t_ratio
+        spd = base_cost / spec_cost
+        if kl_list is not None:
+            kv = float(kl_list[i])
+            kl = max(0.0, kv) if math.isfinite(kv) else 0.0
+        else:
+            kl = 0.0
+
+        step_acceptance_rates.append(alpha)
+        step_speedups.append(spd)
+        sum_acc += acc
+        sum_prop += prop
+        sum_emitted += emitted
+        sum_spec += spec_cost
+        sum_base += base_cost
+        sum_kl += kl
+        if kl > max_kl_obs:
+            max_kl_obs = kl
+
+    nf = float(n)
+    mean_acceptance_rate = (sum_acc / sum_prop) if sum_prop > 1e-12 else 0.0
+    mean_emitted_tokens = sum_emitted / nf
+    realized_speedup = (sum_base / sum_spec) if sum_spec > 1e-12 else 1.0
+    mean_draft_kl = sum_kl / nf
+    mean_k = sum_prop / nf
+
+    if (
+        mean_acceptance_rate < min_acc * 0.65
+        or realized_speedup < 1.0
+        or mean_draft_kl > max_kl * 2.0
+    ):
+        verdict = "DISABLE_DRAFT"
+    elif (
+        mean_acceptance_rate < min_acc
+        or realized_speedup < min_spd
+        or mean_draft_kl > max_kl
+    ):
+        verdict = "SPEC_DEGRADED"
+    else:
+        verdict = "SPEC_FAST"
+
+    if verdict == "DISABLE_DRAFT":
+        recommended_draft_k = 0
+    elif mean_acceptance_rate >= 0.75 and realized_speedup >= min_spd:
+        recommended_draft_k = min(max(int(math.floor(mean_k * 1.25 + 0.5)), 1), 16)
+    elif verdict == "SPEC_DEGRADED":
+        recommended_draft_k = min(max(int(math.floor(mean_k * 0.5)), 1), 16)
+    else:
+        recommended_draft_k = min(max(int(math.floor(mean_k + 0.5)), 1), 16)
+
+    return {
+        "step_acceptance_rates": np.asarray(step_acceptance_rates, dtype=np.float64),
+        "step_speedups": np.asarray(step_speedups, dtype=np.float64),
+        "mean_acceptance_rate": mean_acceptance_rate,
+        "mean_emitted_tokens": mean_emitted_tokens,
+        "realized_speedup": realized_speedup,
+        "mean_draft_kl": mean_draft_kl,
+        "max_draft_kl_observed": max_kl_obs,
+        "recommended_draft_k": recommended_draft_k,
+        "verdict": verdict,
+        "num_steps": n,
+        "rust_accelerated": False,
+    }
+
+
 def compute_reward_statistics(rewards: list[float]) -> dict[str, float]:
     """Compute comprehensive reward statistics."""
     if _RUST_AVAILABLE:
@@ -3991,6 +4415,12 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
     moe_exp = np.exp(moe_logits - np.max(moe_logits, axis=-1, keepdims=True))
     moe_probs = (moe_exp / np.sum(moe_exp, axis=-1, keepdims=True)).astype(np.float64)
     moe_mask = (rng.random(2048) > 0.10).astype(np.float64)
+    rb_think = rng.uniform(128.0, 2200.0, size=(8192,)).astype(np.float64)
+    rb_ans = rng.uniform(40.0, 320.0, size=(8192,)).astype(np.float64)
+    rb_rew = (rng.random(8192) > 0.35).astype(np.float64)
+    spec_prop = np.full((8192,), 5.0, dtype=np.float64)
+    spec_acc = rng.integers(0, 6, size=(8192,)).astype(np.float64)
+    spec_kl = rng.uniform(0.0, 0.25, size=(8192,)).astype(np.float64)
 
     workloads: list[tuple[str, Any, Any]] = [
         (
@@ -4439,6 +4869,63 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
                 )
             ),
         ),
+        (
+            "compute_reasoning_budget_efficiency",
+            lambda: compute_reasoning_budget_efficiency(
+                rb_think,
+                answer_tokens=rb_ans,
+                rewards=rb_rew,
+                default_budget=1024.0,
+                overthink_ratio_threshold=1.25,
+                efficiency_bonus_weight=0.15,
+                pass_threshold=0.5,
+            ),
+            lambda a, b: float(
+                max(
+                    float(
+                        np.max(
+                            np.abs(
+                                np.asarray(a["shaped_rewards"], dtype=np.float64)
+                                - np.asarray(b["shaped_rewards"], dtype=np.float64)
+                            )
+                        )
+                    ),
+                    abs(float(a["p95_utilization"]) - float(b["p95_utilization"])),
+                    abs(
+                        float(a["recommended_budget"]) - float(b["recommended_budget"])
+                    ),
+                )
+            ),
+        ),
+        (
+            "compute_speculative_rollout_gate",
+            lambda: compute_speculative_rollout_gate(
+                spec_acc,
+                spec_prop,
+                draft_kl_divs=spec_kl,
+                target_cost_ratio=4.0,
+                min_acceptance_rate=0.45,
+                min_speedup=1.20,
+                max_draft_kl=0.25,
+            ),
+            lambda a, b: float(
+                max(
+                    float(
+                        np.max(
+                            np.abs(
+                                np.asarray(a["step_speedups"], dtype=np.float64)
+                                - np.asarray(b["step_speedups"], dtype=np.float64)
+                            )
+                        )
+                    ),
+                    abs(float(a["realized_speedup"]) - float(b["realized_speedup"])),
+                    abs(
+                        float(a["mean_acceptance_rate"])
+                        - float(b["mean_acceptance_rate"])
+                    ),
+                )
+            ),
+        ),
     ]
 
     kernels: dict[str, dict[str, float]] = {}
@@ -4488,6 +4975,8 @@ __all__ = [
     "compute_rollout_mismatch_calibration",
     "compute_async_staleness_weights",
     "compute_moe_router_health",
+    "compute_reasoning_budget_efficiency",
+    "compute_speculative_rollout_gate",
     "compute_gae",
     "batch_compute_gae",
     "normalize_rewards",

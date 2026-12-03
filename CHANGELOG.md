@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Adaptive Reasoning-Budget / Thinking-Token Controller & Speculative Draft-Verify Rollout Gate** (`stateset_agents/training/reasoning_and_speculative.py`, `stateset_agents/training/frontier_rl.py`, `stateset_agents/cli_frontier.py`):
+  - Added zero-eager-`torch` `ReasoningBudgetConfig`, `ReasoningBudgetReport`, `evaluate_reasoning_budget` (thinking-token budget utilization, p95 utilization, overthinking waste quantification, efficiency-calibrated reward deltas preserving `length_penalty == 0.0` on outcome rubrics, adaptive next-round budget sizing, and `BUDGET_OPTIMAL` / `BUDGET_WARN` / `UNDER_BUDGETED` / `OVERTHINKING_COLLAPSE` verdicts), and `SpeculativeRolloutConfig`, `SpeculativeRolloutReport`, `assess_speculative_rollout` (draft-verify acceptance rate, realized wall-clock speedup factor, draft-target KL drift audit, adaptive draft horizon `recommended_draft_k`, and fail-closed `SPEC_FAST` / `SPEC_DEGRADED` / `DISABLE_DRAFT` routing gate).
+  - Wired per-round `reasoning_budget_verdict`, `reasoning_budget_utilization`, and `reasoning_recommended_budget` telemetry on `FrontierRLRoundSummary`, keyword-only `reasoning_target_budget` and `reasoning_efficiency_weight` into `FrontierRLRunner.train_client_matters`, and `--reasoning-target-budget`, `--reasoning-efficiency-weight`, and `--reasoning-spec-proof` CLI flags.
+- **Rust Core `stateset_rl_core` v0.13.0 — 28 Rayon-Parallel Native Kernels** (`rust_core/`, `stateset_agents/core/rust_accelerator.py`):
+  - Added zero-copy `compute_reasoning_budget_efficiency` (**18.11x** vs. NumPy fallback, `0.00e+00` max abs error) and `compute_speculative_rollout_gate` (**67.85x** vs. NumPy fallback, `0.00e+00` max abs error) with bit-exact Python/NumPy fallbacks — **47/47** native Cargo tests passing and all **28** kernels benchmarked in `stateset-agents rl --rust-bench`.
+- **14-Section Tamper-Evident `benchmark-rl` Scorecard** (`stateset_agents/evaluation/rl_benchmark.py`, `stateset_agents/cli_frontier.py`, `benchmark_results/controlled_frontier_rl/v1_12_reasoning_spec_scorecard/`):
+  - Added deterministic Section 13 (`ReasoningSpecProofResult`, `--reasoning-spec-proof`), shifting the 28-kernel Rust micro-benchmark to Section 14: Adaptive Reasoning-Budget Controller separates `BUDGET_OPTIMAL` (`util=0.42`) from `OVERTHINKING_COLLAPSE` (`88.3%` wasted thinking tokens, tightening budget `1024 -> 768`) with a live efficiency-shaped PyTorch update (Param Δ L2 `0.452569`), while the Speculative Draft-Verify Gate separates `SPEC_FAST` (`93.8%` acc, `2.38x`, `K=5`), `SPEC_DEGRADED` (`1.25x`), and `DISABLE_DRAFT` (`0.62x`, `K=0`).
+- **3D Weight Studio Live RL Cockpit v1.12, 64 Stdio / 57 HTTP MCP Tools & `@stateset/agents@1.12.0` Parity** (`stateset_agents/weight_studio/{router,mcp_bridge}.py`, `static/js/autopilot_panel.js`, `stateset_agents/mcp_server.py`, `npm/`):
+  - Added `POST /api/weight-studio/rl/reasoning-budget`, `POST /api/weight-studio/rl/speculative-gate`, Live Cockpit v1.12 Reason+Spec proof badge card, read-only `studio_reasoning_budget` and `studio_speculative_gate` across HTTP MCP (**57** canonical tools) & Stdio MCP (**64** annotated tools), and typed `evaluateReasoningBudget` / `assessSpeculativeRollout` methods plus `include_reasoning_spec_proof` support in `@stateset/agents@1.12.0`.
+  - Ratcheted strict `mypy` allowlist coverage to **435/435** packaged Python modules (`ALLOWLIST_FLOOR = 435`).
+
 ## [1.11.0] - 2026-12-02 — Disaggregated Async Policy-Lag Staleness Decay, MoE Router Collapse Guard & Rust Core v0.12.0 (26 Kernels)
 
 ### Added

@@ -1709,6 +1709,7 @@ def studio_rl_benchmark(
     include_preference_ensemble_proof: bool = True,
     include_prm_mismatch_proof: bool = True,
     include_async_moe_proof: bool = True,
+    include_reasoning_spec_proof: bool = True,
 ) -> dict[str, Any]:
     """Run a controlled multi-algorithm RL benchmark scorecard (dr_cispo vs gspo vs dapo vs grpo)."""
     rt = None
@@ -1747,6 +1748,7 @@ def studio_rl_benchmark(
             include_preference_ensemble_proof=bool(include_preference_ensemble_proof),
             include_prm_mismatch_proof=bool(include_prm_mismatch_proof),
             include_async_moe_proof=bool(include_async_moe_proof),
+            include_reasoning_spec_proof=bool(include_reasoning_spec_proof),
         )
         scorecard = run_rl_benchmark(cfg)
         payload = scorecard.to_dict()
@@ -2442,6 +2444,104 @@ def studio_moe_router_health(
         return _studio_err(exc, rt)
 
 
+def studio_reasoning_budget(
+    thinking_tokens: list[float],
+    answer_tokens: list[float] | None = None,
+    rewards: list[float] | None = None,
+    target_budgets: list[float] | None = None,
+    default_budget: float = 1024.0,
+    overthink_ratio_threshold: float = 1.25,
+    efficiency_bonus_weight: float = 0.15,
+    pass_threshold: float = 0.5,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Evaluate adaptive reasoning-token budget efficiency & overthinking waste via Rust v0.13.0."""
+    rt = None
+    try:
+        from stateset_agents.training.reasoning_and_speculative import (
+            evaluate_reasoning_budget,
+        )
+
+        rt = _get_mcp_studio_runtime(workspace)
+        if not isinstance(thinking_tokens, list) or not thinking_tokens:
+            raise ValueError("thinking_tokens must be a non-empty list")
+        return evaluate_reasoning_budget(
+            [float(x) for x in thinking_tokens],
+            answer_tokens=(
+                [float(x) for x in answer_tokens]
+                if isinstance(answer_tokens, list)
+                else None
+            ),
+            rewards=[float(x) for x in rewards] if isinstance(rewards, list) else None,
+            target_budgets=(
+                [float(x) for x in target_budgets]
+                if isinstance(target_budgets, list)
+                else None
+            ),
+            default_budget=float(default_budget),
+            overthink_ratio_threshold=float(overthink_ratio_threshold),
+            efficiency_bonus_weight=float(efficiency_bonus_weight),
+            pass_threshold=float(pass_threshold),
+        ).to_dict()
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
+def studio_speculative_gate(
+    accepted_tokens: list[float],
+    proposed_tokens: list[float],
+    draft_step_ms: list[float] | None = None,
+    target_verify_ms: list[float] | None = None,
+    draft_kl_divs: list[float] | None = None,
+    target_cost_ratio: float = 4.0,
+    min_acceptance_rate: float = 0.45,
+    min_speedup: float = 1.20,
+    max_draft_kl: float = 0.25,
+    workspace: str = "",
+) -> dict[str, Any]:
+    """Audit speculative draft-verify rollout acceptance, speedup & KL drift gate via Rust v0.13.0."""
+    rt = None
+    try:
+        from stateset_agents.training.reasoning_and_speculative import (
+            assess_speculative_rollout,
+        )
+
+        rt = _get_mcp_studio_runtime(workspace)
+        if (
+            not isinstance(accepted_tokens, list)
+            or not isinstance(proposed_tokens, list)
+            or not accepted_tokens
+        ):
+            raise ValueError(
+                "accepted_tokens and proposed_tokens must be non-empty lists"
+            )
+        return assess_speculative_rollout(
+            [float(x) for x in accepted_tokens],
+            [float(x) for x in proposed_tokens],
+            draft_step_ms=(
+                [float(x) for x in draft_step_ms]
+                if isinstance(draft_step_ms, list)
+                else None
+            ),
+            target_verify_ms=(
+                [float(x) for x in target_verify_ms]
+                if isinstance(target_verify_ms, list)
+                else None
+            ),
+            draft_kl_divs=(
+                [float(x) for x in draft_kl_divs]
+                if isinstance(draft_kl_divs, list)
+                else None
+            ),
+            target_cost_ratio=float(target_cost_ratio),
+            min_acceptance_rate=float(min_acceptance_rate),
+            min_speedup=float(min_speedup),
+            max_draft_kl=float(max_draft_kl),
+        ).to_dict()
+    except Exception as exc:
+        return _studio_err(exc, rt)
+
+
 # ---------------------------------------------------------------------------
 # Live MCP Resources (stateset://studio/*)
 # ---------------------------------------------------------------------------
@@ -2805,6 +2905,8 @@ def create_server(*, workspace: str | Path | None = None) -> Any:
     mcp.tool(annotations=ro)(studio_rollout_mismatch)
     mcp.tool(annotations=ro)(studio_async_staleness)
     mcp.tool(annotations=ro)(studio_moe_router_health)
+    mcp.tool(annotations=ro)(studio_reasoning_budget)
+    mcp.tool(annotations=ro)(studio_speculative_gate)
 
     # Live MCP Resources (8)
     mcp.resource(

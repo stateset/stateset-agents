@@ -148,6 +148,30 @@ export interface RlBenchmarkRequest {
   include_preference_ensemble_proof?: boolean;
   include_prm_mismatch_proof?: boolean;
   include_async_moe_proof?: boolean;
+  include_reasoning_spec_proof?: boolean;
+}
+
+export interface ReasoningBudgetRequest {
+  thinking_tokens: number[];
+  answer_tokens?: number[];
+  rewards?: number[];
+  target_budgets?: number[];
+  default_budget?: number;
+  overthink_ratio_threshold?: number;
+  efficiency_bonus_weight?: number;
+  pass_threshold?: number;
+}
+
+export interface SpeculativeRolloutRequest {
+  accepted_tokens: number[];
+  proposed_tokens: number[];
+  draft_step_ms?: number[];
+  target_verify_ms?: number[];
+  draft_kl_divs?: number[];
+  target_cost_ratio?: number;
+  min_acceptance_rate?: number;
+  min_speedup?: number;
+  max_draft_kl?: number;
 }
 
 export interface AsyncStalenessRequest {
@@ -469,6 +493,14 @@ export class WeightStudioClient {
   ): Promise<T>;
   assessMoERouterHealth<T = Record<string, unknown>>(
     body: MoERouterHealthRequest,
+    options?: RequestOptions,
+  ): Promise<T>;
+  evaluateReasoningBudget<T = Record<string, unknown>>(
+    body: ReasoningBudgetRequest,
+    options?: RequestOptions,
+  ): Promise<T>;
+  assessSpeculativeRollout<T = Record<string, unknown>>(
+    body: SpeculativeRolloutRequest,
     options?: RequestOptions,
   ): Promise<T>;
 }

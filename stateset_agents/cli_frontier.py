@@ -318,6 +318,19 @@ def frontier_rl(
         min=0,
         help="Maximum tolerated policy-version lag before hard-dropping stale async rollouts.",
     ),
+    reasoning_target_budget: float | None = typer.Option(
+        None,
+        "--reasoning-target-budget",
+        min=1.0,
+        help="Optional target thinking-token budget for adaptive reasoning-budget efficiency shaping.",
+    ),
+    reasoning_efficiency_weight: float = typer.Option(
+        0.15,
+        "--reasoning-efficiency-weight",
+        min=0.0,
+        max=1.0,
+        help="Weight on reasoning-budget efficiency reward delta when --reasoning-target-budget is set.",
+    ),
 ) -> None:
     """Preview, export cluster launch bundles, or execute rank-64 Dr. GRPO + CISPO RL."""
     from stateset_agents.core.client_matter_sandbox import load_client_matter_tasks
@@ -441,6 +454,8 @@ def frontier_rl(
                 rollout_mismatch_tis_cap=rollout_mismatch_tis_cap,
                 async_staleness_half_life=async_staleness_half_life,
                 async_staleness_max_lag=async_staleness_max_lag,
+                reasoning_target_budget=reasoning_target_budget,
+                reasoning_efficiency_weight=reasoning_efficiency_weight,
             )
             typer.echo(json.dumps(result.to_dict(), indent=2))
             return
@@ -808,6 +823,11 @@ def benchmark_rl(
         "--async-moe-proof/--no-async-moe-proof",
         help="Include disaggregated async staleness decay and MoE expert router load-balancing collapse guard proof.",
     ),
+    reasoning_spec_proof: bool = typer.Option(
+        True,
+        "--reasoning-spec-proof/--no-reasoning-spec-proof",
+        help="Include adaptive reasoning-budget controller and speculative draft-verify rollout gate proof.",
+    ),
 ) -> None:
     """Run a controlled multi-algorithm RL benchmark scorecard (dr_cispo vs gspo vs dapo vs grpo)."""
     from stateset_agents.evaluation.rl_benchmark import (
@@ -836,6 +856,7 @@ def benchmark_rl(
             include_preference_ensemble_proof=preference_ensemble_proof,
             include_prm_mismatch_proof=prm_mismatch_proof,
             include_async_moe_proof=async_moe_proof,
+            include_reasoning_spec_proof=reasoning_spec_proof,
         )
         scorecard = run_rl_benchmark(cfg, output_dir=output_dir)
         if as_markdown:

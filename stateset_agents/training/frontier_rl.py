@@ -537,6 +537,9 @@ class FrontierRLRoundSummary:
     async_staleness_verdict: str = "FRESH"
     async_staleness_mean_weight: float = 1.0
     async_staleness_dropped: int = 0
+    reasoning_budget_verdict: str = "BUDGET_OPTIMAL"
+    reasoning_budget_utilization: float = 0.0
+    reasoning_recommended_budget: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1786,6 +1789,8 @@ class FrontierRLRunner:
         rollout_mismatch_tis_cap: float = 2.0,
         async_staleness_half_life: float | None = None,
         async_staleness_max_lag: int = 4,
+        reasoning_target_budget: float | None = None,
+        reasoning_efficiency_weight: float = 0.15,
     ) -> FrontierRLResult:
         """Execute multi-round rank-64 RL over StateSet Client Matter Sandboxes."""
         if rounds < 1:
@@ -2076,6 +2081,15 @@ class FrontierRLRunner:
                 "SYNC_REQUIRED": 2,
             }
             worst_staleness_verdict = "FRESH"
+            round_budget_utils: list[float] = []
+            round_rec_budgets: list[float] = []
+            budget_severity = {
+                "BUDGET_OPTIMAL": 0,
+                "BUDGET_WARN": 1,
+                "UNDER_BUDGETED": 2,
+                "OVERTHINKING_COLLAPSE": 3,
+            }
+            worst_budget_verdict = "BUDGET_OPTIMAL"
             entropy_severity = {
                 "HEALTHY": 0,
                 "CLIP_SATURATED": 1,
@@ -2277,6 +2291,32 @@ class FrontierRLRunner:
                             round_rescued_dynamic += 1
                         elif rescue.rescue_mode == "verified_replay":
                             round_rescued_replay += 1
+
+                if (
+                    reasoning_target_budget is not None
+                    and float(reasoning_target_budget) > 0.0
+                ):
+                    from stateset_agents.training.reasoning_and_speculative import (
+                        evaluate_reasoning_budget,
+                    )
+
+                    sample_think_lens = [
+                        float(sum(1 for m in s.response_mask if float(m) > 0.0))
+                        for s in group_samples
+                    ]
+                    rb_rep = evaluate_reasoning_budget(
+                        sample_think_lens,
+                        rewards=group_rewards,
+                        default_budget=float(reasoning_target_budget),
+                        efficiency_bonus_weight=float(reasoning_efficiency_weight),
+                    )
+                    round_budget_utils.append(float(rb_rep.mean_utilization))
+                    round_rec_budgets.append(float(rb_rep.recommended_budget))
+                    if budget_severity.get(rb_rep.verdict, 0) > budget_severity.get(
+                        worst_budget_verdict, 0
+                    ):
+                        worst_budget_verdict = rb_rep.verdict
+                    group_rewards = list(rb_rep.shaped_rewards)
 
                 (
                     advantages,
@@ -2700,6 +2740,17 @@ class FrontierRLRunner:
                     else 1.0
                 ),
                 async_staleness_dropped=round_staleness_dropped,
+                reasoning_budget_verdict=worst_budget_verdict,
+                reasoning_budget_utilization=(
+                    round(sum(round_budget_utils) / len(round_budget_utils), 6)
+                    if round_budget_utils
+                    else 0.0
+                ),
+                reasoning_recommended_budget=(
+                    round(sum(round_rec_budgets) / len(round_rec_budgets), 2)
+                    if round_rec_budgets
+                    else 0.0
+                ),
             )
             round_summaries.append(summary)
 

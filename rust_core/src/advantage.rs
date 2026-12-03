@@ -3768,6 +3768,362 @@ pub fn compute_moe_router_health_internal(
     }
 }
 
+/// Output of Adaptive Reasoning-Budget / Thinking-Token Efficiency Controller.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReasoningBudgetResult {
+    pub utilizations: Vec<f64>,
+    pub think_shares: Vec<f64>,
+    pub efficiency_deltas: Vec<f64>,
+    pub shaped_rewards: Vec<f64>,
+    pub overthinking_mask: Vec<bool>,
+    pub mean_thinking_tokens: f64,
+    pub mean_utilization: f64,
+    pub p95_utilization: f64,
+    pub overthinking_fraction: f64,
+    pub wasted_thinking_tokens: f64,
+    pub wasted_thinking_fraction: f64,
+    pub pass_rate: f64,
+    pub mean_pass_thinking_tokens: f64,
+    pub recommended_budget: f64,
+    pub verdict: String,
+    pub num_samples: usize,
+}
+
+/// Evaluate reasoning-token budget utilization, overthinking waste, efficiency-calibrated
+/// reward deltas (preserving length-penalty-free outcome rubrics), and adaptive budget
+/// sizing -> ``BUDGET_OPTIMAL`` / ``BUDGET_WARN`` / ``UNDER_BUDGETED`` / ``OVERTHINKING_COLLAPSE``.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_reasoning_budget_efficiency_internal(
+    thinking_tokens: &[f64],
+    answer_tokens: &[f64],
+    rewards: &[f64],
+    target_budgets: &[f64],
+    default_budget: f64,
+    overthink_ratio_threshold: f64,
+    efficiency_bonus_weight: f64,
+    pass_threshold: f64,
+) -> ReasoningBudgetResult {
+    let n = thinking_tokens.len().min(rewards.len());
+    let def_b = sanitize_f64(default_budget).max(1.0);
+    if n == 0 {
+        return ReasoningBudgetResult {
+            utilizations: vec![],
+            think_shares: vec![],
+            efficiency_deltas: vec![],
+            shaped_rewards: vec![],
+            overthinking_mask: vec![],
+            mean_thinking_tokens: 0.0,
+            mean_utilization: 0.0,
+            p95_utilization: 0.0,
+            overthinking_fraction: 0.0,
+            wasted_thinking_tokens: 0.0,
+            wasted_thinking_fraction: 0.0,
+            pass_rate: 0.0,
+            mean_pass_thinking_tokens: 0.0,
+            recommended_budget: def_b,
+            verdict: "BUDGET_OPTIMAL".to_string(),
+            num_samples: 0,
+        };
+    }
+
+    let over_thresh = sanitize_f64(overthink_ratio_threshold).max(1e-3);
+    let eff_w = sanitize_f64(efficiency_bonus_weight).clamp(0.0, 1.0);
+    let pass_t = sanitize_f64(pass_threshold).clamp(0.0, 1.0);
+    let has_ans = answer_tokens.len() >= n;
+    let has_budgets = target_budgets.len() >= n;
+
+    let eval_row = |i: usize| -> (f64, f64, f64, f64, bool, f64, f64, bool) {
+        let think = sanitize_f64(thinking_tokens[i]).max(0.0);
+        let ans = if has_ans {
+            sanitize_f64(answer_tokens[i]).max(0.0)
+        } else {
+            0.0
+        };
+        let rew = sanitize_f64(rewards[i]);
+        let budget = if has_budgets {
+            sanitize_f64(target_budgets[i]).max(1.0)
+        } else {
+            def_b
+        };
+        let util = think / budget;
+        let share = think / (think + ans).max(1.0);
+        let passed = rew >= pass_t;
+        let over = util > over_thresh;
+        let eff_delta = if passed {
+            eff_w * (1.0 - util).clamp(-1.0, 1.0)
+        } else if over {
+            -eff_w * (util - over_thresh).min(1.0)
+        } else {
+            0.0
+        };
+        let shaped = rew + eff_delta;
+        let wasted = if over {
+            if passed {
+                (think - budget).max(0.0)
+            } else {
+                think
+            }
+        } else {
+            0.0
+        };
+        (util, share, eff_delta, shaped, over, think, wasted, passed)
+    };
+
+    let rows: Vec<(f64, f64, f64, f64, bool, f64, f64, bool)> = if n >= 2048 {
+        (0..n).into_par_iter().map(eval_row).collect()
+    } else {
+        (0..n).map(eval_row).collect()
+    };
+
+    let mut utilizations = Vec::with_capacity(n);
+    let mut think_shares = Vec::with_capacity(n);
+    let mut efficiency_deltas = Vec::with_capacity(n);
+    let mut shaped_rewards = Vec::with_capacity(n);
+    let mut overthinking_mask = Vec::with_capacity(n);
+
+    let mut sum_think = 0.0_f64;
+    let mut sum_util = 0.0_f64;
+    let mut sum_wasted = 0.0_f64;
+    let mut over_cnt = 0usize;
+    let mut pass_cnt = 0usize;
+    let mut sum_pass_think = 0.0_f64;
+
+    for (util, share, eff_delta, shaped, over, think, wasted, passed) in rows {
+        utilizations.push(util);
+        think_shares.push(share);
+        efficiency_deltas.push(eff_delta);
+        shaped_rewards.push(shaped);
+        overthinking_mask.push(over);
+        sum_think += think;
+        sum_util += util;
+        sum_wasted += wasted;
+        if over {
+            over_cnt += 1;
+        }
+        if passed {
+            pass_cnt += 1;
+            sum_pass_think += think;
+        }
+    }
+
+    let nf = n as f64;
+    let mean_thinking_tokens = sum_think / nf;
+    let mean_utilization = sum_util / nf;
+    let mut sorted_u = utilizations.clone();
+    sorted_u.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let p95_idx = (((n - 1) as f64) * 0.95 + 0.5).floor() as usize;
+    let p95_utilization = sorted_u[p95_idx.min(n - 1)];
+
+    let overthinking_fraction = (over_cnt as f64) / nf;
+    let wasted_thinking_fraction = if sum_think > 1e-12 {
+        (sum_wasted / sum_think).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let pass_rate = (pass_cnt as f64) / nf;
+    let mean_pass_thinking_tokens = if pass_cnt > 0 {
+        sum_pass_think / (pass_cnt as f64)
+    } else {
+        0.0
+    };
+
+    let verdict = if overthinking_fraction >= 0.40 || wasted_thinking_fraction >= 0.45 {
+        "OVERTHINKING_COLLAPSE"
+    } else if pass_rate < 0.30 && mean_utilization >= 0.90 {
+        "UNDER_BUDGETED"
+    } else if overthinking_fraction >= 0.20 || wasted_thinking_fraction >= 0.25 {
+        "BUDGET_WARN"
+    } else {
+        "BUDGET_OPTIMAL"
+    };
+
+    let recommended_budget = if overthinking_fraction >= 0.30 || wasted_thinking_fraction >= 0.35 {
+        (def_b * 0.75).max(64.0)
+    } else if pass_rate < 0.30 && mean_utilization >= 0.90 {
+        def_b * 1.5
+    } else if pass_cnt > 0 {
+        (0.70 * def_b + 0.30 * (mean_pass_thinking_tokens * 1.15).max(64.0)).max(64.0)
+    } else {
+        def_b
+    };
+
+    ReasoningBudgetResult {
+        utilizations,
+        think_shares,
+        efficiency_deltas,
+        shaped_rewards,
+        overthinking_mask,
+        mean_thinking_tokens,
+        mean_utilization,
+        p95_utilization,
+        overthinking_fraction,
+        wasted_thinking_tokens: sum_wasted,
+        wasted_thinking_fraction,
+        pass_rate,
+        mean_pass_thinking_tokens,
+        recommended_budget,
+        verdict: verdict.to_string(),
+        num_samples: n,
+    }
+}
+
+/// Output of Speculative / Draft-Verify Rollout Acceleration Gate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpeculativeRolloutResult {
+    pub step_acceptance_rates: Vec<f64>,
+    pub step_speedups: Vec<f64>,
+    pub mean_acceptance_rate: f64,
+    pub mean_emitted_tokens: f64,
+    pub realized_speedup: f64,
+    pub mean_draft_kl: f64,
+    pub max_draft_kl_observed: f64,
+    pub recommended_draft_k: usize,
+    pub verdict: String,
+    pub num_steps: usize,
+}
+
+/// Evaluate draft-verify speculative rollout acceptance rate, realized wall-clock speedup,
+/// draft-target KL drift, adaptive draft horizon ``recommended_draft_k``, and fail-closed
+/// ``SPEC_FAST`` / ``SPEC_DEGRADED`` / ``DISABLE_DRAFT`` routing verdict.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_speculative_rollout_gate_internal(
+    accepted_tokens: &[f64],
+    proposed_tokens: &[f64],
+    draft_step_ms: &[f64],
+    target_verify_ms: &[f64],
+    draft_kl_divs: &[f64],
+    target_cost_ratio: f64,
+    min_acceptance_rate: f64,
+    min_speedup: f64,
+    max_draft_kl: f64,
+) -> SpeculativeRolloutResult {
+    let n = accepted_tokens.len().min(proposed_tokens.len());
+    if n == 0 {
+        return SpeculativeRolloutResult {
+            step_acceptance_rates: vec![],
+            step_speedups: vec![],
+            mean_acceptance_rate: 0.0,
+            mean_emitted_tokens: 1.0,
+            realized_speedup: 1.0,
+            mean_draft_kl: 0.0,
+            max_draft_kl_observed: 0.0,
+            recommended_draft_k: 4,
+            verdict: "SPEC_FAST".to_string(),
+            num_steps: 0,
+        };
+    }
+
+    let t_ratio = sanitize_f64(target_cost_ratio).max(1.0);
+    let min_acc = sanitize_f64(min_acceptance_rate).clamp(0.0, 1.0);
+    let min_spd = sanitize_f64(min_speedup).max(0.5);
+    let max_kl = sanitize_f64(max_draft_kl).max(0.0);
+    let has_timing = draft_step_ms.len() >= n && target_verify_ms.len() >= n;
+    let has_kl = draft_kl_divs.len() >= n;
+
+    let eval_step = |i: usize| -> (f64, f64, f64, f64, f64, f64, f64, f64) {
+        let prop = sanitize_f64(proposed_tokens[i]).max(1.0);
+        let acc = sanitize_f64(accepted_tokens[i]).clamp(0.0, prop);
+        let alpha = acc / prop;
+        let emitted = acc + 1.0;
+        let (spec_cost, base_cost) = if has_timing {
+            let d_ms = sanitize_f64(draft_step_ms[i]).max(0.0);
+            let t_ms = sanitize_f64(target_verify_ms[i]).max(1e-6);
+            ((d_ms + t_ms).max(1e-6), emitted * t_ms)
+        } else {
+            (prop + t_ratio, emitted * t_ratio)
+        };
+        let spd = base_cost / spec_cost;
+        let kl = if has_kl {
+            sanitize_f64(draft_kl_divs[i]).max(0.0)
+        } else {
+            0.0
+        };
+        (alpha, spd, acc, prop, emitted, spec_cost, base_cost, kl)
+    };
+
+    let rows: Vec<(f64, f64, f64, f64, f64, f64, f64, f64)> = if n >= 2048 {
+        (0..n).into_par_iter().map(eval_step).collect()
+    } else {
+        (0..n).map(eval_step).collect()
+    };
+
+    let mut step_acceptance_rates = Vec::with_capacity(n);
+    let mut step_speedups = Vec::with_capacity(n);
+    let mut sum_acc = 0.0_f64;
+    let mut sum_prop = 0.0_f64;
+    let mut sum_emitted = 0.0_f64;
+    let mut sum_spec = 0.0_f64;
+    let mut sum_base = 0.0_f64;
+    let mut sum_kl = 0.0_f64;
+    let mut max_kl_obs = 0.0_f64;
+
+    for (alpha, spd, acc, prop, emitted, spec_cost, base_cost, kl) in rows {
+        step_acceptance_rates.push(alpha);
+        step_speedups.push(spd);
+        sum_acc += acc;
+        sum_prop += prop;
+        sum_emitted += emitted;
+        sum_spec += spec_cost;
+        sum_base += base_cost;
+        sum_kl += kl;
+        if kl > max_kl_obs {
+            max_kl_obs = kl;
+        }
+    }
+
+    let nf = n as f64;
+    let mean_acceptance_rate = if sum_prop > 1e-12 {
+        sum_acc / sum_prop
+    } else {
+        0.0
+    };
+    let mean_emitted_tokens = sum_emitted / nf;
+    let realized_speedup = if sum_spec > 1e-12 {
+        sum_base / sum_spec
+    } else {
+        1.0
+    };
+    let mean_draft_kl = sum_kl / nf;
+    let mean_k = sum_prop / nf;
+
+    let verdict = if mean_acceptance_rate < min_acc * 0.65
+        || realized_speedup < 1.0
+        || mean_draft_kl > max_kl * 2.0
+    {
+        "DISABLE_DRAFT"
+    } else if mean_acceptance_rate < min_acc
+        || realized_speedup < min_spd
+        || mean_draft_kl > max_kl
+    {
+        "SPEC_DEGRADED"
+    } else {
+        "SPEC_FAST"
+    };
+
+    let recommended_draft_k = if verdict == "DISABLE_DRAFT" {
+        0usize
+    } else if mean_acceptance_rate >= 0.75 && realized_speedup >= min_spd {
+        ((mean_k * 1.25).round() as usize).clamp(1, 16)
+    } else if verdict == "SPEC_DEGRADED" {
+        ((mean_k * 0.5).floor() as usize).clamp(1, 16)
+    } else {
+        (mean_k.round() as usize).clamp(1, 16)
+    };
+
+    SpeculativeRolloutResult {
+        step_acceptance_rates,
+        step_speedups,
+        mean_acceptance_rate,
+        mean_emitted_tokens,
+        realized_speedup,
+        mean_draft_kl,
+        max_draft_kl_observed: max_kl_obs,
+        recommended_draft_k,
+        verdict: verdict.to_string(),
+        num_steps: n,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4440,5 +4796,76 @@ mod tests {
         assert!(bad.aux_loss_raw > 3.5);
         assert!(bad.load_gini > 0.70);
         assert_eq!(bad.dead_expert_indices, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn test_reasoning_budget_efficiency_optimal_vs_overthinking() {
+        // Concise passing rollouts under 1024-token budget
+        let ok = compute_reasoning_budget_efficiency_internal(
+            &[300.0, 420.0, 512.0, 480.0],
+            &[120.0, 140.0, 150.0, 130.0],
+            &[1.0, 1.0, 0.9, 0.85],
+            &[],
+            1024.0,
+            1.25,
+            0.15,
+            0.5,
+        );
+        assert_eq!(ok.verdict, "BUDGET_OPTIMAL");
+        assert!(ok.overthinking_fraction < 1e-12);
+        assert!(ok.shaped_rewards[0] > 1.0);
+        assert!(ok.mean_utilization < 0.50);
+
+        // Severe runaway overthinking + failed loops
+        let bad = compute_reasoning_budget_efficiency_internal(
+            &[2000.0, 2400.0, 1800.0, 2200.0],
+            &[80.0, 60.0, 90.0, 50.0],
+            &[0.0, 0.0, 1.0, 0.0],
+            &[],
+            1024.0,
+            1.25,
+            0.15,
+            0.5,
+        );
+        assert_eq!(bad.verdict, "OVERTHINKING_COLLAPSE");
+        assert!((bad.overthinking_fraction - 1.0).abs() < 1e-12);
+        assert!(bad.wasted_thinking_fraction > 0.70);
+        assert!(bad.recommended_budget < 1024.0);
+    }
+
+    #[test]
+    fn test_speculative_rollout_gate_fast_vs_disable() {
+        // High draft acceptance -> SPEC_FAST (>2x speedup)
+        let fast = compute_speculative_rollout_gate_internal(
+            &[4.0, 3.0, 4.0, 4.0],
+            &[4.0, 4.0, 4.0, 4.0],
+            &[],
+            &[],
+            &[0.02, 0.03, 0.01, 0.02],
+            4.0,
+            0.45,
+            1.20,
+            0.25,
+        );
+        assert_eq!(fast.verdict, "SPEC_FAST");
+        assert!(fast.mean_acceptance_rate > 0.90);
+        assert!(fast.realized_speedup > 2.20);
+        assert!(fast.recommended_draft_k >= 5);
+
+        // Drifted draft model -> DISABLE_DRAFT (<1x speedup & high KL)
+        let bad = compute_speculative_rollout_gate_internal(
+            &[0.0, 1.0, 0.0, 0.0],
+            &[4.0, 4.0, 4.0, 4.0],
+            &[],
+            &[],
+            &[0.80, 0.70, 0.90, 0.85],
+            4.0,
+            0.45,
+            1.20,
+            0.25,
+        );
+        assert_eq!(bad.verdict, "DISABLE_DRAFT");
+        assert!(bad.realized_speedup < 1.0);
+        assert_eq!(bad.recommended_draft_k, 0);
     }
 }

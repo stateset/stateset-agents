@@ -1684,6 +1684,9 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
                     body.get("include_prm_mismatch_proof", True)
                 ),
                 include_async_moe_proof=bool(body.get("include_async_moe_proof", True)),
+                include_reasoning_spec_proof=bool(
+                    body.get("include_reasoning_spec_proof", True)
+                ),
             )
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2739,6 +2742,126 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
             summary=(
                 f"MoE Router ({payload['num_experts']} experts): {payload['verdict']} · "
                 f"aux={payload['aux_loss_raw']:.3f} · gini={payload['load_gini']:.3f}"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
+    @api.post("/rl/reasoning-budget")
+    async def post_rl_reasoning_budget(request: Request) -> dict[str, Any]:
+        from ..training.reasoning_and_speculative import evaluate_reasoning_budget
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        thinking = body.get("thinking_tokens")
+        if not isinstance(thinking, list) or not thinking:
+            raise HTTPException(
+                status_code=400,
+                detail="thinking_tokens must be a non-empty list.",
+            )
+        raw_ans = body.get("answer_tokens")
+        raw_rew = body.get("rewards")
+        raw_bud = body.get("target_budgets")
+        try:
+            res = evaluate_reasoning_budget(
+                [float(x) for x in thinking],
+                answer_tokens=(
+                    [float(x) for x in raw_ans] if isinstance(raw_ans, list) else None
+                ),
+                rewards=(
+                    [float(x) for x in raw_rew] if isinstance(raw_rew, list) else None
+                ),
+                target_budgets=(
+                    [float(x) for x in raw_bud] if isinstance(raw_bud, list) else None
+                ),
+                default_budget=float(body.get("default_budget", 1024.0)),
+                overthink_ratio_threshold=float(
+                    body.get("overthink_ratio_threshold", 1.25)
+                ),
+                efficiency_bonus_weight=float(
+                    body.get("efficiency_bonus_weight", 0.15)
+                ),
+                pass_threshold=float(body.get("pass_threshold", 0.5)),
+            )
+            payload = res.to_dict()
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt = _rt()
+        rt.events.publish(
+            "rl_reasoning_budget",
+            source="studio_api",
+            tool="studio_reasoning_budget",
+            summary=(
+                f"Reasoning Budget: {payload['verdict']} · util={payload['mean_utilization']:.2f} · "
+                f"rec_budget={payload['recommended_budget']:.0f}"
+            ),
+            mutated=False,
+            pulse="forward",
+            payload=payload,
+        )
+        return payload
+
+    @api.post("/rl/speculative-gate")
+    async def post_rl_speculative_gate(request: Request) -> dict[str, Any]:
+        from ..training.reasoning_and_speculative import assess_speculative_rollout
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Payload must be a JSON object."
+            )
+        acc = body.get("accepted_tokens")
+        prop = body.get("proposed_tokens")
+        if not isinstance(acc, list) or not isinstance(prop, list) or not acc:
+            raise HTTPException(
+                status_code=400,
+                detail="accepted_tokens and proposed_tokens must be non-empty lists.",
+            )
+        raw_d = body.get("draft_step_ms")
+        raw_t = body.get("target_verify_ms")
+        raw_kl = body.get("draft_kl_divs")
+        try:
+            res = assess_speculative_rollout(
+                [float(x) for x in acc],
+                [float(x) for x in prop],
+                draft_step_ms=(
+                    [float(x) for x in raw_d] if isinstance(raw_d, list) else None
+                ),
+                target_verify_ms=(
+                    [float(x) for x in raw_t] if isinstance(raw_t, list) else None
+                ),
+                draft_kl_divs=(
+                    [float(x) for x in raw_kl] if isinstance(raw_kl, list) else None
+                ),
+                target_cost_ratio=float(body.get("target_cost_ratio", 4.0)),
+                min_acceptance_rate=float(body.get("min_acceptance_rate", 0.45)),
+                min_speedup=float(body.get("min_speedup", 1.20)),
+                max_draft_kl=float(body.get("max_draft_kl", 0.25)),
+            )
+            payload = res.to_dict()
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt = _rt()
+        rt.events.publish(
+            "rl_speculative_gate",
+            source="studio_api",
+            tool="studio_speculative_gate",
+            summary=(
+                f"Speculative Gate: {payload['verdict']} · acc={payload['mean_acceptance_rate']:.2f} · "
+                f"speedup={payload['realized_speedup']:.2f}x · K={payload['recommended_draft_k']}"
             ),
             mutated=False,
             pulse="forward",

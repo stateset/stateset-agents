@@ -589,6 +589,22 @@ export class WeightStudioClient {
       ...options,
     });
   }
+
+  evaluateReasoningBudget(body, options) {
+    return this._client.request("/api/weight-studio/rl/reasoning-budget", {
+      method: "POST",
+      body,
+      ...options,
+    });
+  }
+
+  assessSpeculativeRollout(body, options) {
+    return this._client.request("/api/weight-studio/rl/speculative-gate", {
+      method: "POST",
+      body,
+      ...options,
+    });
+  }
 }
 
 /** Typed JSON-RPC 2.0 client for the Streamable HTTP MCP endpoint. */

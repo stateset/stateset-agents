@@ -2124,6 +2124,155 @@ fn compute_moe_router_health<'py>(
     Ok(out)
 }
 
+/// Evaluate reasoning-token budget utilization, overthinking waste, efficiency-calibrated
+/// reward deltas, and adaptive next-round thinking budget sizing.
+#[pyfunction]
+#[pyo3(signature = (thinking_tokens, answer_tokens=None, rewards=None, target_budgets=None, default_budget=1024.0, overthink_ratio_threshold=1.25, efficiency_bonus_weight=0.15, pass_threshold=0.5))]
+#[allow(clippy::too_many_arguments)]
+fn compute_reasoning_budget_efficiency<'py>(
+    py: Python<'py>,
+    thinking_tokens: PyReadonlyArray1<'py, f64>,
+    answer_tokens: Option<PyReadonlyArray1<'py, f64>>,
+    rewards: Option<PyReadonlyArray1<'py, f64>>,
+    target_budgets: Option<PyReadonlyArray1<'py, f64>>,
+    default_budget: f64,
+    overthink_ratio_threshold: f64,
+    efficiency_bonus_weight: f64,
+    pass_threshold: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let to_vec1 = |arr: ndarray::ArrayView1<'_, f64>| -> Vec<f64> {
+        if let Some(sl) = arr.as_slice() {
+            sl.to_vec()
+        } else {
+            arr.iter().copied().collect()
+        }
+    };
+    let think_vec = to_vec1(thinking_tokens.as_array());
+    let ans_vec = match answer_tokens {
+        Some(a) => to_vec1(a.as_array()),
+        None => vec![],
+    };
+    let rew_vec = match rewards {
+        Some(r) => to_vec1(r.as_array()),
+        None => vec![1.0; think_vec.len()],
+    };
+    let bud_vec = match target_budgets {
+        Some(b) => to_vec1(b.as_array()),
+        None => vec![],
+    };
+
+    let res = py.detach(|| {
+        advantage::compute_reasoning_budget_efficiency_internal(
+            &think_vec,
+            &ans_vec,
+            &rew_vec,
+            &bud_vec,
+            default_budget,
+            overthink_ratio_threshold,
+            efficiency_bonus_weight,
+            pass_threshold,
+        )
+    });
+
+    let out = PyDict::new(py);
+    out.set_item("utilizations", Array1::from(res.utilizations).to_pyarray(py))?;
+    out.set_item("think_shares", Array1::from(res.think_shares).to_pyarray(py))?;
+    out.set_item(
+        "efficiency_deltas",
+        Array1::from(res.efficiency_deltas).to_pyarray(py),
+    )?;
+    out.set_item(
+        "shaped_rewards",
+        Array1::from(res.shaped_rewards).to_pyarray(py),
+    )?;
+    out.set_item("overthinking_mask", res.overthinking_mask)?;
+    out.set_item("mean_thinking_tokens", res.mean_thinking_tokens)?;
+    out.set_item("mean_utilization", res.mean_utilization)?;
+    out.set_item("p95_utilization", res.p95_utilization)?;
+    out.set_item("overthinking_fraction", res.overthinking_fraction)?;
+    out.set_item("wasted_thinking_tokens", res.wasted_thinking_tokens)?;
+    out.set_item("wasted_thinking_fraction", res.wasted_thinking_fraction)?;
+    out.set_item("pass_rate", res.pass_rate)?;
+    out.set_item("mean_pass_thinking_tokens", res.mean_pass_thinking_tokens)?;
+    out.set_item("recommended_budget", res.recommended_budget)?;
+    out.set_item("verdict", res.verdict)?;
+    out.set_item("num_samples", res.num_samples)?;
+    Ok(out)
+}
+
+/// Evaluate draft-verify speculative rollout acceptance rate, realized wall-clock speedup,
+/// draft-target KL drift, adaptive draft horizon, and fail-closed routing gate verdict.
+#[pyfunction]
+#[pyo3(signature = (accepted_tokens, proposed_tokens, draft_step_ms=None, target_verify_ms=None, draft_kl_divs=None, target_cost_ratio=4.0, min_acceptance_rate=0.45, min_speedup=1.20, max_draft_kl=0.25))]
+#[allow(clippy::too_many_arguments)]
+fn compute_speculative_rollout_gate<'py>(
+    py: Python<'py>,
+    accepted_tokens: PyReadonlyArray1<'py, f64>,
+    proposed_tokens: PyReadonlyArray1<'py, f64>,
+    draft_step_ms: Option<PyReadonlyArray1<'py, f64>>,
+    target_verify_ms: Option<PyReadonlyArray1<'py, f64>>,
+    draft_kl_divs: Option<PyReadonlyArray1<'py, f64>>,
+    target_cost_ratio: f64,
+    min_acceptance_rate: f64,
+    min_speedup: f64,
+    max_draft_kl: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let to_vec1 = |arr: ndarray::ArrayView1<'_, f64>| -> Vec<f64> {
+        if let Some(sl) = arr.as_slice() {
+            sl.to_vec()
+        } else {
+            arr.iter().copied().collect()
+        }
+    };
+    let acc_vec = to_vec1(accepted_tokens.as_array());
+    let prop_vec = to_vec1(proposed_tokens.as_array());
+    let d_ms_vec = match draft_step_ms {
+        Some(v) => to_vec1(v.as_array()),
+        None => vec![],
+    };
+    let t_ms_vec = match target_verify_ms {
+        Some(v) => to_vec1(v.as_array()),
+        None => vec![],
+    };
+    let kl_vec = match draft_kl_divs {
+        Some(v) => to_vec1(v.as_array()),
+        None => vec![],
+    };
+
+    let res = py.detach(|| {
+        advantage::compute_speculative_rollout_gate_internal(
+            &acc_vec,
+            &prop_vec,
+            &d_ms_vec,
+            &t_ms_vec,
+            &kl_vec,
+            target_cost_ratio,
+            min_acceptance_rate,
+            min_speedup,
+            max_draft_kl,
+        )
+    });
+
+    let out = PyDict::new(py);
+    out.set_item(
+        "step_acceptance_rates",
+        Array1::from(res.step_acceptance_rates).to_pyarray(py),
+    )?;
+    out.set_item(
+        "step_speedups",
+        Array1::from(res.step_speedups).to_pyarray(py),
+    )?;
+    out.set_item("mean_acceptance_rate", res.mean_acceptance_rate)?;
+    out.set_item("mean_emitted_tokens", res.mean_emitted_tokens)?;
+    out.set_item("realized_speedup", res.realized_speedup)?;
+    out.set_item("mean_draft_kl", res.mean_draft_kl)?;
+    out.set_item("max_draft_kl_observed", res.max_draft_kl_observed)?;
+    out.set_item("recommended_draft_k", res.recommended_draft_k)?;
+    out.set_item("verdict", res.verdict)?;
+    out.set_item("num_steps", res.num_steps)?;
+    Ok(out)
+}
+
 /// Python module definition
 #[pymodule]
 fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -2149,6 +2298,8 @@ fn stateset_rl_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_rollout_mismatch_calibration, m)?)?;
     m.add_function(wrap_pyfunction!(compute_async_staleness_weights, m)?)?;
     m.add_function(wrap_pyfunction!(compute_moe_router_health, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_reasoning_budget_efficiency, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_speculative_rollout_gate, m)?)?;
     m.add_function(wrap_pyfunction!(compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(batch_compute_gae, m)?)?;
     m.add_function(wrap_pyfunction!(normalize_rewards, m)?)?;

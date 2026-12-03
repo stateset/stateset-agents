@@ -190,6 +190,16 @@ void client.studio.assessMoERouterHealth({
   top_k: 1,
   aux_loss_coef: 0.01,
 });
+void client.studio.evaluateReasoningBudget({
+  thinking_tokens: [320, 440, 2100],
+  rewards: [1.0, 1.0, 0.0],
+  default_budget: 1024,
+});
+void client.studio.assessSpeculativeRollout({
+  accepted_tokens: [4, 3, 4],
+  proposed_tokens: [4, 4, 4],
+  target_cost_ratio: 4.0,
+});
 void client.mcp.listTools();
 void client.mcp.callTool("studio_list_models", {});
 void client.mcp.readResource("stateset://studio/traces");
