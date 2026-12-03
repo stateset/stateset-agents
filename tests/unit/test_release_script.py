@@ -136,7 +136,18 @@ def fixture_repo(tmp_path: Path) -> Path:
             '{"framework_version": "0.25.0"}\n', encoding="utf-8"
         )
     (benchmarks / "shootout_manifest_v6_five_frameworks.json").write_text(
-        '{"implementations": [{"version": "0.25.0"}, {"version": "1.12.0"}]}\n',
+        "{\n"
+        '  "implementations": [\n'
+        "    {\n"
+        '      "name": "stateset-agents-gspo",\n'
+        '      "version": "0.25.0"\n'
+        "    },\n"
+        "    {\n"
+        '      "name": "trl",\n'
+        '      "version": "1.12.0"\n'
+        "    }\n"
+        "  ]\n"
+        "}\n",
         encoding="utf-8",
     )
 
@@ -335,3 +346,102 @@ def test_build_plan_bumps_current_evidence_manifests(fixture_repo: Path) -> None
         "distributed_async_local_manifest.json",
     ):
         assert '"framework_version": "0.26.0"' in plan.changes[f"benchmarks/{name}"]
+
+
+def test_build_plan_disambiguates_gspo_from_trl_same_version(tmp_path: Path) -> None:
+    """When stateset-agents hits 1.12.0, bumping to 1.13.0 must leave trl at 1.12.0."""
+    repo = tmp_path
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "stateset-agents"\nversion = "1.12.0"\n',
+        encoding="utf-8",
+    )
+    pkg = repo / "stateset_agents"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text('__version__ = "1.12.0"\n', encoding="utf-8")
+
+    helm = repo / "deployment" / "helm" / "stateset-agents"
+    helm.mkdir(parents=True)
+    (helm / "Chart.yaml").write_text(
+        'apiVersion: v2\nversion: 0.3.0\nappVersion: "1.12.0"\n',
+        encoding="utf-8",
+    )
+    (helm / "values.yaml").write_text('tag: "1.12.0"\n', encoding="utf-8")
+    (helm / "README.md").write_text("tag: 1.12.0\n", encoding="utf-8")
+
+    npm_dir = repo / "npm"
+    npm_dir.mkdir()
+    (npm_dir / "package.json").write_text(
+        '{\n  "name": "@stateset/agents",\n  "version": "1.12.0"\n}\n',
+        encoding="utf-8",
+    )
+    (npm_dir / "package-lock.json").write_text(
+        '{\n  "version": "1.12.0"\n}\n',
+        encoding="utf-8",
+    )
+
+    k8s = repo / "deployment" / "kubernetes"
+    k8s.mkdir(parents=True)
+    for name in (
+        "glm5-1-training-job.yaml",
+        "glm5-2-training-job.yaml",
+        "kimi-k25-training-job.yaml",
+        "qwen3-5-27b-training-job.yaml",
+        "production-deployment.yaml",
+        "deployment.yaml",
+    ):
+        (k8s / name).write_text("image: trainer:1.12.0\n", encoding="utf-8")
+
+    docs = repo / "docs"
+    docs.mkdir()
+    (docs / "ARCHITECTURE.md").write_text("Source version: 1.12.0\n", encoding="utf-8")
+    (docs / "KIMI_K25_GKE_AUTOPILOT.md").write_text(
+        "trainer:1.12.0\n", encoding="utf-8"
+    )
+    (docs / "CLI_REFERENCE.md").write_text(
+        "stateset_agents-1.12.0-py3-none-any.whl\n", encoding="utf-8"
+    )
+
+    benchmarks = repo / "benchmarks"
+    benchmarks.mkdir()
+    for name in (
+        "agent_quality_manifest.json",
+        "flagship_manifest.json",
+        "flagship_preflight_manifest.json",
+        "distributed_async_manifest.json",
+        "distributed_async_local_manifest.json",
+    ):
+        (benchmarks / name).write_text(
+            '{"framework_version": "1.12.0"}\n', encoding="utf-8"
+        )
+    (benchmarks / "shootout_manifest_v6_five_frameworks.json").write_text(
+        "{\n"
+        '  "implementations": [\n'
+        "    {\n"
+        '      "name": "stateset-agents-gspo",\n'
+        '      "version": "1.12.0"\n'
+        "    },\n"
+        "    {\n"
+        '      "name": "trl",\n'
+        '      "version": "1.12.0"\n'
+        "    }\n"
+        "  ]\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    (repo / "CHANGELOG.md").write_text(
+        "# Changelog\n\n## [Unreleased]\n\n### Added\n\n- KV scheduler.\n\n"
+        "## [1.12.0] - 2026-12-02 — prev\n\n- Old.\n",
+        encoding="utf-8",
+    )
+    (repo / "README.md").write_text(
+        README_FIXTURE.replace("0.25.0", "1.12.0"),
+        encoding="utf-8",
+    )
+
+    plan = release.build_plan(
+        repo, "1.13.0", "kv & multi-agent", "- New.\n", "2026-12-02"
+    )
+    shootout = plan.changes["benchmarks/shootout_manifest_v6_five_frameworks.json"]
+    assert '"name": "stateset-agents-gspo",\n      "version": "1.13.0"' in shootout
+    assert '"name": "trl",\n      "version": "1.12.0"' in shootout
