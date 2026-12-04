@@ -21,6 +21,10 @@ import torch
 from stateset_agents.core.agent import Agent
 from stateset_agents.core.environment import ConversationEnvironment
 from stateset_agents.core.trajectory import ConversationTurn, MultiTurnTrajectory
+from stateset_agents.core.transformers_compat import (
+    load_generation_model,
+    load_text_tokenizer,
+)
 from stateset_agents.exceptions import (
     ATTRIBUTE_VALUE_EXCEPTIONS as INPUT_GRADS_EXCEPTIONS,
 )
@@ -506,7 +510,8 @@ class ModelManager:
             if tokenizer_cls is None or model_cls is None:
                 raise ImportError("transformers model classes are unavailable")
 
-            self.tokenizer = tokenizer_cls.from_pretrained(
+            self.tokenizer = load_text_tokenizer(
+                tokenizer_cls,
                 self.config.model_name,
                 trust_remote_code=True,
                 padding_side="left",  # Important for generation
@@ -539,8 +544,8 @@ class ModelManager:
                 model_kwargs["load_in_4bit"] = True
 
             # Load base model
-            base_model = model_cls.from_pretrained(
-                self.config.model_name, **model_kwargs
+            base_model, model_cls = load_generation_model(
+                model_cls, self.config.model_name, model_kwargs, for_training=True
             )
 
             # Enable gradient checkpointing if specified

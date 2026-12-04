@@ -199,6 +199,11 @@ class LocalGenerator:
         from huggingface_hub import snapshot_download
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
+        from stateset_agents.core.transformers_compat import (
+            load_generation_model,
+            load_text_tokenizer,
+        )
+
         self.torch = torch
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         # Resolve the commit through the Hub cache API first. Passing a repo ID
@@ -214,19 +219,26 @@ class LocalGenerator:
         )
         if snapshot.name != revision or snapshot.parent.name != "snapshots":
             raise ValueError("Cached model snapshot differs from the pinned commit")
-        self.tokenizer = AutoTokenizer.from_pretrained(
+        self.tokenizer = load_text_tokenizer(
+            AutoTokenizer,
             str(snapshot),
             revision=revision,
             trust_remote_code=False,
             local_files_only=True,
         )
-        self.model = AutoModelForCausalLM.from_pretrained(
-            str(snapshot),
-            revision=revision,
-            trust_remote_code=False,
-            local_files_only=True,
-            use_safetensors=True,
-            torch_dtype=torch.bfloat16 if self.device == "cuda" else torch.float32,
+        self.model, _ = load_generation_model(
+            AutoModelForCausalLM,
+            model,
+            {
+                "revision": revision,
+                "trust_remote_code": False,
+                "local_files_only": True,
+                "use_safetensors": True,
+                "torch_dtype": (
+                    torch.bfloat16 if self.device == "cuda" else torch.float32
+                ),
+            },
+            local_snapshot=snapshot,
         )
         if adapter is not None:
             from peft import PeftModel

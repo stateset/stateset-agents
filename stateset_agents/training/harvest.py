@@ -30,6 +30,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from stateset_agents.core.transformers_compat import load_text_tokenizer
 from stateset_agents.remote.job import WORKER_PREVIEW_EXIT
 from stateset_agents.training.sft import (
     evaluate_checks,
@@ -263,7 +264,7 @@ def run_harvest_job(payload: dict[str, Any]) -> dict[str, Any]:
 
     from transformers import AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(payload["base_model"])  # nosec: B615
+    tokenizer = load_text_tokenizer(AutoTokenizer, payload["base_model"])
     model = load_base_model_for_sft(payload["base_model"])
     if payload.get("adapter_dir"):
         model = _load_adapter(model, payload["adapter_dir"])

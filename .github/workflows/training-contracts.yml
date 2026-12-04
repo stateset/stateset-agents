@@ -91,7 +91,7 @@ jobs:
       - name: Install CPU-only Muse training runtime
         run: |
           pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install -e '.[muse-spark,frontier]' pytest pytest-asyncio pytest-xdist pytest-timeout
+          pip install -e '.[muse-spark,qwen4]' pytest pytest-asyncio pytest-xdist pytest-timeout
       - name: Verify real tiny MoE adapter updates and SFT loss masks
         run: >-
           pytest -n 0 -o addopts=''

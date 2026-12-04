@@ -37,7 +37,10 @@ import torch
 from stateset_agents.core.generation_evidence import selected_logprobs
 from stateset_agents.core.generation_mode import inference_mode
 from stateset_agents.core.lora_targets import text_lora_targets
-from stateset_agents.core.transformers_compat import load_generation_model
+from stateset_agents.core.transformers_compat import (
+    load_generation_model,
+    load_text_tokenizer,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -111,7 +114,8 @@ class SharedModelManager:
 
     def _load_impl(self, tokenizer_cls: Any, model_cls: Any) -> tuple[Any, Any]:
         # Load tokenizer
-        self.tokenizer = tokenizer_cls.from_pretrained(
+        self.tokenizer = load_text_tokenizer(
+            tokenizer_cls,
             self.config.model_name,
             trust_remote_code=getattr(self.config, "trust_remote_code", True),
             padding_side="left",

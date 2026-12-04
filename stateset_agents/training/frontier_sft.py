@@ -1,6 +1,6 @@
 """Pinned, assistant-only distributed text SFT for audited frontier checkpoints.
 
-The four native Transformers paths use load-time FSDP sharding and BF16
+The native Transformers paths use load-time FSDP sharding and BF16
 attention LoRA. Unsupported packed layouts fail before any model download.
 """
 
@@ -21,6 +21,7 @@ from stateset_agents.core.frontier_models import (
     get_frontier_model,
     require_frontier_training,
 )
+from stateset_agents.core.transformers_compat import load_text_tokenizer
 from stateset_agents.data.text_sft import load_text_sft_snapshot
 from stateset_agents.training.distributed_preflight import (
     fingerprint_encoded_rows,
@@ -30,7 +31,6 @@ from stateset_agents.training.distributed_preflight import (
 
 FRONTIER_REQUIREMENTS = {
     "torch": "2.7.0",
-    "transformers": "5.20.0",
     "trl": "1.14.0",
     "peft": "0.21.0",
     "accelerate": "1.15.0",
@@ -74,7 +74,10 @@ def describe_frontier_sft(
     report = {
         **spec.describe(),
         "config": config.model_dump(),
-        "requirements": FRONTIER_REQUIREMENTS.copy(),
+        "requirements": {
+            **FRONTIER_REQUIREMENTS,
+            "transformers": spec.min_transformers_version,
+        },
         "objective": "assistant-only text attention LoRA SFT",
         "backend": "transformers-trl-load-time-fsdp",
         "dequantize_to_bf16": spec.checkpoint_format == "fp8",
@@ -173,7 +176,7 @@ def train_frontier_sft(config: FrontierSFTConfig) -> dict[str, Any]:
     from packaging.version import Version
 
     runtime_versions = {}
-    for package, minimum in FRONTIER_REQUIREMENTS.items():
+    for package, minimum in report["requirements"].items():
         try:
             installed = version(package)
         except PackageNotFoundError as exc:
@@ -205,8 +208,8 @@ def train_frontier_sft(config: FrontierSFTConfig) -> dict[str, Any]:
         )
     if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
         raise RuntimeError("Frontier distributed SFT requires BF16-capable CUDA GPUs")
-    tokenizer = AutoTokenizer.from_pretrained(
-        spec.model_id, revision=spec.revision, trust_remote_code=False
+    tokenizer = load_text_tokenizer(
+        AutoTokenizer, spec.model_id, revision=spec.revision, trust_remote_code=False
     )
     prepare_frontier_tokenizer(tokenizer, spec)
     encoded_train = encode_frontier_rows(tokenizer, train, config.max_length)

@@ -10,6 +10,7 @@ import importlib
 import json
 import os
 import re
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -27,7 +28,13 @@ from stateset_agents.training.frontier_sft import (  # noqa: E402
     prepare_frontier_config,
 )
 
-NATIVE_KEYS = ["glm5.3", "glm5.3-flash", "qwen3.8-2.4t-a95b", "qwen3.8-flash-next"]
+NATIVE_KEYS = [
+    "glm5.3",
+    "glm5.3-flash",
+    "qwen3.8-2.4t-a95b",
+    "qwen3.8-flash-next",
+    "qwen4-35b-a3b",
+]
 
 
 def _tiny_model(spec):
@@ -88,7 +95,7 @@ def _tiny_model(spec):
             partial_rotary_factor=0.5,
             layer_types=["linear_attention", "full_attention"],
         )
-        if spec.key == "qwen3.8-flash-next":
+        if spec.key in ("qwen3.8-flash-next", "qwen4-35b-a3b"):
             text.update(
                 hc_count=2,
                 hc_lowrank=4,
@@ -106,7 +113,7 @@ def _tiny_model(spec):
                 indexer_budget=4,
                 indexer_compress_ratio=2,
             )
-    if spec.key in ("glm5.3-flash", "qwen3.8-flash-next"):
+    if spec.key in ("glm5.3-flash", "qwen3.8-flash-next", "qwen4-35b-a3b"):
         vision = {
             "depth": 1,
             "hidden_size": 16,
@@ -286,3 +293,60 @@ def test_native_attention_sft_update_frozen_experts_and_adapter_roundtrip(
         (Path(report_dir) / (spec.key + ".json")).write_text(
             json.dumps(report, indent=2) + "\n"
         )
+
+
+def test_qwen4_frontier_rl_updates_attention_adapters(tmp_path):
+    spec = get_frontier_model("qwen4-35b-a3b")
+    if not hasattr(transformers, spec.architecture):
+        pytest.skip("requires the optional [qwen4] runtime")
+    from safetensors.torch import load_file
+
+    from stateset_agents.core.client_matter_sandbox import default_client_matter_tasks
+    from stateset_agents.training.frontier_rl import FrontierRLConfig, FrontierRLRunner
+
+    # Real sampled tokens and log probabilities, with two distinct fixture rewards.
+    def rollout(model, tokenizer, sandbox, round_index, rollout_index):
+        sample = runner._default_rollout_episode(model, tokenizer, sandbox)
+        return replace(sample, reward=float(rollout_index))
+
+    torch.manual_seed(42)
+    runner = FrontierRLRunner(
+        FrontierRLConfig(
+            model=spec.key, rollout_group_size=2, max_steps=1, max_completion_length=3
+        ),
+        model=_tiny_model(spec),
+        tokenizer=_tokenizer(),
+        max_new_tokens_per_turn=3,
+        rollout_fn=rollout,
+    )
+    result = runner.train_client_matters(
+        default_client_matter_tasks()[:1], rounds=1, output_dir=tmp_path
+    )
+    assert result.matched_module_count == len(spec.attention_targets)
+    assert result.rounds[0].optimizer_steps == 1
+    assert result.rounds[0].mean_ratio == pytest.approx(1.0, abs=1e-5)
+    adapter = load_file(str(Path(result.checkpoint_dir) / "adapter_model.safetensors"))
+    assert any(
+        weights.count_nonzero() for name, weights in adapter.items() if "lora_B" in name
+    )
+
+
+def test_qwen4_gspo_loads_the_published_adapter_layout(tmp_path, monkeypatch):
+    spec = get_frontier_model("qwen4-35b-a3b")
+    if not hasattr(transformers, spec.architecture):
+        pytest.skip("requires the optional [qwen4] runtime")
+    from stateset_agents.core.model_presets import get_preset
+    from stateset_agents.training.gspo_preview import build_gspo_config
+    from stateset_agents.training.gspo_trainer import GSPOModelManager
+
+    monkeypatch.chdir(tmp_path)
+    _tiny_model(spec).save_pretrained(spec.model_id)
+    _tokenizer().save_pretrained(Path(spec.model_id) / "tokenizer-compat")
+    config = build_gspo_config(get_preset(spec.key), task="test", output_dir="adapter")
+    model, tokenizer = GSPOModelManager(config).load_model_and_tokenizer()
+    assert type(model.get_base_model()).__name__ == spec.architecture
+    assert tokenizer.chat_template
+    trainable = [name for name, p in model.named_parameters() if p.requires_grad]
+    assert trainable and all(
+        re.search(spec.lora_regex + r"\.lora_[AB]\.", name) for name in trainable
+    )

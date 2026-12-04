@@ -1,11 +1,7 @@
 # Frontier open-weight fine-tuning
 
-StateSet records all seven requested model families, using immutable official
-checkpoint revisions audited on 2026-10-15, plus the distinct DeepSeek
-V4.1 Flash 1017 release audited on 2026-10-17. MiMo has separate RL and MOPD entries.
-Registration and a valid attention weight name do not prove that a released
-checkpoint can train. None of these full-size checkpoints has completed a
-StateSet GPU training verification in this integration.
+StateSet pins each checkpoint to the official revision listed in its metadata audit.
+Full-size GPU training remains unverified for the checkpoints below.
 
 | Model / preset | Official checkpoint | Training path and current limit |
 | --- | --- | --- |
@@ -18,6 +14,11 @@ StateSet GPU training verification in this integration.
 | DeepSeek V4.1 Flash 1017 / `deepseek-v4.1-flash-1017` | [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/tree/1bae0e1088993b9b82de08f59de5be5a34e42170) | Registered separately. Blocked: custom packed inference layout needs a differentiable training loader; this release also lacks a native tokenizer chat template and needs a reviewed model-specific codec. |
 | Qwen3.8 2.4T A95B / `qwen3.8-2.4t-a95b` | [Qwen/Qwen3.8-2.4T-A95B](https://huggingface.co/Qwen/Qwen3.8-2.4T-A95B) | Native `qwen3_5_moe_text` BF16 text SFT implementation. Full-size run unverified. |
 | Qwen3.8-Flash-Next / `qwen3.8-flash-next` | [Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) | Native `qwen4_exp` BF16 text SFT implementation. Full-size run unverified. |
+| Qwen4-35B-A3B / `qwen4-35b-a3b` | [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/849378c8db0d4537b7c6731738147378729d8920) | Install `pip install -e '.[qwen4]'` for Transformers 5.26+. Text SFT uses the published `tokenizer-compat` chat template and adapts 200 language attention projections. Stored tensors total 113.65 GB before training overhead. |
+
+For Qwen4, literal protocol markers such as `<think>` in message content can
+produce different token IDs with the Jinja template and Qwen's reference encoder.
+[Qwen4 tokenizer notes](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/849378c8db0d4537b7c6731738147378729d8920/README-tokenizer.md)
 
 Several releases use custom weight licenses. The catalog reports the publishers'
 license names and links to each pinned repository; do not assume all weights
@@ -82,7 +83,7 @@ are rejected. Training and validation must not contain duplicate conversations,
 even under different IDs. Conversations exceeding `max_length` are rejected;
 the trainer never truncates away the intended target.
 
-The four native paths require `torchrun`, at least two BF16-capable CUDA GPUs,
+The distributed SFT paths require `torchrun`, at least two BF16-capable CUDA GPUs,
 and enough aggregate memory for the complete dequantized model plus training
 overhead. After configuring the cluster's node count, rendezvous and process count:
 

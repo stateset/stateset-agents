@@ -75,18 +75,18 @@ async def test_missing_key_fails_before_creating_client():
     assert service._client is None
 
 
-def _request(**kwargs):
+def _request(model="qwen4-max", **kwargs):
     return OpenAIChatCompletionRequest(
-        model="qwen4-max", messages=[{"role": "user", "content": "Hello"}], **kwargs
+        model=model, messages=[{"role": "user", "content": "Hello"}], **kwargs
     )
 
 
-def _completion():
+def _completion(model="qwen4-max"):
     return {
         "id": "chatcmpl-test",
         "object": "chat.completion",
         "created": 1,
-        "model": "qwen4-max",
+        "model": model,
         "choices": [
             {
                 "index": 0,
@@ -118,7 +118,8 @@ async def _mock_service(monkeypatch, handler, config=None):
 
 
 @pytest.mark.asyncio
-async def test_authenticated_requests_health_and_discovery(monkeypatch):
+@pytest.mark.parametrize("model", ["qwen4-max", "qwen4-35b-a3b"])
+async def test_authenticated_requests_health_and_discovery(monkeypatch, model):
     seen = []
 
     def handler(request):
@@ -126,12 +127,12 @@ async def test_authenticated_requests_health_and_discovery(monkeypatch):
         assert request.headers["Authorization"] == "Bearer test-key"
         if request.method == "GET":
             return httpx.Response(200, json={"object": "list", "data": []})
-        return httpx.Response(200, json=_completion())
+        return httpx.Response(200, json=_completion(model))
 
     service = await _mock_service(monkeypatch, handler)
     try:
-        response = await service.create_openai_response(_request())
-        assert response == _completion()
+        response = await service.create_openai_response(_request(model))
+        assert response == _completion(model)
         assert await service.check_health()
         assert await service.list_models() == {"object": "list", "data": []}
         assert [str(r.url) for r in seen] == [
@@ -139,7 +140,7 @@ async def test_authenticated_requests_health_and_discovery(monkeypatch):
             f"{BASE_URL}/models",
             f"{BASE_URL}/models",
         ]
-        assert json.loads(seen[0].content)["model"] == "qwen4-max"
+        assert json.loads(seen[0].content)["model"] == model
     finally:
         client = service._client
         await service.aclose()

@@ -768,10 +768,9 @@ uses 4‑bit quantization and smaller context/group sizes), `--use-lora/--no-lor
 `--use-4bit/--use-8bit`, `--use-vllm`, `--wandb`, `--export-merged`,
 `--write-config PATH`.
 
-Twelve models ship a dedicated starter with tuned defaults, and two newly
-released composite models have architecture-aware unified presets. The ✅
-column marks what has actually been fine-tuned on rented hardware, not merely
-wired up:
+Several models ship a dedicated starter with tuned defaults. Other checkpoints use
+the unified GSPO preset or frontier training commands. A ✅ marks a completed
+fine-tuning run on rented hardware.
 
 | Model | Training entry point | Live-verified | Notes |
 |---|---|---|---|
@@ -791,6 +790,7 @@ wired up:
 | `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16` | `stateset-agents nemotron-3-5-bolt` | CPU contracts | Image-conditioned LoRA SFT; BF16 training uses more memory than the 24GB inference artifact; [guide](docs/NEMOTRON_3_5_VL.md) |
 | `Qwen/Qwen3.8-27B` | `stateset-agents qwen3-8-27b` | ✅ | Hybrid linear/standard attention, multimodal, 256K ctx, Apache‑2.0 — ~56GB BF16 |
 | `Qwen/Qwen3.8-Flash-Next` | `python examples/finetune_gspo.py --model qwen3.8-flash-next` | | Qwen4 architecture preview; 125B main / 6B active + 51B n-gram embeddings; native multimodal, 262K ctx |
+| `Qwen/Qwen4-35B-A3B` | `stateset-agents frontier-sft --model qwen4-35b-a3b --dry-run` | Tiny CPU model | Text LoRA SFT and GSPO with the `[qwen4]` extra. [Supported models](docs/SUPPORTED_MODELS.md) |
 | `Qwen/Qwen3-Coder-30B-A3B-Instruct` | `stateset-agents qwen3-coder` | | 128 experts / 8 active, 256K ctx, Apache‑2.0 |
 | `openai/gpt-oss-20b` | `stateset-agents gpt-oss` | | 32 experts / 4 active, 128K ctx, Apache‑2.0 |
 | `deepseek-ai/DeepSeek-V4-Flash` | `stateset-agents deepseek-v4` | | MLA attention, 256 experts, 1M ctx, MIT — QLoRA + vLLM |
@@ -820,7 +820,7 @@ import get_glm5_2_config, run_glm5_2_config`), as are the others.
 
 ### Supported models
 
-First-class starters ship for **Qwen 3.5 0.8B**, **Muse Glimmer 30B**, **Nemotron 3.5 Lightning**, **Qwen3.8 27B**, **Qwen3-Coder 30B**, **gpt-oss 20B**, **DeepSeek V4 Flash**, **Inkling 2 Mini** *(config integration; training unverified)*, **Gemma 4 31B IT**, **Kimi-K2.6**, **Kimi-K3** *(released; packed-weight training loader blocked)*, **GLM 5.1**, and **GLM 5.2**. Architecture-aware unified presets additionally cover **GLM-5.3-Flash** and **Qwen3.8-Flash-Next**. Reference examples and hosting plans cover Qwen 3.5 27B, Qwen 3, Qwen 2.5, Kimi-K2.5, Gemma 3 / Gemma 2 27B IT, Llama 3, Llama 2 7B, and Mistral 7B. Compatible Hugging Face causal LMs work through the generic flow; native multimodal conditional-generation repositories use StateSet's composite-loader fallback for text-only RL.
+First-class starters ship for **Qwen 3.5 0.8B**, **Muse Glimmer 30B**, **Nemotron 3.5 Lightning**, **Qwen3.8 27B**, **Qwen3-Coder 30B**, **gpt-oss 20B**, **DeepSeek V4 Flash**, **Inkling 2 Mini** *(config integration; training unverified)*, **Gemma 4 31B IT**, **Kimi-K2.6**, **Kimi-K3** *(released; packed-weight training loader blocked)*, **GLM 5.1**, and **GLM 5.2**. Architecture-aware unified presets additionally cover **GLM-5.3-Flash**, **Qwen3.8-Flash-Next**, and **Qwen4-35B-A3B**. Reference examples and hosting plans cover Qwen 3.5 27B, Qwen 3, Qwen 2.5, Kimi-K2.5, Gemma 3 / Gemma 2 27B IT, Llama 3, Llama 2 7B, and Mistral 7B. Compatible Hugging Face causal LMs work through the generic flow; native multimodal conditional-generation repositories use StateSet's composite-loader fallback for text-only RL.
 
 See [`docs/SUPPORTED_MODELS.md`](docs/SUPPORTED_MODELS.md) for the full matrix, algorithm compatibility, and instructions for adding a new starter.
 
@@ -1632,8 +1632,8 @@ See `CONTRIBUTING.md`. Please run `pytest -q` and format with `black`/`isort` be
 Business Source License 1.1. Non‑production use permitted until **2029‑09‑03**, then transitions to Apache 2.0. See `LICENSE`.
 
 Pinned frontier checkpoint support now covers MiMo-V2.6-Pro (RL and MOPD),
-GLM-5.3, Kimi K3, GLM-5.3-Flash, DeepSeek V4.1 Flash, Qwen3.8 2.4T A95B and
-Qwen3.8-Flash-Next. `stateset-agents frontier-models` reports precise readiness.
-The four native GLM/Qwen paths have distributed text LoRA implementations;
+GLM-5.3, Kimi K3, GLM-5.3-Flash, DeepSeek V4.1 Flash, Qwen3.8 2.4T A95B,
+Qwen3.8-Flash-Next and Qwen4-35B-A3B. `stateset-agents frontier-models` reports precise readiness.
+The native GLM/Qwen paths have distributed text LoRA implementations;
 MiMo, Kimi and DeepSeek retain explicit training-loader blockers. Full-size GPU
 training remains unverified. See [the guide](docs/FRONTIER_FINETUNING.md).

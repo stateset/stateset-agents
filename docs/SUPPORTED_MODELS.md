@@ -15,6 +15,10 @@ tool calls, and multimodal request forwarding. This is hosted inference rather
 than a local training preset. See [QWEN4_MAX.md](QWEN4_MAX.md) for setup and
 the offline validation scope.
 
+For hosted **Qwen4-35B-A3B**, use the same gateway with
+`INFERENCE_DEFAULT_MODEL=qwen4-35b-a3b` and send `"model": "qwen4-35b-a3b"`
+in chat requests. [QwenCloud API reference](https://www.qwencloud.com/models/qwen4-35b-a3b)
+
 ## First-class starters
 
 Each first-class starter provides:
@@ -73,6 +77,7 @@ exposed as `*_starter.py` modules with profile presets.
 |---|---|---|
 | **GLM 5.3 Flash** | `zai-org/GLM-5.3-Flash` (320B MoE / 18B active) | `python examples/finetune_gspo.py --model glm5.3-flash --dry-run`; install `stateset-agents[glm53]`. Native multimodal `glm5_next`, FP8, 1M context; hybrid linear/sparse attention LoRA targets verified from the official weight index. StateSet text-only RL loads the composite model automatically; use `AutoProcessor`, vLLM, or SGLang for image/video inference. See [GLM5_3_FLASH.md](GLM5_3_FLASH.md). |
 | **Qwen3.8 Flash Next** | `Qwen/Qwen3.8-Flash-Next` (125B MoE / 6B active + 51B n-gram embeddings) | `python examples/finetune_gspo.py --model qwen3.8-flash-next --dry-run`; install `stateset-agents[qwen38next]`. Native multimodal `qwen4_exp`, 262K native context; Gated DeltaNet/Qwen Sparse Attention LoRA targets verified from the official weight index. Text-only RL uses the composite loader; use `AutoProcessor`, vLLM, SGLang, or TokenSpeed for multimodal inference. See [QWEN3_8_FLASH_NEXT.md](QWEN3_8_FLASH_NEXT.md). |
+| **Qwen4-35B-A3B** | `Qwen/Qwen4-35B-A3B` | Install `pip install -e '.[qwen4]'`. Preview text LoRA SFT with `stateset-agents frontier-sft --model qwen4-35b-a3b --dry-run` or GSPO with `python examples/finetune_gspo.py --model qwen4-35b-a3b --dry-run`. Full-size GPU training is unverified. [Frontier training guide](FRONTIER_FINETUNING.md) |
 | **Inkling 2 Small** | `thinkingmachines/Inkling-2-Small` | Tinker remote-autograd SFT with native Inkling2 text/tool rendering (Python 3.11+, PyTorch 2.10+). Returns hosted sampler/state pointers. Configured preview; offline unit coverage, live certification pending. See [MANAGED_TRAINING_PROVIDERS.md](MANAGED_TRAINING_PROVIDERS.md). |
 | **Inkling-Small** | `thinkingmachines/Inkling-Small` | First-class Tinker remote-autograd SFT via `train-remote --provider tinker`. The result is a hosted sampler/state pointer rather than local Hugging Face weights. Integration is unit-tested; live certification is still pending. See [MANAGED_TRAINING_PROVIDERS.md](MANAGED_TRAINING_PROVIDERS.md). |
 | **Qwen 3.5 27B** | `Qwen/Qwen3.5-27B` | `examples/finetune_qwen3_5_27b_gspo.py`, `deployment/kubernetes/qwen3-5-27b-training-job.yaml`, `docs/QWEN3_5_27B_MINIMAL_HOSTING_PLAN.md` |

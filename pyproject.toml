@@ -189,6 +189,10 @@ qwen38next = [
     # first appear in the Transformers generation recorded by the checkpoint.
     "transformers>=5.8.0",
 ]
+qwen4 = [
+    "stateset-agents[frontier]",
+    "transformers>=5.26.0",
+]
 api = [
     "fastapi>=0.110.0",
     "uvicorn>=0.23.0",

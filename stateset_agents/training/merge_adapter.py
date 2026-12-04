@@ -23,6 +23,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from stateset_agents.core.transformers_compat import load_text_tokenizer
 from stateset_agents.training.sft import (
     generate_completions,
     gpu_available,
@@ -89,7 +90,7 @@ def merge_adapter(base_model: str, adapter_dir: Path, output_dir: Path) -> Path:
     from peft import PeftModel
     from transformers import AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(base_model)  # nosec: B615
+    tokenizer = load_text_tokenizer(AutoTokenizer, base_model)
     model = _load_full_checkpoint(base_model)
     if gpu_available():
         model = model.to("cuda")

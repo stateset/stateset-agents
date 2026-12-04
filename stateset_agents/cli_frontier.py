@@ -83,7 +83,7 @@ def frontier_rl(
     model: str | None = typer.Option(
         None,
         "--model",
-        help="Frontier RL model key, display name, or HF ID (omit or use --list to list all 5).",
+        help="Frontier RL model key, display name, or HF ID (omit or use --list to list models).",
     ),
     backend: str | None = typer.Option(
         None,
@@ -105,7 +105,7 @@ def frontier_rl(
         None, "--write-config", help="Write validated RL preview JSON to a file."
     ),
     list_models: bool = typer.Option(
-        False, "--list", help="List all 5 audited frontier RL models and exit."
+        False, "--list", help="List audited frontier RL models and exit."
     ),
     execute: bool = typer.Option(
         False,

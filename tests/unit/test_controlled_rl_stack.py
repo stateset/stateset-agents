@@ -421,9 +421,7 @@ def test_five_model_catalog_sweep_transfer_controls_and_appendix(
         assert expected in appendix
 
 
-def test_frontier_rl_registry_and_peft_attention_only_lora_for_all_five_models() -> (
-    None
-):
+def test_frontier_rl_registry_and_peft_attention_only_lora() -> None:
     torch = pytest.importorskip("torch")
     pytest.importorskip("peft")
 
@@ -436,6 +434,7 @@ def test_frontier_rl_registry_and_peft_attention_only_lora_for_all_five_models()
     )
 
     assert set(FRONTIER_RL_MODELS.keys()) == {
+        "qwen4-35b-a3b",
         "muse-spark-open",
         "nemotron-3.5-super-vl",
         "beam-1.0",
@@ -706,12 +705,12 @@ def test_frontier_rl_controlled_study_and_tinker_rl_cli_commands(
 
     runner = CliRunner()
 
-    # 1. frontier-rl --list returns all 5 audited frontier RL models
+    # 1. frontier-rl --list returns the audited frontier RL models
     list_res = runner.invoke(app, ["frontier-rl", "--list"])
     assert list_res.exit_code == 0, list_res.output
     listed = json.loads(list_res.stdout)
-    assert len(listed) == 5
     assert {row["key"] for row in listed} == {
+        "qwen4-35b-a3b",
         "muse-spark-open",
         "nemotron-3.5-super-vl",
         "beam-1.0",

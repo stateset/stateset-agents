@@ -35,7 +35,11 @@ from .conversation import (
 )
 from .muse_protocol import is_muse_spark, muse_spark_final_response
 from .trajectory import ConversationTurn
-from .transformers_compat import generation_compat_kwargs, load_generation_model
+from .transformers_compat import (
+    generation_compat_kwargs,
+    load_generation_model,
+    load_text_tokenizer,
+)
 
 if TYPE_CHECKING:
     from ..experimental.long_term_planning import PlanningManager
@@ -609,7 +613,8 @@ class Agent:
                         "transformers is required to initialize non-stub agents. "
                         "Install with `pip install stateset-agents[training]`."
                     )
-                self.tokenizer = AutoTokenizer.from_pretrained(
+                self.tokenizer = load_text_tokenizer(
+                    AutoTokenizer,
                     self.config.model_name,
                     trust_remote_code=self.config.trust_remote_code,
                     **tokenizer_kwargs,

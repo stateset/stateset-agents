@@ -5,7 +5,7 @@ StateSet Agents ships a controlled closed-universe legal and enterprise RL stack
 
 .. code-block:: bash
 
-   # Inspect all 5 audited frontier RL models (zero Torch import)
+   # Inspect the audited frontier RL models (zero Torch import)
    stateset-agents frontier-rl --list
 
    # Execute rank-64 attention-only LoRA + dr_cispo updates via FrontierRLRunner
