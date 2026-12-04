@@ -66,8 +66,8 @@ def compute_arena_ratings(
         }
 
     idx_map = {name: i for i, name in enumerate(models)}
-    wins = np.zeros((m, m), dtype=np.float64)
-    ties = np.zeros((m, m), dtype=np.float64)
+    wins: np.ndarray[Any, np.dtype[np.float64]] = np.zeros((m, m), dtype=np.float64)
+    ties: np.ndarray[Any, np.dtype[np.float64]] = np.zeros((m, m), dtype=np.float64)
     match_count = 0
 
     for item in matches:

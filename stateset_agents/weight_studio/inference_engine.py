@@ -2267,8 +2267,12 @@ class InferenceStudioEngine:
             emb[ti] = (v + 0.35 * pos_bias).astype(np.float32)
 
         # Pull real Q & K (or primary attention) matrices from the chosen layer
-        q_mat = np.eye(head_dim, dtype=np.float32)
-        k_mat = np.eye(head_dim, dtype=np.float32)
+        q_mat: np.ndarray[Any, np.dtype[np.float32]] = np.eye(
+            head_dim, dtype=np.float32
+        )
+        k_mat: np.ndarray[Any, np.dtype[np.float32]] = np.eye(
+            head_dim, dtype=np.float32
+        )
         for t in layer_info["tensors"]:
             tname = str(t["name"])
             low = tname.lower()
@@ -2304,7 +2308,9 @@ class InferenceStudioEngine:
             "Delimiter Sync",
             "Output Aggregator",
         ]
-        causal_mask = np.triu(np.full((seq_len, seq_len), -1e9, dtype=np.float32), k=1)
+        causal_mask: np.ndarray[Any, np.dtype[np.float32]] = np.triu(
+            np.full((seq_len, seq_len), -1e9, dtype=np.float32), k=1
+        )
 
         heads_out: list[dict[str, Any]] = []
         for h in range(n_heads):

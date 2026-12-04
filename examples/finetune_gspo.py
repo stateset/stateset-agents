@@ -180,6 +180,8 @@ def build_gspo_config(
         "use_vllm": use_vllm,
         "output_dir": output_dir,
     }
+    if preset.model_revision is not None:
+        kwargs["model_revision"] = preset.model_revision
     if epochs is not None:
         kwargs["num_train_epochs"] = epochs
     if steps is not None:

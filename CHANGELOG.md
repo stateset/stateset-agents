@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.16.1] - 2026-12-04 — Qwen4-35B-A3B support
+
+### Added
+
+- Adds `Qwen/Qwen4-35B-A3B` for text LoRA SFT, GSPO, and frontier RL. Install `stateset-agents[qwen4]` and preview the pinned checkpoint with `stateset-agents frontier-sft --model qwen4-35b-a3b --dry-run`.
+- The OpenAI-compatible gateway can forward `qwen4-35b-a3b` to QwenCloud with `INFERENCE_BACKEND=qwencloud` and a regional `DASHSCOPE_API_KEY`.
+
 ## [1.16.0] - 2026-12-02 — Trajectory Diversity Mode-Collapse Guard, ZPD Curriculum Frontier Scheduler & Rust Core v0.17.0 (36 Kernels)
 
 ### Added

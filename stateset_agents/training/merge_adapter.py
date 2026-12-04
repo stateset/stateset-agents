@@ -23,6 +23,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from stateset_agents.core.transformers_compat import load_text_tokenizer
 from stateset_agents.training.sft import (
     generate_completions,
     gpu_available,
@@ -99,9 +100,7 @@ def merge_adapter(
     from peft import PeftModel
     from transformers import AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(  # nosec: B615
-        base_model, revision=revision
-    )
+    tokenizer = load_text_tokenizer(AutoTokenizer, base_model, revision=revision)
     model = _place_on_gpu(_load_full_checkpoint(base_model, revision=revision))
     (base_completion,) = generate_completions(
         model, tokenizer, [PROBE_PROMPT], max_new_tokens=48

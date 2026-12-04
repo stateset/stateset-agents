@@ -66,6 +66,7 @@ def test_presets_registry_has_expected_models():
         "nemotron-3.5-super-vl",
         "qwen3.8-27b",
         "qwen3.8-flash-next",
+        "qwen4-35b-a3b",
         "qwen3-coder",
         "gpt-oss",
         "deepseek-v4",

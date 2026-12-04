@@ -19,7 +19,11 @@ from stateset_agents.core.generation_mode import inference_mode
 from .agent_backends import ModelBackend, StubModel, create_stub_backend
 from .agent_config import LEGACY_STOP_SEQUENCES, AgentConfig, ConfigValidationError
 from .trajectory import ConversationTurn
-from .transformers_compat import generation_compat_kwargs, load_generation_model
+from .transformers_compat import (
+    generation_compat_kwargs,
+    load_generation_model,
+    load_text_tokenizer,
+)
 
 if TYPE_CHECKING:
     from ..experimental.long_term_planning import PlanningManager
@@ -425,7 +429,8 @@ class Agent:
                         "transformers is required to initialize non-stub agents. "
                         "Install with `pip install stateset-agents[training]`."
                     )
-                self.tokenizer = AutoTokenizer.from_pretrained(
+                self.tokenizer = load_text_tokenizer(
+                    AutoTokenizer,
                     self.config.model_name,
                     trust_remote_code=self.config.trust_remote_code,
                     **tokenizer_kwargs,

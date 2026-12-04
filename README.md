@@ -146,7 +146,7 @@ and retained evidence lives in the [proof ledger](docs/PROOFS.md).
   CoreWeave, and Nebius reports now carry the exact clean harness commit and
   framework version. Historical schema-v1 or unrelated fresh canaries cannot
   satisfy the A+ gate.
-- **Current Python release:** `stateset-agents==1.16.0`, published from the
+- **Current Python release:** `stateset-agents==1.16.1`, published from the
   annotated release tag with build attestation and an isolated wheel smoke test.
 - **Node client:** the typed, zero-runtime-dependency `@stateset/agents`
   package is tested and release-wired in [`npm/`](npm/). Its first registry
@@ -402,7 +402,12 @@ coverage, live hardware attempts, and successful inference by provider.
 
 ## What's new
 
-**v1.16.0 (latest release; publication triggered by tag):**
+**v1.16.1 (latest release; publication triggered by tag):**
+
+- Adds `Qwen/Qwen4-35B-A3B` for text LoRA SFT, GSPO, and frontier RL. Install `stateset-agents[qwen4]` and preview the pinned checkpoint with `stateset-agents frontier-sft --model qwen4-35b-a3b --dry-run`.
+- The OpenAI-compatible gateway can forward `qwen4-35b-a3b` to QwenCloud with `INFERENCE_BACKEND=qwencloud` and a regional `DASHSCOPE_API_KEY`.
+
+**v1.16.0:**
 
 Adds zero-eager-torch trajectory diversity and rollout deduplication mode-collapse auditing (audit_trajectory_diversity: L2-normalized pairwise cosine similarity, greedy reward-priority rollout deduplication, Hill effective unique trajectory count, adaptive sampling temperature scaling, and DIVERSITY_HEALTHY/REDUNDANCY_WARN/MODE_COLLAPSE verdicts) plus verifiable Zone-of-Proximal-Development curriculum frontier scheduling (schedule_curriculum_frontier: 4*p*(1-p) frontier scoring, reward variance and staleness weighting, mastery and stuck task retirement gating, minimum exploration floor, normalized sampling probabilities, and FRONTIER_OPTIMAL/SATURATED_EASY/STUCK_HARD verdicts). Ships Rust Core stateset_rl_core v0.17.0 with 36 Rayon-parallel native kernels (compute_trajectory_diversity_audit at 221.65x and compute_curriculum_frontier_schedule at 15.53x, 55/55 Cargo tests), an 18-section tamper-evident benchmark-rl scorecard (Section 17 proving live dedup-reweighted PyTorch updates under MODE_COLLAPSE and 91.46% ZPD frontier probability concentration while retiring mastered tasks to the 2.13% exploration floor), Weight Studio Live Cockpit v1.16 REST/card parity, 72 Stdio / 65 HTTP annotated MCP tools, @stateset/agents@1.16.0 SDK parity, and 439/439 strict mypy coverage.
 
@@ -1570,8 +1575,8 @@ asyncio.run(main())
 ### Core (lightweight, stub‑ready)
 
 ```bash
-pip install "stateset-agents==1.16.0" # current stable release
-pip install "stateset-agents @ git+https://github.com/stateset/stateset-agents.git@v1.16.0"
+pip install "stateset-agents==1.16.1" # current stable release
+pip install "stateset-agents @ git+https://github.com/stateset/stateset-agents.git@v1.16.1"
 ```
 
 That's enough for the [five-minute demo](#the-improvement-loop), the stub
@@ -1642,10 +1647,9 @@ uses 4‑bit quantization and smaller context/group sizes), `--use-lora/--no-lor
 `--use-4bit/--use-8bit`, `--use-vllm`, `--wandb`, `--export-merged`,
 `--write-config PATH`.
 
-Twelve models ship a dedicated starter with tuned defaults, and two newly
-released composite models have architecture-aware unified presets. The ✅
-column marks what has actually been fine-tuned on rented hardware, not merely
-wired up:
+Several models ship a dedicated starter with tuned defaults. Other checkpoints use
+the unified GSPO preset or frontier training commands. A ✅ marks a completed
+fine-tuning run on rented hardware.
 
 | Model | Training entry point | Live-verified | Notes |
 |---|---|---|---|
@@ -1662,6 +1666,7 @@ wired up:
 | `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16` | `stateset-agents nemotron-3-5` | ✅ | Hybrid Mamba‑2 + MoE reasoning model, 3B active params |
 | `Qwen/Qwen3.8-27B` | `stateset-agents qwen3-8-27b` | ✅ | Hybrid linear/standard attention, multimodal, 256K ctx, Apache‑2.0 — ~56GB BF16 |
 | `Qwen/Qwen3.8-Flash-Next` | `python examples/finetune_gspo.py --model qwen3.8-flash-next` | | Qwen4 architecture preview; 125B main / 6B active + 51B n-gram embeddings; native multimodal, 262K ctx |
+| `Qwen/Qwen4-35B-A3B` | `stateset-agents frontier-sft --model qwen4-35b-a3b --dry-run` | Tiny CPU model | Text LoRA SFT and GSPO with the `[qwen4]` extra. [Supported models](docs/SUPPORTED_MODELS.md) |
 | `Qwen/Qwen3-Coder-30B-A3B-Instruct` | `stateset-agents qwen3-coder` | | 128 experts / 8 active, 256K ctx, Apache‑2.0 |
 | `openai/gpt-oss-20b` | `stateset-agents gpt-oss` | | 32 experts / 4 active, 128K ctx, Apache‑2.0 |
 | `deepseek-ai/DeepSeek-V4-Flash` | `stateset-agents deepseek-v4` | | MLA attention, 256 experts, 1M ctx, MIT — QLoRA + vLLM |
@@ -1690,7 +1695,7 @@ import get_glm5_2_config, run_glm5_2_config`), as are the others.
 
 ### Supported models
 
-First-class starters ship for **Qwen 3.5 0.8B**, **Muse Glimmer 30B**, **Nemotron 3.5 Lightning**, **Qwen3.8 27B**, **Qwen3-Coder 30B**, **gpt-oss 20B**, **DeepSeek V4 Flash**, **Gemma 4 31B IT**, **Kimi-K2.6**, **Kimi-K3** *(provisional)*, **GLM 5.1**, and **GLM 5.2**. Architecture-aware unified presets additionally cover **GLM-5.3-Flash** and **Qwen3.8-Flash-Next**. Reference examples and hosting plans cover Qwen 3.5 27B, Qwen 3, Qwen 2.5, Kimi-K2.5, Gemma 3 / Gemma 2 27B IT, Llama 3, Llama 2 7B, and Mistral 7B. Compatible Hugging Face causal LMs work through the generic flow; native multimodal conditional-generation repositories use StateSet's composite-loader fallback for text-only RL.
+First-class starters ship for **Qwen 3.5 0.8B**, **Muse Glimmer 30B**, **Nemotron 3.5 Lightning**, **Qwen3.8 27B**, **Qwen3-Coder 30B**, **gpt-oss 20B**, **DeepSeek V4 Flash**, **Gemma 4 31B IT**, **Kimi-K2.6**, **Kimi-K3** *(provisional)*, **GLM 5.1**, and **GLM 5.2**. Architecture-aware unified presets additionally cover **GLM-5.3-Flash**, **Qwen3.8-Flash-Next**, and **Qwen4-35B-A3B**. Reference examples and hosting plans cover Qwen 3.5 27B, Qwen 3, Qwen 2.5, Kimi-K2.5, Gemma 3 / Gemma 2 27B IT, Llama 3, Llama 2 7B, and Mistral 7B. Compatible Hugging Face causal LMs work through the generic flow; native multimodal conditional-generation repositories use StateSet's composite-loader fallback for text-only RL.
 
 See [`docs/SUPPORTED_MODELS.md`](docs/SUPPORTED_MODELS.md) for the full matrix, algorithm compatibility, and instructions for adding a new starter.
 
@@ -2422,7 +2427,7 @@ For complex runs prefer the Python API and the examples folder.
 - [`docs/COOKBOOK.md`](docs/COOKBOOK.md) — copy-paste recipes for 8 common workflows (look up what you need).
 - [`notebooks/README.md`](notebooks/README.md) — a map of the **ten bundled Colab notebooks**: which to open when.
 - [`benchmark_results/whitepaper_v1/`](benchmark_results/whitepaper_v1/) — first-party result artifacts including the §11.7 canonical positive result.
-- [`CHANGELOG.md`](CHANGELOG.md) — what changed in each release (latest release `v1.16.0`).
+- [`CHANGELOG.md`](CHANGELOG.md) — what changed in each release (latest release `v1.16.1`).
 - [`docs/RELEASE_EVIDENCE.md`](docs/RELEASE_EVIDENCE.md) — exact test,
   provider, GPU, cleanup, and publication claims for the current release.
 

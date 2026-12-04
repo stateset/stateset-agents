@@ -427,7 +427,7 @@ locally built wheel instead of PyPI (the pinned version cannot resolve before
 it is published):
 
 ```python
-RunPodExecutor(wheel=Path("dist/stateset_agents-1.16.0-py3-none-any.whl"))
+RunPodExecutor(wheel=Path("dist/stateset_agents-1.16.1-py3-none-any.whl"))
 ```
 
 ### `stateset-agents undeploy`
@@ -1976,10 +1976,11 @@ stateset-agents frontier-sft --model beam-1.0 --dataset train.jsonl --output-dir
 
 ### `stateset-agents frontier-rl`
 
-List, preview, or execute (`--execute`) rank-64 `dr_cispo` RL across all 5 frontier study models (`muse-spark-open`, `nemotron-3.5-super-vl`, `beam-1.0`, `glm5.3`, `inkling-2-small`) via `FrontierRLRunner` (attention-only LoRA + chunked/Triton LM-head loss for the 4 open-weight models, `TinkerRLRunner` dispatch for `inkling-2-small`), enforcing River's `MAX_LORA_RANK = 32` cap fail-closed and supporting custom `.json`/`.jsonl` closed-universe client matters (`--tasks-file`).
+List, preview, or execute (`--execute`) rank-64 `dr_cispo` RL for `qwen4-35b-a3b`, `ergo-bf16`, and the five frontier study models (`muse-spark-open`, `nemotron-3.5-super-vl`, `beam-1.0`, `glm5.3`, `inkling-2-small`) via `FrontierRLRunner` (attention-only LoRA + chunked/Triton LM-head loss for the local models, `TinkerRLRunner` dispatch for `inkling-2-small`), enforcing River's `MAX_LORA_RANK = 32` cap fail-closed and supporting custom `.json`/`.jsonl` closed-universe client matters (`--tasks-file`).
 
 ```bash
 stateset-agents frontier-rl --list
+stateset-agents frontier-rl --model qwen4-35b-a3b
 stateset-agents frontier-rl --model beam-1.0 --lora-rank 64 --objective dr_cispo
 stateset-agents frontier-rl --model nemotron-3.5-super-vl --write-config outputs/nemo_rl.json
 stateset-agents frontier-rl --model beam-1.0 --export-bundle outputs/beam_cluster --judge-model claude-sonnet-4-6

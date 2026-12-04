@@ -44,6 +44,8 @@ from typing import Any, Optional, cast
 
 import torch
 
+from stateset_agents.core.transformers_compat import load_text_tokenizer
+
 logger = logging.getLogger(__name__)
 
 VLLM_EXCEPTIONS = (
@@ -840,7 +842,8 @@ class HuggingFaceGeneratorFallback:
             }
             if self.config.revision is not None:
                 load_options["revision"] = self.config.revision
-            self.tokenizer = AutoTokenizer.from_pretrained(  # nosec: B615
+            self.tokenizer = load_text_tokenizer(
+                AutoTokenizer,
                 self.config.tokenizer_name or self.model_name,
                 padding_side="left",
                 **load_options,

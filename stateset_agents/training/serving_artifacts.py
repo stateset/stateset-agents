@@ -9,6 +9,8 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from stateset_agents.core.transformers_compat import load_text_tokenizer
+
 logger = logging.getLogger(__name__)
 
 
@@ -147,7 +149,8 @@ def export_merged_model_for_serving(
             logger.info("Processor export skipped for %s: %s", base_model_name, exc)
 
     try:
-        tokenizer = AutoTokenizer.from_pretrained(  # nosec: B615
+        tokenizer = load_text_tokenizer(
+            AutoTokenizer,
             base_model_name,
             trust_remote_code=trust_remote_code,
         )

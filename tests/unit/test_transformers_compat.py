@@ -7,7 +7,10 @@ from types import ModuleType
 
 import pytest
 
-from stateset_agents.core.transformers_compat import load_generation_model
+from stateset_agents.core.transformers_compat import (
+    load_generation_model,
+    load_text_tokenizer,
+)
 
 
 class _CausalSuccess:
@@ -20,6 +23,26 @@ class _CausalRejected:
     @staticmethod
     def from_pretrained(name, **kwargs):
         raise ValueError(f"{name} is not a causal auto-model")
+
+
+def test_qwen4_text_tokenizer_uses_pinned_compat_files_and_respects_overrides(tmp_path):
+    model = "Qwen/Qwen4-35B-A3B"
+    _, name, options = load_text_tokenizer(_CausalSuccess, model, padding_side="left")
+    assert name == model
+    assert options == {
+        "padding_side": "left",
+        "revision": "849378c8db0d4537b7c6731738147378729d8920",
+        "subfolder": "tokenizer-compat",
+    }
+    overrides = {"revision": "custom", "subfolder": "custom-tokenizer"}
+    assert load_text_tokenizer(_CausalSuccess, model, **overrides)[2] == overrides
+    assert load_text_tokenizer(_CausalSuccess, str(tmp_path))[2] == {}
+    compat = tmp_path / "tokenizer-compat"
+    compat.mkdir()
+    (compat / "chat_template.jinja").touch()
+    assert load_text_tokenizer(_CausalSuccess, str(tmp_path))[2] == {
+        "subfolder": "tokenizer-compat"
+    }
 
 
 def test_uses_causal_loader_when_checkpoint_is_registered() -> None:

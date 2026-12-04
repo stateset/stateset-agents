@@ -1,6 +1,6 @@
 """Unified Frontier RL Configuration & Text-Attention LoRA Adapter Helpers.
 
-Covers all five frontier models in the controlled closed-universe RL stack:
+Covers the frontier models available to the RL runner:
 1. ``muse-spark-open`` — ``meta-models/Muse-Spark-Open-816B-A42B`` (BF16 FSDP+EP)
 2. ``nemotron-3.5-super-vl`` — ``nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16``
    (BF16 FSDP, language attention-only LoRA avoiding fused Mamba kernels & C-RADIO vision)
@@ -9,6 +9,8 @@ Covers all five frontier models in the controlled closed-universe RL stack:
 5. ``inkling-2-small`` — ``thinkingmachines/Inkling-2-Small`` (Tinker remote-autograd RL
    via :class:`~stateset_agents.remote.tinker_rl.TinkerRLRunner`; public HF weights are
    ModelOpt NVFP4 packed and blocked from naive local HF backprop)
+6. ``ergo-bf16`` — ``Amazon-FMR/Ergo-bf16`` (BF16 language attention)
+7. ``qwen4-35b-a3b`` — ``Qwen/Qwen4-35B-A3B`` (BF16, hybrid language attention)
 
 Zero eager ``torch`` or ``peft`` imports.
 """
@@ -23,7 +25,7 @@ import math
 import os
 import re
 import shlex
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -37,6 +39,7 @@ from stateset_agents.core.client_matter_sandbox import (
 from stateset_agents.core.frontier_models import get_frontier_model
 from stateset_agents.core.mcp_rl_env import parse_tool_calls
 from stateset_agents.core.trajectory import ConversationTurn
+from stateset_agents.core.transformers_compat import load_text_tokenizer
 from stateset_agents.remote.river_batches import MAX_LORA_RANK as RIVER_MAX_LORA_RANK
 from stateset_agents.rewards.rubric_reward import (
     DeterministicRubricJudge,
@@ -106,6 +109,7 @@ def _build_frontier_rl_registry() -> dict[str, FrontierRLModelSpec]:
     beam = get_frontier_model("beam-1.0")
     glm = get_frontier_model("glm5.3")
     ergo_bf16 = get_frontier_model("ergo-bf16")
+    qwen4 = get_frontier_model("qwen4-35b-a3b")
     entries = (
         FrontierRLModelSpec(
             key="muse-spark-open",
@@ -210,6 +214,18 @@ def _build_frontier_rl_registry() -> dict[str, FrontierRLModelSpec]:
                 "layers.*.attention.{wqkv,wo} while leaving dense/MoE feed_forward blocks frozen; "
                 "pair BF16 FSDP learner with vLLM/SGLang MXFP4 rollout workers (Amazon-FMR/Ergo)."
             ),
+        ),
+        FrontierRLModelSpec(
+            key=qwen4.key,
+            display_name="Qwen4-35B-A3B",
+            model_id=qwen4.model_id,
+            revision=qwen4.revision,
+            architecture=qwen4.architecture,
+            lora_target_regex=qwen4.lora_regex,
+            default_backend="distributed_fsdp_vllm",
+            sft_entrypoint=f"stateset-agents frontier-sft --model {qwen4.key}",
+            checkpoint_format=qwen4.checkpoint_format,
+            notes="Text LoRA on Gated DeltaNet and sparse attention. Requires the [qwen4] extra.",
         ),
     )
     return {e.key: e for e in entries}
@@ -833,7 +849,7 @@ def _encode_chat_prompt(tokenizer: Any, messages: list[dict[str, str]]) -> list[
         ids = tokenizer.apply_chat_template(
             messages, tokenize=True, add_generation_prompt=True
         )
-        if isinstance(ids, dict) and "input_ids" in ids:
+        if isinstance(ids, Mapping) and "input_ids" in ids:
             return [int(x) for x in ids["input_ids"]]
         return [int(x) for x in ids]
     joined = (
@@ -854,7 +870,7 @@ def _sandbox_system_prompt(sandbox: ClientMatterSandbox) -> str:
 
 
 class FrontierRLRunner:
-    """Unified rank-64 LoRA + ``dr_cispo`` RL trainer across all 5 frontier models.
+    """Unified rank-64 LoRA + ``dr_cispo`` RL trainer for frontier models.
 
     Executes multi-turn **StateSet Sandboxes** (:class:`ClientMatterSandbox`)
     rollouts graded with :class:`HierarchicalRubricReward` (explicitly zero
@@ -933,7 +949,8 @@ class FrontierRLRunner:
             if torch.cuda.is_available():
                 load_kwargs["torch_dtype"] = torch.bfloat16
                 load_kwargs["device_map"] = "auto"
-            self._tokenizer = transformers.AutoTokenizer.from_pretrained(
+            self._tokenizer = load_text_tokenizer(
+                transformers.AutoTokenizer,
                 model_id,
                 revision=spec.revision if self.model_path_override is None else None,
                 trust_remote_code=spec.trust_remote_code,
@@ -1238,7 +1255,9 @@ class FrontierRLRunner:
         has_sample_teacher = all(s.teacher_logprobs is not None for s in samples)
         if float(opd_coef) > 0.0 and (has_sample_teacher or teacher_model is not None):
             if has_sample_teacher:
-                teacher_np = np.zeros((bsz, max_len - 1), dtype=np.float64)
+                teacher_np: np.ndarray[Any, np.dtype[np.float64]] = np.zeros(
+                    (bsz, max_len - 1), dtype=np.float64
+                )
                 for idx, sample in enumerate(samples):
                     t_lps = sample.teacher_logprobs or []
                     cols = min(len(t_lps), max_len - 1)

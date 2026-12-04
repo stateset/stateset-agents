@@ -27,7 +27,13 @@ from stateset_agents.training.frontier_sft import (
     train_frontier_sft,
 )
 
-NATIVE_KEYS = ["glm5.3", "glm5.3-flash", "qwen3.8-2.4t-a95b", "qwen3.8-flash-next"]
+NATIVE_KEYS = [
+    "glm5.3",
+    "glm5.3-flash",
+    "qwen3.8-2.4t-a95b",
+    "qwen3.8-flash-next",
+    "qwen4-35b-a3b",
+]
 BLOCKED_KEYS = [
     "mimo-v2.6-pro",
     "mimo-v2.6-pro-mopd",
@@ -63,6 +69,7 @@ def test_pinned_roster_and_actual_published_attention_targets(spec):
         "20261017/deepseek-v4.1-flash-1017",
         "20261129/beam-1.0",
         "20261201/amazon-ergo",
+        "20261204/qwen4-35b-a3b",
     )
     row = next(
         item
@@ -130,7 +137,11 @@ def test_native_path_reports_explicit_dtype_and_unverified_scope(name):
     assert report["optimizer_resume_supported"] is False
     assert report["full_size_training_verified"] is False
     assert report["dequantize_to_bf16"] is name.startswith("glm")
-    assert report["license"] != "apache-2.0"
+    if name == "qwen4-35b-a3b":
+        assert report["license"] == "apache-2.0"
+        assert report["requirements"]["transformers"] == "5.26.0"
+    else:
+        assert report["license"] != "apache-2.0"
 
 
 def test_beam_1_0_apache_native_frontier_path():
@@ -374,7 +385,10 @@ def test_distributed_recipe_pins_config_tokenizer_weights_and_exports(
         else "quantization_config" not in kwargs["model_init_kwargs"]
     )
     transformers.AutoTokenizer.from_pretrained.assert_called_once_with(
-        spec.model_id, revision=spec.revision, trust_remote_code=False
+        spec.model_id,
+        revision=spec.revision,
+        trust_remote_code=False,
+        **({"subfolder": "tokenizer-compat"} if name == "qwen4-35b-a3b" else {}),
     )
     assert factory.call_args.kwargs["peft_config"].target_modules == spec.lora_regex
     assert (tmp_path / "adapter/stateset_training.json").is_file()
@@ -410,8 +424,8 @@ def test_cli_roster_and_config_are_lightweight_and_report_blockers(tmp_path):
     result = runner.invoke(app, ["frontier-models"])
     assert result.exit_code == 0, result.output
     rows = json.loads(result.stdout)
-    assert len(rows) == 13
-    assert sum(row["training_path_available"] for row in rows) == 6
+    assert len(rows) == 14
+    assert sum(row["training_path_available"] for row in rows) == 7
     config = tmp_path / "sft.json"
     result = runner.invoke(
         app,

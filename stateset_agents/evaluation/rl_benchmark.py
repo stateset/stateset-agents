@@ -2434,7 +2434,9 @@ def run_rl_benchmark(
             coef_before = wd.current_entropy_coef
             lp_base = np.array([[-1.0, -1.0, -1.0, -1.0]], dtype=np.float64)
             adv_probe = np.array([[1.0, -1.0, 1.0, -1.0]], dtype=np.float64)
-            mask_probe = np.ones((1, 4), dtype=np.float64)
+            mask_probe: np.ndarray[Any, np.dtype[np.float64]] = np.ones(
+                (1, 4), dtype=np.float64
+            )
             healthy_ev = wd.assess(
                 np.array([[0.65, 0.72, 0.58, 0.61]], dtype=np.float64),
                 lp_base,

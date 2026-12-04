@@ -1082,7 +1082,9 @@ def batch_expand_turn_advantages(
     if len(span_rows) < bsz:
         span_rows.extend([[] for _ in range(bsz - len(span_rows))])
 
-    out = np.zeros((bsz, t_len), dtype=np.float64)
+    out: np.ndarray[Any, np.dtype[np.float64]] = np.zeros(
+        (bsz, t_len), dtype=np.float64
+    )
     for b in range(bsz):
         for adv, (s, e) in zip(adv_rows[b], span_rows[b], strict=False):
             lo = min(s, t_len)
@@ -2554,7 +2556,7 @@ def compute_bradley_terry_ratings(
         elo_ci_high.append(elo + z_95 * se)
         win_rates.append(raw_w_sum[i] / raw_n_sum[i] if raw_n_sum[i] > 0.0 else 0.5)
 
-    pred = np.full((m, m), 0.5, dtype=np.float64)
+    pred: np.ndarray[Any, np.dtype[np.float64]] = np.full((m, m), 0.5, dtype=np.float64)
     for i in range(m):
         for j in range(m):
             if i != j:
@@ -2813,7 +2815,7 @@ def compute_preference_losses(
 
     n = min(int(c_arr.shape[0]), int(r_arr.shape[0]))
     if n == 0:
-        empty = np.zeros((0,), dtype=np.float64)
+        empty: np.ndarray[Any, np.dtype[np.float64]] = np.zeros((0,), dtype=np.float64)
         return {
             "losses": empty,
             "chosen_rewards": empty.copy(),
@@ -3003,7 +3005,7 @@ def compute_verifier_ensemble_scores(
         return raw
 
     if n == 0 or j == 0:
-        empty = np.zeros((0,), dtype=np.float64)
+        empty: np.ndarray[Any, np.dtype[np.float64]] = np.zeros((0,), dtype=np.float64)
         return {
             "consensus_scores": empty,
             "disagreement_stds": empty.copy(),
@@ -3171,7 +3173,7 @@ def compute_prm_beam_scores(
         return raw
 
     if n == 0 or s_len == 0:
-        empty = np.zeros((0,), dtype=np.float64)
+        empty: np.ndarray[Any, np.dtype[np.float64]] = np.zeros((0,), dtype=np.float64)
         return {
             "trajectory_scores": empty,
             "min_step_scores": empty.copy(),
@@ -3397,7 +3399,9 @@ def compute_rollout_mismatch_calibration(
     r_rows = r_arr.tolist()
     m_rows = m_arr.tolist() if m_arr is not None else None
 
-    tis_weights = np.zeros((bsz, seq_len), dtype=np.float64)
+    tis_weights: np.ndarray[Any, np.dtype[np.float64]] = np.zeros(
+        (bsz, seq_len), dtype=np.float64
+    )
     seq_mean_abs_gaps: list[float] = []
     all_gaps: list[float] = []
 
@@ -3551,7 +3555,7 @@ def compute_async_staleness_weights(
 
     n = min(int(lag_arr.shape[0]), int(adv_arr.shape[0]))
     if n == 0:
-        empty = np.zeros((0,), dtype=np.float64)
+        empty: np.ndarray[Any, np.dtype[np.float64]] = np.zeros((0,), dtype=np.float64)
         return {
             "staleness_weights": empty,
             "weighted_advantages": empty.copy(),
@@ -3714,7 +3718,7 @@ def compute_moe_router_health(
         return raw
 
     if t_cnt == 0 or e_cnt == 0:
-        empty = np.zeros((0,), dtype=np.float64)
+        empty: np.ndarray[Any, np.dtype[np.float64]] = np.zeros((0,), dtype=np.float64)
         return {
             "expert_load_fractions": empty,
             "expert_mean_probs": empty.copy(),
@@ -3762,7 +3766,9 @@ def compute_moe_router_health(
         active_tokens += 1
 
     if active_tokens == 0:
-        zeros = np.zeros((e_cnt,), dtype=np.float64)
+        zeros: np.ndarray[Any, np.dtype[np.float64]] = np.zeros(
+            (e_cnt,), dtype=np.float64
+        )
         return {
             "expert_load_fractions": zeros,
             "expert_mean_probs": zeros.copy(),
@@ -3939,7 +3945,7 @@ def compute_reasoning_budget_efficiency(
         return raw
 
     if n == 0:
-        empty = np.zeros((0,), dtype=np.float64)
+        empty: np.ndarray[Any, np.dtype[np.float64]] = np.zeros((0,), dtype=np.float64)
         return {
             "utilizations": empty,
             "think_shares": empty.copy(),
@@ -4165,7 +4171,7 @@ def compute_speculative_rollout_gate(
         return raw
 
     if n == 0:
-        empty = np.zeros((0,), dtype=np.float64)
+        empty: np.ndarray[Any, np.dtype[np.float64]] = np.zeros((0,), dtype=np.float64)
         return {
             "step_acceptance_rates": empty,
             "step_speedups": empty.copy(),
@@ -4358,7 +4364,7 @@ def compute_kv_cache_prefix_schedule(
         return raw
 
     if n == 0:
-        empty = np.zeros((0,), dtype=np.float64)
+        empty: np.ndarray[Any, np.dtype[np.float64]] = np.zeros((0,), dtype=np.float64)
         return {
             "raw_tokens": empty,
             "effective_tokens": empty.copy(),
@@ -4543,7 +4549,7 @@ def compute_multi_agent_credit(
         return raw
 
     if a == 0:
-        empty = np.zeros((0,), dtype=np.float64)
+        empty: np.ndarray[Any, np.dtype[np.float64]] = np.zeros((0,), dtype=np.float64)
         return {
             "credit_shares": empty,
             "agent_credits": empty.copy(),
@@ -4751,7 +4757,7 @@ def compute_context_compaction_plan(
         return raw
 
     if t_len == 0:
-        empty = np.zeros((0,), dtype=np.float64)
+        empty: np.ndarray[Any, np.dtype[np.float64]] = np.zeros((0,), dtype=np.float64)
         return {
             "importance_scores": empty,
             "density_scores": empty.copy(),
@@ -4968,7 +4974,7 @@ def compute_lora_plasticity_audit(
         return raw
 
     if num_layers == 0 or num_sv == 0:
-        empty = np.zeros((0,), dtype=np.float64)
+        empty: np.ndarray[Any, np.dtype[np.float64]] = np.zeros((0,), dtype=np.float64)
         return {
             "effective_ranks": empty,
             "rank_utilizations": empty.copy(),
@@ -5240,7 +5246,7 @@ def compute_reward_hacking_audit(
         return raw
 
     if n == 0:
-        empty = np.zeros((0,), dtype=np.float64)
+        empty: np.ndarray[Any, np.dtype[np.float64]] = np.zeros((0,), dtype=np.float64)
         return {
             "sample_hacking_scores": empty,
             "goodhart_gaps": empty.copy(),
@@ -5448,7 +5454,7 @@ def compute_tool_sla_routing(
         return raw
 
     if num_tools == 0 or num_calls == 0:
-        empty = np.zeros((0,), dtype=np.float64)
+        empty: np.ndarray[Any, np.dtype[np.float64]] = np.zeros((0,), dtype=np.float64)
         return {
             "tool_p95_ms": empty,
             "tool_mean_ms": empty.copy(),
@@ -5684,7 +5690,7 @@ def compute_trajectory_diversity_audit(
         return raw
 
     if n == 0 or d == 0:
-        empty = np.zeros((0,), dtype=np.float64)
+        empty: np.ndarray[Any, np.dtype[np.float64]] = np.zeros((0,), dtype=np.float64)
         return {
             "keep_mask": [],
             "dedup_weights": empty,
@@ -5909,7 +5915,7 @@ def compute_curriculum_frontier_schedule(
         return raw
 
     if m == 0:
-        empty = np.zeros((0,), dtype=np.float64)
+        empty: np.ndarray[Any, np.dtype[np.float64]] = np.zeros((0,), dtype=np.float64)
         return {
             "frontier_scores": empty,
             "sampling_probs": empty.copy(),
@@ -6135,7 +6141,9 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
     pareto_objs = rng.random((512, 4), dtype=np.float64)
     pareto_weights = np.array([0.4, 0.3, 0.2, 0.1], dtype=np.float64)
     cvar_rewards = rng.normal(0.5, 0.4, size=(4096,)).astype(np.float64)
-    cvar_group_sizes = np.full((512,), 8, dtype=np.int64)
+    cvar_group_sizes: np.ndarray[Any, np.dtype[np.int64]] = np.full(
+        (512,), 8, dtype=np.int64
+    )
     tts_scores = rng.random((256, 32), dtype=np.float64)
     tts_labels = (tts_scores + rng.normal(0.0, 0.2, size=(256, 32)) > 0.55).astype(
         np.float64
@@ -6166,7 +6174,9 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
     rb_think = rng.uniform(128.0, 2200.0, size=(8192,)).astype(np.float64)
     rb_ans = rng.uniform(40.0, 320.0, size=(8192,)).astype(np.float64)
     rb_rew = (rng.random(8192) > 0.35).astype(np.float64)
-    spec_prop = np.full((8192,), 5.0, dtype=np.float64)
+    spec_prop: np.ndarray[Any, np.dtype[np.float64]] = np.full(
+        (8192,), 5.0, dtype=np.float64
+    )
     spec_acc = rng.integers(0, 6, size=(8192,)).astype(np.float64)
     spec_kl = rng.uniform(0.0, 0.25, size=(8192,)).astype(np.float64)
     kv_prompts = rng.uniform(2048.0, 8192.0, size=(8192,)).astype(np.float64)
@@ -6185,7 +6195,9 @@ def benchmark_rust_kernels(*, repeats: int = 3) -> dict[str, Any]:
     )
     lora_base = rng.uniform(15.0, 45.0, size=(512,)).astype(np.float64)
     lora_sens = rng.uniform(0.2, 2.0, size=(512,)).astype(np.float64)
-    lora_nom = np.full((512,), 32.0, dtype=np.float64)
+    lora_nom: np.ndarray[Any, np.dtype[np.float64]] = np.full(
+        (512,), 32.0, dtype=np.float64
+    )
     rh_lens = rng.uniform(80.0, 2400.0, size=(8192,)).astype(np.float64)
     rh_proxy = rng.uniform(0.0, 1.0, size=(8192,)).astype(np.float64)
     rh_gold = np.clip(rh_proxy - rng.uniform(0.0, 0.25, size=(8192,)), 0.0, 1.0).astype(

@@ -75,13 +75,14 @@ def build_generate_fn(
     import torch
     from transformers import AutoTokenizer
 
+    from stateset_agents.core.transformers_compat import load_text_tokenizer
     from stateset_agents.training.sft import _trust_remote_code, load_base_model_for_sft
 
     logger.info("Loading tokenizer and model: %s", base_model)
     # base_model is the caller's own CLI argument, not attacker input.
-    tokenizer = AutoTokenizer.from_pretrained(
-        base_model, trust_remote_code=_trust_remote_code(base_model)
-    )  # nosec: B615
+    tokenizer = load_text_tokenizer(
+        AutoTokenizer, base_model, trust_remote_code=_trust_remote_code(base_model)
+    )
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     model = load_base_model_for_sft(base_model)

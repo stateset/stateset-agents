@@ -6,7 +6,7 @@ No model downloads or optional training imports occur when reading this module.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 
@@ -29,6 +29,8 @@ class FrontierModel:
     chat_template_options: tuple[tuple[str, str | bool], ...] = ()
     audit_date: str = "2026-10-15"
     """Date of the checkpoint metadata audit; independent of training verification."""
+    tokenizer_subfolder: str | None = field(default=None, kw_only=True)
+    min_transformers_version: str = field(default="5.20.0", kw_only=True)
 
     @property
     def lora_regex(self) -> str:
@@ -268,6 +270,21 @@ FRONTIER_MODELS: tuple[FrontierModel, ...] = (
         359999963128,
         "qwen-community-1.0",
         chat_template_options=(("enable_thinking", False),),
+    ),
+    FrontierModel(
+        "qwen4-35b-a3b",
+        "Qwen/Qwen4-35B-A3B",
+        "849378c8db0d4537b7c6731738147378729d8920",
+        "Qwen4MoeForConditionalGeneration",
+        "qwen4_moe",
+        r"model\.language_model\.layers",
+        QWEN_HYBRID_TARGETS + ("index_qk_proj",),
+        "bfloat16",
+        113646523896,
+        "apache-2.0",
+        audit_date="2026-12-04",
+        tokenizer_subfolder="tokenizer-compat",
+        min_transformers_version="5.26.0",
     ),
     FrontierModel(
         "beam-1.0",

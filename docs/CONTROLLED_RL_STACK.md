@@ -62,7 +62,7 @@ All five models execute rollouts inside **StateSet Sandboxes** under the `lab_de
 ## Quickstart
 
 ```bash
-# Inspect all 5 audited frontier RL models (zero Torch import)
+# Inspect the audited frontier RL models (zero Torch import)
 stateset-agents frontier-rl --list
 
 # Preview a rank-64 dr_cispo RL blueprint (distributed FSDP+vLLM or Tinker)
