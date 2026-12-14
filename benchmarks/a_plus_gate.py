@@ -221,8 +221,8 @@ def _validate_distribution_archives(
 
     expected_root = f"stateset_agents-{expected_version}"
     try:
-        with tarfile.open(sdist_path, mode="r:*") as archive:
-            members = archive.getmembers()
+        with tarfile.open(sdist_path, mode="r:*") as tar_archive:
+            members = tar_archive.getmembers()
             member_names = [member.name for member in members]
             roots = {PurePosixPath(name).parts[0] for name in member_names if name}
             if (
@@ -239,7 +239,7 @@ def _validate_distribution_archives(
                 or f"{expected_root}/pyproject.toml" not in member_names
             ):
                 raise APlusGateError("source archive structure is unsafe or incomplete")
-            pkg_info = archive.extractfile(f"{expected_root}/PKG-INFO")
+            pkg_info = tar_archive.extractfile(f"{expected_root}/PKG-INFO")
             if pkg_info is None:
                 raise APlusGateError("source archive PKG-INFO is unreadable")
             sdist_metadata = Parser().parsestr(pkg_info.read().decode("utf-8"))
