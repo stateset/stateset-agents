@@ -296,6 +296,9 @@ def validate_adapter_result(
     ):
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise AgentQualityRunnerError(f"{source}: {key} must be non-negative")
+    assert isinstance(tasks, int)
+    assert isinstance(baseline_successes, int)
+    assert isinstance(trained_successes, int)
     if tasks < 1 or baseline_successes > tasks or trained_successes > tasks:
         raise AgentQualityRunnerError(f"{source}: invalid task/success counts")
     for key in ("baseline_score", "trained_score"):

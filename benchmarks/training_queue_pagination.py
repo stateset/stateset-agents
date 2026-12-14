@@ -101,12 +101,18 @@ def main() -> None:
             return jobs[: args.page_size], len(jobs)
 
         def paginated() -> tuple[list[tuple[str, dict[str, Any]]], int]:
-            return queue.page(owner="owner", status="completed", limit=args.page_size)
+            page_result: tuple[list[tuple[str, dict[str, Any]]], int] = queue.page(
+                owner="owner", status="completed", limit=args.page_size
+            )
+            return page_result
 
         assert legacy() == paginated(), "Compared paths must return identical results"
         baseline = _measure(legacy, args.repeats)
         candidate = _measure(paginated, args.repeats)
-    queue_source = Path(sys.modules[TrainingQueue.__module__].__file__)
+    queue_file = sys.modules[TrainingQueue.__module__].__file__
+    if queue_file is None:
+        raise RuntimeError("TrainingQueue module is not file-backed")
+    queue_source = Path(queue_file)
     report = {
         "schema_version": 1,
         "scope": "Synthetic SQLite job-history listing; instrumented timing and Python heap only",
