@@ -1,6 +1,6 @@
-# StateSet Open-Weight RL Architecture Guide (`v0.90`–`v1.0`)
+# StateSet Open-Weight RL Architecture Guide (`v0.80.0` Candidate)
 
-StateSet Agents combines **memory-efficient long-context RL** (with optional Triton fused CUDA SRAM kernel), **disaggregated async rollout throughput** (with vLLM Level-1 sleep/wake weight sync), **concurrent multi-domain verifiable MCP tool sandboxes**, **real PyTorch Step-0 surgical warm-start**, **online reward-hacking defense**, and a **Live 3D Weight Studio RL Cockpit** (with MCP & TypeScript SDK parity) in one unified open-weight stack.
+StateSet Agents combines **memory-efficient long-context RL** (with cached Triton forward+backward CUDA SRAM kernels and optional `liger_kernel` detection), **disaggregated async rollout throughput** (with vLLM Level-1 sleep/wake weight sync), **concurrent multi-domain verifiable MCP tool sandboxes** (7 domains), **real PyTorch Step-0 surgical warm-start**, **online reward-hacking defense**, and a **Live 3D Weight Studio RL Cockpit** (with MCP & TypeScript SDK parity) in one unified open-weight stack.
 
 ---
 
@@ -16,10 +16,12 @@ from stateset_agents.training import (
     GEPOConfig,
     GSPOConfig,
     VAPOConfig,
+    liger_fused_linear_ce_available,
     triton_chunked_logprobs_available,
 )
 
-print("Triton CUDA kernel available:", triton_chunked_logprobs_available())
+print("Triton CUDA forward+backward kernel available:", triton_chunked_logprobs_available())
+print("Liger fused linear CE available:", liger_fused_linear_ce_available())
 
 gspo_cfg = GSPOConfig(
     model_name="Qwen/Qwen3-8B",
@@ -33,15 +35,17 @@ dapo_cfg = DAPOConfig(
 )
 ```
 
-### Verified Shootout Benchmarks (`benchmarks/chunked_rl_shootout.py`)
+### Reproducible Shootout & Proof-of-Life Checks (`benchmarks/chunked_rl_shootout.py`)
 
-| Benchmark | Measured Result |
-| --- | --- |
-| Chunked vs. Full-Logit Forward/Backward Parity | `exact_match = True` (`max Δlp = 0.0`, `max Δh_grad = 0.0`, `max Δw_grad = 1.19e-6`) |
-| 16k Qwen3 (`V=152,064`, `B=4`, `chunk=256`) Logit VRAM | **37.123 GB → 0.145 GB (99.61% saved)** |
-| Disaggregated Async RL + DAPO Dynamic Sampling | **7,729.7 rollouts/s** (`371k tok/s`, zero-variance groups dropped automatically) |
-| 3-Seed Ablation (Step-0 CAA + Chunked GSPO + FP8 TIS + MoE Aux) | **`+1.846 ± 0.0298` logprob margin gain** (`3/3` seeds improved; artifact: `benchmark_results/open_weight_rl/ablation_v1_rc.json`) |
-| 6-Domain Verifiable Enterprise Sandbox Pool | **`6/6` domains verified in `114.64 ms`** (`commerce`, `coding`, `sql`, `rest_api`, `docker_code`, `web_agent`) |
+> **Evidence classification (see [`docs/BENCHMARKS.md`](BENCHMARKS.md)):** The table below reports local numerical parity, analytical VRAM projections, and CPU synthetic proof-of-life checks. Live multi-node, 7–9B flagship, and standard-suite GPU benchmarks remain gated separately by [`benchmarks/a_plus_gate.py`](../benchmarks/a_plus_gate.py).
+
+| Check | Evidence Class | Result |
+| --- | --- | --- |
+| Chunked vs. Full-Logit Forward/Backward Parity | Microbenchmark | `exact_match = True` (`max Δlp = 0.0`, `max Δh_grad = 0.0`, `max Δw_grad = 1.19e-6`) |
+| 16k Qwen3 (`V=152,064`, `B=4`, `chunk=256`) Logit VRAM | Analytical projection | **37.123 GB → 0.145 GB (99.61% logit-tensor reduction)** |
+| Disaggregated Async RL + DAPO Dynamic Sampling | Synthetic load test | **7,729.7 rollouts/s** (`371k tok/s` coordinator throughput, zero-variance groups dropped) |
+| 3-Seed Ablation (Step-0 CAA + Chunked GSPO + FP8 TIS + MoE Aux) | CPU synthetic proof-of-life | **`+1.846 ± 0.0298` logprob margin gain** (`3/3` seeds improved on CPU toy model; artifact: `benchmark_results/open_weight_rl/ablation_v1_rc.json`) |
+| 6-Domain Verifiable Enterprise Sandbox Pool | Smoke test (1 ep/domain) | **`6/6` domains verified in `114.64 ms`** (`commerce`, `coding`, `sql`, `rest_api`, `docker_code`, `web_agent`; 7th domain `client_matter` also supported) |
 
 Reproduce locally (or on CUDA H100/A100) anytime:
 

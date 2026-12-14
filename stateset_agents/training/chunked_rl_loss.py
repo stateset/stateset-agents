@@ -21,6 +21,9 @@ from typing import Any
 from .rl_losses import k3_kl, masked_mean, safe_exp_ratio
 from .trainer_utils import get_torch, require_torch
 
+_TRITON_KERNELS: tuple[Any, Any] | None = None
+_TRITON_AUTOGRAD_FN: Any | None = None
+
 
 def triton_chunked_logprobs_available() -> bool:
     """Return True when Triton + CUDA are both available for fused SRAM log-softmax."""
@@ -35,35 +38,42 @@ def triton_chunked_logprobs_available() -> bool:
     return bool(torch.cuda.is_available())
 
 
+def liger_fused_linear_ce_available() -> bool:
+    """Return True when ``liger_kernel`` + CUDA are available for fused linear cross-entropy."""
+    if importlib.util.find_spec("liger_kernel") is None:
+        return False
+    torch = get_torch()
+    if torch is None:
+        try:
+            torch = require_torch()
+        except ImportError:
+            return False
+    return bool(torch.cuda.is_available())
+
+
 def _t() -> Any:
     return get_torch() or require_torch()
 
 
-def _triton_row_logprob_entropy(
-    logits_2d: Any,
-    labels_1d: Any,
-    mask_1d: Any,
-) -> tuple[Any, Any] | None:
-    """Optional Triton single-pass online-logsumexp kernel on CUDA; returns None if unavailable."""
-    if not (logits_2d.is_cuda and triton_chunked_logprobs_available()):
-        return None
+def _get_triton_kernels() -> tuple[Any, Any] | None:
+    """Compile and cache forward + backward Triton kernels once per process."""
+    global _TRITON_KERNELS
+    if _TRITON_KERNELS is not None:
+        return _TRITON_KERNELS
     try:
         triton: Any = importlib.import_module("triton")
         tl: Any = importlib.import_module("triton.language")
     except ImportError:
         return None
 
-    torch = _t()
-    n_rows, vocab = logits_2d.shape
-    block_v = min(4096, triton.next_power_of_2(vocab))
-
     @triton.jit
-    def _kernel(
+    def _fwd_kernel(
         logits_ptr: Any,
         labels_ptr: Any,
         mask_ptr: Any,
         out_lp_ptr: Any,
         out_ent_ptr: Any,
+        out_lse_ptr: Any,
         stride_row: int,
         n_cols: int,
         BLOCK: tl.constexpr,
@@ -73,9 +83,10 @@ def _triton_row_logprob_entropy(
         if m_val == 0.0:
             tl.store(out_lp_ptr + row_id, 0.0)
             tl.store(out_ent_ptr + row_id, 0.0)
+            tl.store(out_lse_ptr + row_id, 0.0)
             return
         row_ptr = logits_ptr + row_id * stride_row
-        # Pass 1: online max + sumexp
+        # Pass 1: online max + sumexp in SRAM
         m_i = -float("inf")
         d_i = 0.0
         for off in range(0, n_cols, BLOCK):
@@ -91,8 +102,9 @@ def _triton_row_logprob_entropy(
         target = tl.load(labels_ptr + row_id)
         target_logit = tl.load(row_ptr + target).to(tl.float32)
         tl.store(out_lp_ptr + row_id, target_logit - lse)
+        tl.store(out_lse_ptr + row_id, lse)
 
-        # Pass 2: exact entropy
+        # Pass 2: exact token entropy H(p) = -sum_v p_v log(p_v)
         ent = 0.0
         for off in range(0, n_cols, BLOCK):
             cols = off + tl.arange(0, BLOCK)
@@ -103,19 +115,166 @@ def _triton_row_logprob_entropy(
             ent += -tl.sum(p * tl.where(valid, log_p, 0.0), axis=0)
         tl.store(out_ent_ptr + row_id, ent)
 
-    out_lp = torch.empty((n_rows,), device=logits_2d.device, dtype=torch.float32)
-    out_ent = torch.empty((n_rows,), device=logits_2d.device, dtype=torch.float32)
-    _kernel[(n_rows,)](
-        logits_2d,
-        labels_1d,
-        mask_1d,
-        out_lp,
-        out_ent,
-        logits_2d.stride(0),
-        vocab,
-        BLOCK=block_v,
-    )
-    return out_lp, out_ent
+    @triton.jit
+    def _bwd_kernel(
+        logits_ptr: Any,
+        labels_ptr: Any,
+        mask_ptr: Any,
+        lse_ptr: Any,
+        ent_ptr: Any,
+        grad_lp_ptr: Any,
+        grad_ent_ptr: Any,
+        grad_logits_ptr: Any,
+        stride_logits: int,
+        stride_grad: int,
+        n_cols: int,
+        BLOCK: tl.constexpr,
+    ) -> None:
+        row_id = tl.program_id(0)
+        m_val = tl.load(mask_ptr + row_id)
+        grad_row_ptr = grad_logits_ptr + row_id * stride_grad
+        if m_val == 0.0:
+            for off in range(0, n_cols, BLOCK):
+                cols = off + tl.arange(0, BLOCK)
+                valid = cols < n_cols
+                tl.store(grad_row_ptr + cols, 0.0, mask=valid)
+            return
+
+        row_ptr = logits_ptr + row_id * stride_logits
+        lse = tl.load(lse_ptr + row_id)
+        ent = tl.load(ent_ptr + row_id)
+        target = tl.load(labels_ptr + row_id)
+        g_lp = tl.load(grad_lp_ptr + row_id).to(tl.float32)
+        g_ent = tl.load(grad_ent_ptr + row_id).to(tl.float32)
+
+        # Exact analytical gradient:
+        # d(log p_y)/d(z_j) = 1_{j==y} - p_j
+        # d(H(p))/d(z_j)    = -p_j * (log p_j + H(p))
+        for off in range(0, n_cols, BLOCK):
+            cols = off + tl.arange(0, BLOCK)
+            valid = cols < n_cols
+            x = tl.load(row_ptr + cols, mask=valid, other=0.0).to(tl.float32)
+            log_p = x - lse
+            p = tl.where(valid, tl.exp(log_p), 0.0)
+            is_target = tl.where(cols == target, 1.0, 0.0)
+            d_z = g_lp * (is_target - p) - g_ent * p * (log_p + ent)
+            tl.store(grad_row_ptr + cols, d_z, mask=valid)
+
+    _TRITON_KERNELS = (_fwd_kernel, _bwd_kernel)
+    return _TRITON_KERNELS
+
+
+def _get_triton_autograd_fn() -> Any | None:
+    """Build and cache the Triton forward+backward autograd Function lazily."""
+    global _TRITON_AUTOGRAD_FN
+    if _TRITON_AUTOGRAD_FN is not None:
+        return _TRITON_AUTOGRAD_FN
+    kernels = _get_triton_kernels()
+    if kernels is None:
+        return None
+    triton: Any = importlib.import_module("triton")
+    torch = _t()
+    fwd_kernel, bwd_kernel = kernels
+    autograd_fn_base: Any = torch.autograd.Function
+
+    class _TritonRowLogProbEntropyFn(autograd_fn_base):
+        @staticmethod
+        def forward(
+            ctx: Any,
+            logits_2d: Any,
+            labels_1d: Any,
+            mask_1d: Any,
+        ) -> tuple[Any, Any]:
+            logits_contig = logits_2d.contiguous()
+            labels_contig = labels_1d.contiguous()
+            mask_contig = mask_1d.contiguous().to(torch.float32)
+            n_rows, vocab = logits_contig.shape
+            block_v = min(4096, triton.next_power_of_2(vocab))
+
+            out_lp = torch.empty(
+                (n_rows,), device=logits_contig.device, dtype=torch.float32
+            )
+            out_ent = torch.empty(
+                (n_rows,), device=logits_contig.device, dtype=torch.float32
+            )
+            out_lse = torch.empty(
+                (n_rows,), device=logits_contig.device, dtype=torch.float32
+            )
+            fwd_kernel[(n_rows,)](
+                logits_contig,
+                labels_contig,
+                mask_contig,
+                out_lp,
+                out_ent,
+                out_lse,
+                logits_contig.stride(0),
+                vocab,
+                BLOCK=block_v,
+            )
+            ctx.save_for_backward(
+                logits_contig, labels_contig, mask_contig, out_lse, out_ent
+            )
+            ctx.block_v = block_v
+            return out_lp, out_ent
+
+        @staticmethod
+        def backward(ctx: Any, grad_lp: Any, grad_ent: Any) -> tuple[Any, None, None]:
+            logits_contig, labels_contig, mask_contig, out_lse, out_ent = (
+                ctx.saved_tensors
+            )
+            n_rows, vocab = logits_contig.shape
+            g_lp = (
+                grad_lp.contiguous().to(torch.float32)
+                if grad_lp is not None
+                else torch.zeros(
+                    (n_rows,), device=logits_contig.device, dtype=torch.float32
+                )
+            )
+            g_ent = (
+                grad_ent.contiguous().to(torch.float32)
+                if grad_ent is not None
+                else torch.zeros(
+                    (n_rows,), device=logits_contig.device, dtype=torch.float32
+                )
+            )
+            grad_logits = torch.empty(
+                (n_rows, vocab),
+                device=logits_contig.device,
+                dtype=logits_contig.dtype,
+            )
+            bwd_kernel[(n_rows,)](
+                logits_contig,
+                labels_contig,
+                mask_contig,
+                out_lse,
+                out_ent,
+                g_lp,
+                g_ent,
+                grad_logits,
+                logits_contig.stride(0),
+                grad_logits.stride(0),
+                vocab,
+                BLOCK=ctx.block_v,
+            )
+            return grad_logits, None, None
+
+    _TRITON_AUTOGRAD_FN = _TritonRowLogProbEntropyFn
+    return _TRITON_AUTOGRAD_FN
+
+
+def _triton_row_logprob_entropy(
+    logits_2d: Any,
+    labels_1d: Any,
+    mask_1d: Any,
+) -> tuple[Any, Any] | None:
+    """Cached Triton online-logsumexp + exact backward kernel on CUDA; returns None if unavailable."""
+    if not (logits_2d.is_cuda and triton_chunked_logprobs_available()):
+        return None
+    fn = _get_triton_autograd_fn()
+    if fn is None:
+        return None
+    out_lp, out_ent = fn.apply(logits_2d, labels_1d, mask_1d)
+    return (out_lp, out_ent)
 
 
 def _chunk_logprob_and_entropy(
@@ -126,12 +285,12 @@ def _chunk_logprob_and_entropy(
     mask_chunk: Any,
     softmax_dtype: Any,
     *,
-    use_triton: bool = False,
+    use_triton: bool = True,
 ) -> tuple[Any, Any]:
-    """Compute masked token log-probs and token entropies for one `[N_chunk, H]` slice."""
+    """Compute masked token log-probs and token entropies for one ``[N_chunk, H]`` slice."""
     torch = _t()
     logits = torch.nn.functional.linear(hidden_chunk, lm_head_weight, lm_head_bias)
-    if use_triton and not torch.is_grad_enabled():
+    if use_triton and logits.is_cuda and triton_chunked_logprobs_available():
         triton_res = _triton_row_logprob_entropy(logits, labels_chunk, mask_chunk)
         if triton_res is not None:
             return triton_res
@@ -146,7 +305,7 @@ def _chunk_logprob_and_entropy(
     selected = scores.gather(-1, safe_labels.unsqueeze(-1)).squeeze(-1)
     logprobs = selected - lse
 
-    # Exact token entropy H(p) = logsumexp(z) - sum_v p_v z_v over active rows
+    # Exact token entropy H(p) = -sum_v p_v log(p_v) over active rows
     probs = torch.exp(scores - lse.unsqueeze(-1))
     entropy = -(probs * (scores - lse.unsqueeze(-1))).sum(dim=-1)
 
@@ -165,6 +324,7 @@ def chunked_gather_token_logprobs(
     dtype: Any = None,
     use_checkpointing: bool = False,
     return_entropy: bool = False,
+    use_triton: bool = True,
 ) -> tuple[Any, ...]:
     """Chunked shift-by-one token log-prob gather without materializing ``[B, T, V]``.
 
@@ -230,7 +390,13 @@ def chunked_gather_token_logprobs(
                 mc: Any = m_c,
             ) -> tuple[Any, Any]:
                 return _chunk_logprob_and_entropy(
-                    hc, w, lm_head_bias, lc, mc, softmax_dtype
+                    hc,
+                    w,
+                    lm_head_bias,
+                    lc,
+                    mc,
+                    softmax_dtype,
+                    use_triton=use_triton,
                 )
 
             lp_c, ent_c = _torch_ckpt.checkpoint(
@@ -238,7 +404,13 @@ def chunked_gather_token_logprobs(
             )
         else:
             lp_c, ent_c = _chunk_logprob_and_entropy(
-                h_c, lm_head_weight, lm_head_bias, l_c, m_c, softmax_dtype
+                h_c,
+                lm_head_weight,
+                lm_head_bias,
+                l_c,
+                m_c,
+                softmax_dtype,
+                use_triton=use_triton,
             )
         logprob_chunks.append(lp_c)
         if return_entropy:
@@ -327,6 +499,7 @@ def chunked_rl_policy_loss(
     moe_top_k: int = 2,
     max_completion_length: int | None = None,
     cispo_is_cap: float = 5.0,
+    use_triton: bool = True,
 ) -> dict[str, Any]:
     """Compute memory-efficient chunked GRPO, GSPO, DAPO, CISPO, Dr. GRPO, or Dr. CISPO policy loss.
 
@@ -368,6 +541,7 @@ def chunked_rl_policy_loss(
         chunk_size=chunk_size,
         use_checkpointing=use_checkpointing,
         return_entropy=True,
+        use_triton=use_triton,
     )
 
     adv = advantages.to(torch.float32)
@@ -503,7 +677,11 @@ def chunked_rl_policy_loss(
         "mask": eff_mask,
         "kernel_backend": (
             "triton_cuda"
-            if (hidden_states.is_cuda and triton_chunked_logprobs_available())
+            if (
+                use_triton
+                and hidden_states.is_cuda
+                and triton_chunked_logprobs_available()
+            )
             else "torch_chunked"
         ),
     }
@@ -542,6 +720,7 @@ def chunked_model_token_logprobs(
     dtype: Any = None,
     use_checkpointing: bool = False,
     return_entropy: bool = False,
+    use_triton: bool = True,
 ) -> tuple[Any, ...]:
     """Run model backbone + chunked LM-head projection without materializing ``[B, T, V]`` logits.
 
@@ -572,6 +751,7 @@ def chunked_model_token_logprobs(
             dtype=dtype,
             use_checkpointing=use_checkpointing,
             return_entropy=return_entropy,
+            use_triton=use_triton,
         )
 
     # Seamless fallback when model doesn't split backbone / lm_head
@@ -591,6 +771,7 @@ __all__ = [
     "chunked_model_token_logprobs",
     "chunked_rl_policy_loss",
     "extract_lm_head_and_backbone",
+    "liger_fused_linear_ce_available",
     "moe_router_aux_loss",
     "triton_chunked_logprobs_available",
 ]

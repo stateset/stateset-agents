@@ -6,6 +6,10 @@ RL rollout batch:
 - ``commerce``: :class:`CommerceLedgerSandbox` (transactional SQLite orders & refunds)
 - ``coding``: :class:`CodeVerificationSandbox` (isolated Python unit-test execution)
 - ``sql``: :class:`SQLAnalyticsSandbox` (read-only BI / Text-to-SQL analytics)
+- ``rest_api``: :class:`RESTAPISandbox` (stateful REST API verification)
+- ``docker_code``: :class:`DockerCodeSandbox` (isolated or Docker-backed code execution)
+- ``web_agent``: :class:`BrowserDOMSandbox` (interactive DOM/web navigation verification)
+- ``client_matter``: :class:`ClientMatterSandbox` (enterprise legal/matter tool workflows)
 
 Applies **per-domain reward normalization** (z-score within each domain bucket)
 so easier domains cannot drown out harder multi-step tool-use domains during
@@ -108,7 +112,9 @@ class MultiDomainSandboxPool:
                 max_turns=max_turns,
             )
         if key == "docker_code":
-            dc = DockerCodeSandbox(use_docker=False)
+            dc = DockerCodeSandbox(
+                use_docker=bool((scenario or {}).get("use_docker", False))
+            )
             return MCPRLEnvironment(
                 tool_executor=dc.call_tool,
                 state_verifier=dc.verify,

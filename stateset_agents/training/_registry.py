@@ -98,6 +98,10 @@ OPTIONAL_EXPORTS: dict[str, tuple[str, str]] = {
         f"{_PKG}.chunked_rl_loss",
         "triton_chunked_logprobs_available",
     ),
+    "liger_fused_linear_ce_available": (
+        f"{_PKG}.chunked_rl_loss",
+        "liger_fused_linear_ce_available",
+    ),
     "moe_router_aux_loss": (
         f"{_PKG}.chunked_rl_loss",
         "moe_router_aux_loss",

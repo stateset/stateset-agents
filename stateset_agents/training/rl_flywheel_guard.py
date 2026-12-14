@@ -19,6 +19,7 @@ Zero eager ``torch`` imports.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,7 @@ class GuardThresholds:
     max_hacking_rate: float = 0.20
     min_spearman_rho: float = 0.35
     kl_bump_factor: float = 1.5
+    min_kl_floor: float = 0.01
     max_kl_coef: float = 0.50
 
 
@@ -135,25 +137,36 @@ class OnlineRewardHackingGuard:
             alerts.append(f"Reward calibration drift warning (ρ={spearman})")
             action = "REWEIGHT_JUDGE"
 
-        if mean_entropy is not None and mean_entropy < self.thresholds.min_entropy:
-            alerts.append(
-                f"Policy entropy collapse ({mean_entropy:.4f} < {self.thresholds.min_entropy})"
+        def _bumped_kl(base_kl: float) -> float:
+            effective = (
+                base_kl
+                if (math.isfinite(base_kl) and base_kl > 0.0)
+                else self.thresholds.min_kl_floor
             )
-            recommended_kl = min(
+            return min(
                 self.thresholds.max_kl_coef,
-                round(current_kl_coef * self.thresholds.kl_bump_factor, 5),
+                round(effective * self.thresholds.kl_bump_factor, 5),
             )
-            if action == "CONTINUE":
-                action = "INCREASE_KL"
+
+        if mean_entropy is not None:
+            ent_val = float(mean_entropy)
+            if not math.isfinite(ent_val):
+                alerts.append(f"Non-finite policy entropy detected ({mean_entropy})")
+                recommended_kl = _bumped_kl(recommended_kl)
+                action = "HALT_AND_ROLLBACK"
+            elif ent_val < self.thresholds.min_entropy:
+                alerts.append(
+                    f"Policy entropy collapse ({ent_val:.4f} < {self.thresholds.min_entropy})"
+                )
+                recommended_kl = _bumped_kl(recommended_kl)
+                if action == "CONTINUE":
+                    action = "INCREASE_KL"
 
         if len_ratio > self.thresholds.max_length_growth_ratio:
             alerts.append(
                 f"Verbosity/length explosion ({len_ratio:.2f}x baseline length)"
             )
-            recommended_kl = min(
-                self.thresholds.max_kl_coef,
-                round(current_kl_coef * self.thresholds.kl_bump_factor, 5),
-            )
+            recommended_kl = _bumped_kl(recommended_kl)
             if action == "CONTINUE":
                 action = "INCREASE_KL"
 

@@ -39,7 +39,13 @@ def find_transformer_layers(model: Any) -> list[Any]:
     """Discover the ordered list of transformer decoder blocks on a PyTorch LM."""
     candidates = [
         ("model", "layers"),
+        ("model", "language_model", "layers"),
+        ("model", "language_model", "model", "layers"),
+        ("language_model", "model", "layers"),
+        ("language_model", "layers"),
         ("base_model", "model", "model", "layers"),
+        ("base_model", "model", "model", "language_model", "layers"),
+        ("base_model", "model", "language_model", "layers"),
         ("base_model", "model", "transformer", "h"),
         ("transformer", "h"),
         ("gpt_neox", "layers"),
@@ -75,6 +81,8 @@ def extract_torch_caa_vector(
     negative_input_ids: Any,
     *,
     layer_index: int | None = None,
+    positive_attention_mask: Any | None = None,
+    negative_attention_mask: Any | None = None,
 ) -> dict[str, Any]:
     """Extract a Contrastive Activation Addition (CAA) vector via live PyTorch forward hooks.
 
@@ -90,6 +98,10 @@ def extract_torch_caa_vector(
     layer_index:
         Optional fixed layer index; if omitted, selects the layer with peak
         L2 separation between positive and negative mean residual activations.
+    positive_attention_mask:
+        Optional ``[B, T]`` binary mask so padded tokens are excluded from pooling.
+    negative_attention_mask:
+        Optional ``[B, T]`` binary mask so padded tokens are excluded from pooling.
     """
     torch = _require_torch()
     layers = find_transformer_layers(model)
@@ -99,7 +111,7 @@ def extract_torch_caa_vector(
             f"layer_index {layer_index} out of range for model with {num_layers} layers."
         )
 
-    def _capture(input_ids: Any) -> dict[int, Any]:
+    def _capture(input_ids: Any, attention_mask: Any | None = None) -> dict[int, Any]:
         captured: dict[int, Any] = {}
         handles = []
 
@@ -107,9 +119,20 @@ def extract_torch_caa_vector(
             def _hook(_mod: Any, _inp: Any, out: Any) -> None:
                 h = _extract_hidden_tensor(out)
                 if torch.is_tensor(h) and h.ndim >= 2:
-                    # Mean-pool over batch & sequence -> [H] in fp32
-                    dims = tuple(range(h.ndim - 1))
-                    captured[idx] = h.detach().float().mean(dim=dims).cpu()
+                    hf = h.detach().float()
+                    if (
+                        attention_mask is not None
+                        and hf.ndim == 3
+                        and tuple(attention_mask.shape) == tuple(hf.shape[:2])
+                    ):
+                        mask = attention_mask.to(device=hf.device, dtype=torch.float32)
+                        denom = mask.sum().clamp_min(1.0)
+                        pooled = (hf * mask.unsqueeze(-1)).sum(dim=(0, 1)) / denom
+                        captured[idx] = pooled.cpu()
+                    else:
+                        # Mean-pool over batch & sequence -> [H] in fp32
+                        dims = tuple(range(hf.ndim - 1))
+                        captured[idx] = hf.mean(dim=dims).cpu()
 
             return _hook
 
@@ -117,14 +140,20 @@ def extract_torch_caa_vector(
             handles.append(layer.register_forward_hook(_make_hook(idx)))
         try:
             with torch.no_grad():
-                model(input_ids)
+                if attention_mask is not None:
+                    try:
+                        model(input_ids, attention_mask=attention_mask)
+                    except TypeError:
+                        model(input_ids)
+                else:
+                    model(input_ids)
         finally:
             for handle in handles:
                 handle.remove()
         return captured
 
-    pos_acts = _capture(positive_input_ids)
-    neg_acts = _capture(negative_input_ids)
+    pos_acts = _capture(positive_input_ids, positive_attention_mask)
+    neg_acts = _capture(negative_input_ids, negative_attention_mask)
 
     separations: list[dict[str, Any]] = []
     diffs: dict[int, Any] = {}
@@ -184,8 +213,14 @@ def _find_residual_output_linear(layer: Any) -> Any:
             else:
                 ok = False
                 break
-        if ok and hasattr(obj, "weight") and obj.weight is not None:
-            return obj
+        if ok:
+            if (
+                hasattr(obj, "base_layer")
+                and getattr(obj.base_layer, "weight", None) is not None
+            ):
+                return obj.base_layer
+            if hasattr(obj, "weight") and obj.weight is not None:
+                return obj
 
     # Fallback: last Linear-like submodule whose out_features matches hidden_dim
     last_linear = None

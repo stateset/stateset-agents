@@ -224,8 +224,24 @@ class DisaggregatedRLRuntime:
         s_status, s_body = bridge._http_post(
             f"{root}/sleep", {"level": int(level)}, headers, 15.0
         )
-        push_res = weight_push_fn() if weight_push_fn is not None else {"pushed": True}
-        w_status, w_body = bridge._http_post(f"{root}/wake_up", {}, headers, 15.0)
+        if not (200 <= s_status < 300):
+            return {
+                "synced": False,
+                "sleep_status": s_status,
+                "wake_status": None,
+                "sleep_response": s_body,
+                "wake_response": None,
+                "weight_push": {"pushed": False, "skipped": "sleep_failed"},
+            }
+
+        w_status = 0
+        w_body: Any = None
+        try:
+            push_res = (
+                weight_push_fn() if weight_push_fn is not None else {"pushed": True}
+            )
+        finally:
+            w_status, w_body = bridge._http_post(f"{root}/wake_up", {}, headers, 15.0)
         ok = (200 <= s_status < 300) and (200 <= w_status < 300)
         if ok:
             self.metrics.weight_syncs_completed += 1
@@ -340,6 +356,7 @@ class DisaggregatedRLRuntime:
         hacking_guard: Any | None = None,
         synthesize_self_play: bool = True,
         vllm_sleep_wake_every: int = 0,
+        halt_on_guard_rollback: bool = True,
     ) -> dict[str, Any]:
         """Run a unified closed-loop adaptive RL session across verifiable sandboxes.
 
@@ -357,6 +374,7 @@ class DisaggregatedRLRuntime:
         step_logs: list[dict[str, Any]] = []
         self_play_created = 0
         vllm_syncs = 0
+        halted_early = False
 
         for step in range(1, max(1, int(num_steps)) + 1):
             tasks = curriculum.sample_batch(batch_size)
@@ -456,23 +474,32 @@ class DisaggregatedRLRuntime:
                 if sw_res and sw_res.get("synced"):
                     vllm_syncs += 1
 
+            guard_action = (guard_rep or {}).get("action", "CONTINUE")
+            rolled_back = bool((cb_out or {}).get("rolled_back", False))
+            should_halt = halt_on_guard_rollback and (
+                guard_action == "HALT_AND_ROLLBACK" or rolled_back
+            )
+
             step_logs.append(
                 {
                     "step": step,
                     "episode_count": len(episodes),
                     "mean_reward": mean_reward,
                     "domain_stats": batch_res.get("domain_stats") or {},
-                    "guard_action": (guard_rep or {}).get("action", "CONTINUE"),
-                    "studio_rolled_back": bool(
-                        (cb_out or {}).get("rolled_back", False)
-                    ),
+                    "guard_action": guard_action,
+                    "studio_rolled_back": rolled_back,
+                    "halted_early": should_halt,
                     "vllm_sleep_wake": sw_res,
                     **step_out,
                 }
             )
+            if should_halt:
+                halted_early = True
+                break
 
         return {
             "steps": step_logs,
+            "halted_early": halted_early,
             "curriculum_stats": curriculum.stats(),
             "self_play_variants_created": self_play_created,
             "vllm_sleep_wake_syncs": vllm_syncs,

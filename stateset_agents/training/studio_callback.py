@@ -16,6 +16,7 @@ Uses only stdlib JSON + ``live_serving._default_http_post_json`` (zero eager
 from __future__ import annotations
 
 import json
+import math
 import time
 import urllib.parse
 import urllib.request
@@ -221,6 +222,10 @@ class StudioTelemetryCallback:
         """Capture a detached CPU state_dict snapshot when reward improves (or when forced)."""
         if model is None or not hasattr(model, "state_dict"):
             return False
+        if reward is not None and not math.isfinite(float(reward)):
+            if not force:
+                return False
+            reward = None
         if (
             not force
             and reward is not None
@@ -313,7 +318,8 @@ class StudioTelemetryCallback:
         )
         rolled_back = False
         waited_sec = 0.0
-        if out.get("should_rollback"):
+        guard_rollback = (guard_report or {}).get("action") == "HALT_AND_ROLLBACK"
+        if out.get("should_rollback") or guard_rollback:
             rolled_back = self.restore_snapshot(model)
         else:
             if auto_snapshot:
