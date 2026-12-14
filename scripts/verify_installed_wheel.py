@@ -123,6 +123,8 @@ def main() -> None:
     )
     args = parser.parse_args()
     package = importlib.import_module("stateset_agents")
+    if package.__file__ is None:
+        raise RuntimeError("Expected a file-backed installed wheel for stateset_agents")
     location = Path(package.__file__).resolve()
     if "site-packages" not in location.parts or not location.is_relative_to(
         Path(sys.prefix).resolve()

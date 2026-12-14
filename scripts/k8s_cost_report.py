@@ -380,10 +380,13 @@ def main(argv: list[str] | None = None) -> int:
         for p in sorted(
             recent, key=lambda p: (p.gpus, p.cpu_mcpu, p.mem_bytes), reverse=True
         )[: args.top * 2]:
+            created_str = (
+                p.created_at.isoformat() if p.created_at is not None else "unknown"
+            )
             print(
                 f"  {p.namespace:18} {p.name:55} "
                 f"cpu={_fmt_cpu(p.cpu_mcpu):>7} mem={_fmt_gib(p.mem_bytes):>9} "
-                f"gpu={p.gpus:<2} created={p.created_at.isoformat()}"
+                f"gpu={p.gpus:<2} created={created_str}"
             )
         print("")
 
