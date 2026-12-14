@@ -129,7 +129,7 @@ class PodLease:
         pod_id = row["pod_id"]
         if pod_id is not None and not valid_pod_id(pod_id):
             raise ValueError("Invalid RunPod pod ID in RunPod allocation record")
-        return row
+        return dict(row)
 
     def clear(self) -> None:
         """Retire the record after endpoint handoff or acknowledged deletion."""

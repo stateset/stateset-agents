@@ -53,7 +53,7 @@ def run_object_store_job(
         outcome["uploaded_artifacts"] = uploaded
         # Avoid returning a container-local path to the caller.
         outcome["output_dir"] = output_uri
-        return outcome
+        return dict(outcome)
 
 
 def main(argv: list[str] | None = None) -> int:
