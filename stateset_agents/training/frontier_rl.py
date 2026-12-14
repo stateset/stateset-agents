@@ -553,10 +553,15 @@ def _resolve_chunked_parts(model: Any) -> tuple[Any, Any, Any | None] | None:
     # Nemotron VL layout: target.language_model.{model, lm_head}
     lang = getattr(target, "language_model", None)
     if lang is not None:
-        lang_parts = extract_lm_head_and_backbone(lang)
+        lang_parts: tuple[Any, Any, Any | None] | None = extract_lm_head_and_backbone(
+            lang
+        )
         if lang_parts is not None:
             return lang_parts
-    return extract_lm_head_and_backbone(model)
+    fallback_parts: tuple[Any, Any, Any | None] | None = extract_lm_head_and_backbone(
+        model
+    )
+    return fallback_parts
 
 
 def _encode_chat_prompt(tokenizer: Any, messages: list[dict[str, str]]) -> list[int]:
@@ -1469,6 +1474,7 @@ _RECOMMENDED_CLUSTER_NODES: dict[str, int] = {
     "beam-1.0": 8,
     "glm5.3": 8,
     "inkling-2-small": 0,
+    "qwen4-35b-a3b": 1,
 }
 
 

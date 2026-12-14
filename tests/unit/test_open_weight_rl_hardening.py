@@ -357,3 +357,14 @@ def test_studio_callback_rejects_nan_snapshot_and_rolls_back_on_guard_halt(
     assert r2["rolled_back"] is True
     assert cb.rollbacks_executed == 1
     assert torch.allclose(model.weight, torch.ones_like(model.weight))
+
+
+def test_every_frontier_rl_model_has_explicit_cluster_node_recommendation() -> None:
+    from stateset_agents.training.frontier_rl import (
+        _RECOMMENDED_CLUSTER_NODES,
+        FRONTIER_RL_MODELS,
+    )
+
+    missing = set(FRONTIER_RL_MODELS) - set(_RECOMMENDED_CLUSTER_NODES)
+    assert not missing, f"Missing _RECOMMENDED_CLUSTER_NODES entries: {sorted(missing)}"
+    assert _RECOMMENDED_CLUSTER_NODES["qwen4-35b-a3b"] == 1
