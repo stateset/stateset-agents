@@ -87,7 +87,7 @@ def resolve_task_id(config: Any, context: dict[str, Any] | None) -> str | None:
 def extract_context(state: Any) -> dict[str, Any] | None:
     """Extract a context mapping from the environment state."""
     if isinstance(state, EnvironmentState):
-        return state.context
+        return dict(state.context) if state.context is not None else None
     if isinstance(state, dict):
         return state
     return None

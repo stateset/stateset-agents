@@ -1082,7 +1082,7 @@ def _mean_reward(group: TrajectoryGroup) -> float:
     rewards = [float(reward) for reward in group.rewards]
     if not all(map(math.isfinite, rewards)):
         raise ValueError("Replay rewards must be finite")
-    return RewardMoments(rewards).mean
+    return float(RewardMoments(rewards).mean)
 
 
 def _coerce_int(value: Any, default: int) -> int:

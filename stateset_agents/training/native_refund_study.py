@@ -204,16 +204,18 @@ async def evaluate(
         )
     if implementation is not None and package_implementation() != implementation:
         raise ValueError("Implementation changed during evaluation")
-    return evaluation_report(
-        environment="refund-policy-v2",
-        base_model=agent.config.model_name,
-        seed=seed,
-        cases={c["order_id"]: c for c in cases},
-        settings={**settings, "evaluation_randomness": rng_settings},
-        checkpoint={"path": checkpoint},
-        outcomes=outcomes,
-        implementation=implementation,
-        split=split,
+    return dict(
+        evaluation_report(
+            environment="refund-policy-v2",
+            base_model=agent.config.model_name,
+            seed=seed,
+            cases={c["order_id"]: c for c in cases},
+            settings={**settings, "evaluation_randomness": rng_settings},
+            checkpoint={"path": checkpoint},
+            outcomes=outcomes,
+            implementation=implementation,
+            split=split,
+        )
     )
 
 

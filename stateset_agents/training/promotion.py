@@ -37,7 +37,7 @@ def artifact_digest(directory: Path) -> str:
         )
     if not inventory or not weights:
         raise ValueError("Policy artifact has no nonempty reusable weights")
-    return content_hash(inventory)
+    return str(content_hash(inventory))
 
 
 def evaluate_promotion(artifact: Path, evidence: dict[str, Any]) -> dict[str, Any]:

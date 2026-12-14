@@ -281,7 +281,7 @@ def _run_implementation(directory: Path) -> dict[str, Any]:
         raise ValueError(
             "Run implementation differs from installed sources; use a new output directory"
         )
-    return implementation
+    return dict(implementation)
 
 
 def _validated_run_inputs(

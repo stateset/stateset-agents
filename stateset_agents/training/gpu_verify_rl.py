@@ -116,9 +116,9 @@ def run_verification(num_steps: int = 40) -> dict[str, Any]:
         config=config,
         model=model,
         tokenizer=tokenizer,
-        agent=None,  # type: ignore[arg-type]
-        environment=None,  # type: ignore[arg-type]
-        reward_model=_ContainsTokenRewardModel(),  # type: ignore[arg-type]
+        agent=None,
+        environment=None,
+        reward_model=_ContainsTokenRewardModel(),
         ref_model=None,
     )
 

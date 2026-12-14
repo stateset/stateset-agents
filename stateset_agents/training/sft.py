@@ -554,7 +554,7 @@ def infer_lora_target_modules(model: Any) -> list[str]:
     # The output head is deliberately excluded: adapting it inflates the
     # adapter with a vocab-sized matrix for no benefit on SFT.
     text_found.discard("lm_head")
-    return text_lora_targets(model, sorted(text_found))
+    return list(text_lora_targets(model, sorted(text_found)))
 
 
 def generate_completions(

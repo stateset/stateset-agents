@@ -89,7 +89,10 @@ class ExperimentTracker:
         async with self._lock(experiment_id):
             new_experiment = experiment_id not in self.experiments
             try:
-                return await _drain_operation(self._start_experiment(snapshot))
+                started_id: str = await _drain_operation(
+                    self._start_experiment(snapshot)
+                )
+                return started_id
             except asyncio.CancelledError:
                 if new_experiment and experiment_id in self.experiments:
                     await _drain_operation(
