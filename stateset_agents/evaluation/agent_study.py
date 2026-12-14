@@ -360,7 +360,7 @@ def _native_manifest(
         collect_only=mode == "collection",
         rollout_token_budget=config.rollout_token_budget,
     )
-    return run_manifest(args, config.splits(seed))
+    return dict(run_manifest(args, config.splits(seed)))
 
 
 def _audit_budget(
