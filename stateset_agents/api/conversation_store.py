@@ -130,9 +130,11 @@ def _validate_record(record: Any) -> dict[str, Any]:
 
 
 def _encode(record: dict[str, Any]) -> str:
-    return canonical_json(
-        {"format": _FORMAT, "version": 1, "record": _validate_record(record)}
-    ).decode("utf-8")
+    return str(
+        canonical_json(
+            {"format": _FORMAT, "version": 1, "record": _validate_record(record)}
+        ).decode("utf-8")
+    )
 
 
 def _decode(raw: str, principal: str) -> dict[str, Any]:

@@ -367,7 +367,7 @@ def _hash_credential(value: str) -> str:
     (``_derive_api_user_id``) so raw credentials never end up in rate-limit
     state or logs.
     """
-    return credential_fingerprint(value)
+    return str(credential_fingerprint(value))
 
 
 def _validate_credential(credential: str, config: Any) -> bool:

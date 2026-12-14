@@ -128,7 +128,8 @@ class CacheOperations:
         self._idle.clear()
         try:
             with self.callback():
-                return await run_async_owned(operation)
+                result: _T = await run_async_owned(operation)
+                return result
         finally:
             self.active -= 1
             if not self.active:

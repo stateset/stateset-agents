@@ -219,10 +219,12 @@ class TrainingService:
             self._pending_submissions.add(submission)
 
             async def wait_for_submission() -> str:
-                return await submission
+                submitted_id: str = await submission
+                return submitted_id
 
             try:
-                return await drain_owned_operation(wait_for_submission())
+                result_id: str = await drain_owned_operation(wait_for_submission())
+                return result_id
             except TrainingIdempotencyConflictError as exc:
                 raise ConflictError(str(exc)) from exc
             except TrainingQueueFullError as exc:
@@ -407,7 +409,10 @@ class TrainingService:
     ) -> dict[str, Any] | None:
         """Read durable status off-loop while preserving the synchronous API."""
         if self.queue is not None:
-            return await run_sync_owned(self.get_training_status, training_id, user_id)
+            status_val: dict[str, Any] | None = await run_sync_owned(
+                self.get_training_status, training_id, user_id
+            )
+            return status_val
         return self.get_training_status(training_id, user_id)
 
     async def acancel_training(
@@ -415,7 +420,10 @@ class TrainingService:
     ) -> bool:
         """Drain a durable cancellation write before propagating caller cancellation."""
         if self.queue is not None:
-            return await run_sync_owned(self.cancel_training, training_id, user_id)
+            cancelled: bool = await run_sync_owned(
+                self.cancel_training, training_id, user_id
+            )
+            return cancelled
         return self.cancel_training(training_id, user_id)
 
     async def list_training_jobs(
@@ -435,13 +443,16 @@ class TrainingService:
             raise ValueError("status must be a string or None")
         offset = (page - 1) * page_size
         if self.queue is not None:
-            return await run_sync_owned(
-                self.queue.page,
-                owner=user_id,
-                status=status,
-                limit=page_size,
-                offset=offset,
+            page_result: tuple[list[tuple[str, dict[str, Any]]], int] = (
+                await run_sync_owned(
+                    self.queue.page,
+                    owner=user_id,
+                    status=status,
+                    limit=page_size,
+                    offset=offset,
+                )
             )
+            return page_result
         jobs = [
             (job_id, job)
             for job_id, job in self.training_jobs.items()

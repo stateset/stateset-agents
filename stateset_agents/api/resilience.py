@@ -416,7 +416,7 @@ class RetryStrategy:
             # Preserve the API's upward jitter after capping the base delay.
             delay = min(delay * (1 + random.random() * 0.5), sys.float_info.max)
 
-        return delay
+        return float(delay)
 
 
 def retry(

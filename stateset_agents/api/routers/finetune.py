@@ -157,7 +157,8 @@ async def _inspect(
         )
     async with gate:
         try:
-            return await run_sync_owned(function)
+            inspected: dict[str, Any] = await run_sync_owned(function)
+            return inspected
         except (
             OSError,
             ValueError,
@@ -340,7 +341,9 @@ async def workflow(run_id: str, request: Request) -> dict[str, Any]:
         data = run / "dataset"
         if data.is_symlink():
             raise ValueError("Dataset snapshot must be regular")
-        return inspect_workflow({**plan["config"], "dataset": str(data)}, run.parent)
+        return dict(
+            inspect_workflow({**plan["config"], "dataset": str(data)}, run.parent)
+        )
 
     return _reply("workflow", await _inspect(request, describe))
 
