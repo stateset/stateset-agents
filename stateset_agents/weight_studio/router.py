@@ -1143,7 +1143,7 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
                 mutated=True,
                 pulse="backprop",
             )
-            return res
+            return dict(res)
         except (KeyError, ValueError, FileNotFoundError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1180,7 +1180,7 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
                 mutated=req.immunize,
                 pulse="backprop" if req.immunize else "forward",
             )
-            return res
+            return dict(res)
         except (KeyError, ValueError, FileNotFoundError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1215,7 +1215,7 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
                 mutated=mutated,
                 pulse="backprop" if mutated else "forward",
             )
-            return res
+            return dict(res)
         except (KeyError, ValueError, FileNotFoundError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1248,7 +1248,7 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
                 mutated=False,
                 pulse="forward",
             )
-            return res
+            return dict(res)
         except (KeyError, ValueError, FileNotFoundError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1286,7 +1286,7 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
                 mutated=True,
                 pulse="backprop",
             )
-            return res
+            return dict(res)
         except (KeyError, ValueError, FileNotFoundError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1311,7 +1311,7 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
                 mutated=False,
                 pulse="forward",
             )
-            return res
+            return dict(res)
         except (ValueError, FileNotFoundError, PermissionError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1341,7 +1341,7 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
                 mutated=False,
                 pulse="forward",
             )
-            return res
+            return dict(res)
         except (ValueError, RuntimeError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1377,7 +1377,7 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
                 mutated=False,
                 pulse="forward",
             )
-            return res
+            return dict(res)
         except (ValueError, OSError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1591,7 +1591,9 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
             cfg = RLBlueprintConfig(**filtered)
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return build_cloud_launch_plan(cfg, workspace_root=rt.inspector.workspace_root)
+        return dict(
+            build_cloud_launch_plan(cfg, workspace_root=rt.inspector.workspace_root)
+        )
 
     @api.post("/rl/sandbox-pool")
     async def post_rl_sandbox_pool(request: Request) -> dict[str, Any]:
@@ -1872,7 +1874,7 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
                     "turns": turns,
                 }
             )
-        return res
+        return dict(res)
 
     @api.post("/rl/trajectories")
     async def post_rl_trajectory(request: Request) -> dict[str, Any]:
@@ -1973,7 +1975,7 @@ def build_studio_router(runtime: StudioRuntime | None = None) -> APIRouter:
                 mutated=True,
                 pulse="backprop",
             )
-            return res
+            return dict(res)
         except (KeyError, ValueError, FileNotFoundError, PermissionError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
