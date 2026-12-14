@@ -22,7 +22,7 @@ import argparse
 import asyncio
 import json
 import sys
-from typing import Any
+from typing import Any, cast
 
 __all__ = ["main", "run_verification"]
 
@@ -116,9 +116,9 @@ def run_verification(num_steps: int = 40) -> dict[str, Any]:
         config=config,
         model=model,
         tokenizer=tokenizer,
-        agent=None,
-        environment=None,
-        reward_model=_ContainsTokenRewardModel(),
+        agent=cast(Any, None),
+        environment=cast(Any, None),
+        reward_model=cast(Any, _ContainsTokenRewardModel()),
         ref_model=None,
     )
 

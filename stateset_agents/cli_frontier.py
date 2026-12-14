@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import typer
 
@@ -314,7 +315,7 @@ def controlled_study(
             if tasks_file is not None
             else None
         )
-        cfg_kwargs: dict[str, object] = {
+        cfg_kwargs: dict[str, Any] = {
             "models": default_frontier_study_models(
                 primary_training_backend=primary_backend,
                 pre_release_backend=pre_release_backend,
