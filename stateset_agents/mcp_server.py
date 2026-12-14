@@ -1319,7 +1319,9 @@ def studio_rl_plan(
             chunked_loss_chunk_size=int(chunked_loss_chunk_size),
             live_vllm_endpoint=live_vllm_endpoint,
         )
-        return build_cloud_launch_plan(cfg, workspace_root=rt.inspector.workspace_root)
+        return dict(
+            build_cloud_launch_plan(cfg, workspace_root=rt.inspector.workspace_root)
+        )
     except Exception as exc:
         return _studio_err(exc, rt)
 

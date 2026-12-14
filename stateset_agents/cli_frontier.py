@@ -330,7 +330,7 @@ def controlled_study(
             cfg_kwargs["judge_model"] = judge_model
         if custom_tasks is not None:
             cfg_kwargs["tasks"] = custom_tasks
-        cfg = ControlledStudyConfig(**cfg_kwargs)  # type: ignore[arg-type]
+        cfg = ControlledStudyConfig(**cfg_kwargs)
         plans = build_controlled_run_plans(cfg)
         controls = validate_study_controls(plans)
         payload: dict[str, object] = {
