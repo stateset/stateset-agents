@@ -70,12 +70,14 @@ def _identity(case: dict[str, Any]) -> str:
 
 
 def _facts_hash(case: dict[str, Any]) -> str:
-    return content_hash(
-        {
-            key: value
-            for key, value in case.items()
-            if key not in {"family", "order_id", "record_id"}
-        }
+    return str(
+        content_hash(
+            {
+                key: value
+                for key, value in case.items()
+                if key not in {"family", "order_id", "record_id"}
+            }
+        )
     )
 
 
