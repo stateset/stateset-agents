@@ -102,6 +102,26 @@ OPTIONAL_EXPORTS: dict[str, tuple[str, str]] = {
         f"{_PKG}.chunked_rl_loss",
         "liger_fused_linear_ce_available",
     ),
+    "fused_linear_logprob_entropy": (
+        f"{_PKG}.chunked_rl_loss",
+        "fused_linear_logprob_entropy",
+    ),
+    "TreeRolloutConfig": (
+        f"{_PKG}.tree_rollouts",
+        "TreeRolloutConfig",
+    ),
+    "TreeBranchOutcome": (
+        f"{_PKG}.tree_rollouts",
+        "TreeBranchOutcome",
+    ),
+    "TreeRolloutResult": (
+        f"{_PKG}.tree_rollouts",
+        "TreeRolloutResult",
+    ),
+    "TreeRolloutEngine": (
+        f"{_PKG}.tree_rollouts",
+        "TreeRolloutEngine",
+    ),
     "moe_router_aux_loss": (
         f"{_PKG}.chunked_rl_loss",
         "moe_router_aux_loss",

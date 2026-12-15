@@ -23,6 +23,7 @@ from .trainer_utils import get_torch, require_torch
 
 _TRITON_KERNELS: tuple[Any, Any] | None = None
 _TRITON_AUTOGRAD_FN: Any | None = None
+_FUSED_TILED_AUTOGRAD_FN: Any | None = None
 
 
 def triton_chunked_logprobs_available() -> bool:
@@ -277,6 +278,183 @@ def _triton_row_logprob_entropy(
     return (out_lp, out_ent)
 
 
+def _get_fused_tiled_autograd_fn() -> Any:
+    """Build and cache the zero-full-logit tiled linear+logprob+entropy autograd Function."""
+    global _FUSED_TILED_AUTOGRAD_FN
+    if _FUSED_TILED_AUTOGRAD_FN is not None:
+        return _FUSED_TILED_AUTOGRAD_FN
+    torch = _t()
+    autograd_fn_base: Any = torch.autograd.Function
+
+    class _FusedTiledLinearLogProbEntropyFn(autograd_fn_base):
+        @staticmethod
+        def forward(
+            ctx: Any,
+            hidden_2d: Any,
+            weight: Any,
+            bias: Any | None,
+            labels_1d: Any,
+            mask_1d: Any,
+            vocab_block_size: int,
+        ) -> tuple[Any, Any]:
+            n_rows = int(hidden_2d.shape[0])
+            vocab = int(weight.shape[0])
+            dev = hidden_2d.device
+            active = mask_1d != 0
+            safe_labels = labels_1d.masked_fill(~active, 0)
+
+            m = torch.full((n_rows,), -float("inf"), device=dev, dtype=torch.float32)
+            d = torch.zeros((n_rows,), device=dev, dtype=torch.float32)
+            target_logit = torch.zeros((n_rows,), device=dev, dtype=torch.float32)
+
+            # Pass 1: online log-sum-exp over vocab blocks without materializing [N, V]
+            for v0 in range(0, vocab, vocab_block_size):
+                v1 = min(v0 + vocab_block_size, vocab)
+                w_b = weight[v0:v1]
+                b_b = bias[v0:v1] if bias is not None else None
+                z_b = torch.nn.functional.linear(hidden_2d, w_b, b_b).to(torch.float32)
+                b_max = z_b.amax(dim=-1)
+                m_new = torch.maximum(m, b_max)
+                d = d * torch.exp(m - m_new) + torch.exp(z_b - m_new.unsqueeze(-1)).sum(
+                    dim=-1
+                )
+                m = m_new
+                in_block = active & (safe_labels >= v0) & (safe_labels < v1)
+                if bool(in_block.any().item()):
+                    local_idx = (safe_labels[in_block] - v0).unsqueeze(-1)
+                    target_logit[in_block] = (
+                        z_b[in_block].gather(-1, local_idx).squeeze(-1)
+                    )
+
+            zeros = torch.zeros((n_rows,), device=dev, dtype=torch.float32)
+            lse = torch.where(active, m + torch.log(d.clamp_min(1e-38)), zeros)
+            out_lp = torch.where(active, target_logit - lse, zeros)
+
+            # Pass 2: exact masked Shannon entropy H(p) = -sum_v p_v log(p_v)
+            out_ent = torch.zeros((n_rows,), device=dev, dtype=torch.float32)
+            for v0 in range(0, vocab, vocab_block_size):
+                v1 = min(v0 + vocab_block_size, vocab)
+                w_b = weight[v0:v1]
+                b_b = bias[v0:v1] if bias is not None else None
+                z_b = torch.nn.functional.linear(hidden_2d, w_b, b_b).to(torch.float32)
+                log_p = z_b - lse.unsqueeze(-1)
+                p = torch.exp(log_p)
+                out_ent = out_ent - (p * log_p).sum(dim=-1)
+            out_ent = torch.where(active, out_ent, zeros)
+
+            saved_bias = (
+                bias
+                if bias is not None
+                else torch.empty((0,), device=dev, dtype=weight.dtype)
+            )
+            ctx.save_for_backward(
+                hidden_2d, weight, saved_bias, labels_1d, mask_1d, lse, out_ent
+            )
+            ctx.has_bias = bias is not None
+            ctx.vocab_block_size = vocab_block_size
+            return out_lp, out_ent
+
+        @staticmethod
+        def backward(
+            ctx: Any, grad_lp: Any, grad_ent: Any
+        ) -> tuple[Any | None, Any | None, Any | None, None, None, None]:
+            hidden_2d, weight, saved_bias, labels_1d, mask_1d, lse, out_ent = (
+                ctx.saved_tensors
+            )
+            bias = saved_bias if ctx.has_bias else None
+            vocab_block_size = int(ctx.vocab_block_size)
+            n_rows = int(hidden_2d.shape[0])
+            vocab = int(weight.shape[0])
+            dev = hidden_2d.device
+
+            g_lp = (
+                grad_lp.to(torch.float32)
+                if grad_lp is not None
+                else torch.zeros((n_rows,), device=dev, dtype=torch.float32)
+            )
+            g_ent = (
+                grad_ent.to(torch.float32)
+                if grad_ent is not None
+                else torch.zeros((n_rows,), device=dev, dtype=torch.float32)
+            )
+            active = mask_1d != 0
+            mask_f = active.to(torch.float32)
+            safe_labels = labels_1d.masked_fill(~active, 0)
+
+            need_h = bool(ctx.needs_input_grad[0])
+            need_w = bool(ctx.needs_input_grad[1])
+            need_b = bool(ctx.needs_input_grad[2] and ctx.has_bias)
+
+            grad_h = (
+                torch.zeros_like(hidden_2d, dtype=torch.float32) if need_h else None
+            )
+            grad_w = torch.empty_like(weight) if need_w else None
+            grad_b = torch.empty_like(bias) if (need_b and bias is not None) else None
+            hidden_f = hidden_2d.to(torch.float32) if need_w else None
+
+            for v0 in range(0, vocab, vocab_block_size):
+                v1 = min(v0 + vocab_block_size, vocab)
+                w_b = weight[v0:v1]
+                b_b = bias[v0:v1] if bias is not None else None
+                z_b = torch.nn.functional.linear(hidden_2d, w_b, b_b).to(torch.float32)
+                log_p = z_b - lse.unsqueeze(-1)
+                p = torch.exp(log_p)
+                d_z = -(g_lp.unsqueeze(-1) * p) - (
+                    g_ent.unsqueeze(-1) * p * (log_p + out_ent.unsqueeze(-1))
+                )
+                in_block = active & (safe_labels >= v0) & (safe_labels < v1)
+                if bool(in_block.any().item()):
+                    d_z[in_block, safe_labels[in_block] - v0] += g_lp[in_block]
+                d_z = d_z * mask_f.unsqueeze(-1)
+
+                if need_h and grad_h is not None:
+                    grad_h.addmm_(d_z, w_b.to(torch.float32))
+                if need_w and grad_w is not None and hidden_f is not None:
+                    grad_w[v0:v1] = torch.matmul(d_z.transpose(0, 1), hidden_f).to(
+                        weight.dtype
+                    )
+                if need_b and grad_b is not None and bias is not None:
+                    grad_b[v0:v1] = d_z.sum(dim=0).to(bias.dtype)
+
+            out_grad_h = (
+                grad_h.to(hidden_2d.dtype) if (need_h and grad_h is not None) else None
+            )
+            return out_grad_h, grad_w, grad_b, None, None, None
+
+    _FUSED_TILED_AUTOGRAD_FN = _FusedTiledLinearLogProbEntropyFn
+    return _FUSED_TILED_AUTOGRAD_FN
+
+
+def fused_linear_logprob_entropy(
+    hidden_2d: Any,
+    lm_head_weight: Any,
+    labels_1d: Any,
+    mask_1d: Any,
+    *,
+    lm_head_bias: Any | None = None,
+    vocab_block_size: int = 4096,
+) -> tuple[Any, Any]:
+    """Compute exact masked log-probs & entropy by tiling over ``[C, vocab_block_size]``.
+
+    Never materializes full ``[N, V]`` logits in HBM during either forward or
+    backward pass, cutting peak vocabulary memory to ``O(C * vocab_block_size)``
+    while preserving exact analytical gradients for ``hidden_2d``,
+    ``lm_head_weight``, and ``lm_head_bias``.
+    """
+    if vocab_block_size < 1:
+        raise ValueError(f"vocab_block_size must be >= 1, got {vocab_block_size}")
+    fn = _get_fused_tiled_autograd_fn()
+    out_lp, out_ent = fn.apply(
+        hidden_2d,
+        lm_head_weight,
+        lm_head_bias,
+        labels_1d,
+        mask_1d,
+        int(vocab_block_size),
+    )
+    return (out_lp, out_ent)
+
+
 def _chunk_logprob_and_entropy(
     hidden_chunk: Any,
     lm_head_weight: Any,
@@ -286,8 +464,18 @@ def _chunk_logprob_and_entropy(
     softmax_dtype: Any,
     *,
     use_triton: bool = True,
+    vocab_block_size: int | None = None,
 ) -> tuple[Any, Any]:
     """Compute masked token log-probs and token entropies for one ``[N_chunk, H]`` slice."""
+    if vocab_block_size is not None:
+        return fused_linear_logprob_entropy(
+            hidden_chunk,
+            lm_head_weight,
+            labels_chunk,
+            mask_chunk,
+            lm_head_bias=lm_head_bias,
+            vocab_block_size=vocab_block_size,
+        )
     torch = _t()
     logits = torch.nn.functional.linear(hidden_chunk, lm_head_weight, lm_head_bias)
     if use_triton and logits.is_cuda and triton_chunked_logprobs_available():
@@ -325,6 +513,7 @@ def chunked_gather_token_logprobs(
     use_checkpointing: bool = False,
     return_entropy: bool = False,
     use_triton: bool = True,
+    vocab_block_size: int | None = None,
 ) -> tuple[Any, ...]:
     """Chunked shift-by-one token log-prob gather without materializing ``[B, T, V]``.
 
@@ -397,6 +586,7 @@ def chunked_gather_token_logprobs(
                     mc,
                     softmax_dtype,
                     use_triton=use_triton,
+                    vocab_block_size=vocab_block_size,
                 )
 
             lp_c, ent_c = _torch_ckpt.checkpoint(
@@ -411,6 +601,7 @@ def chunked_gather_token_logprobs(
                 m_c,
                 softmax_dtype,
                 use_triton=use_triton,
+                vocab_block_size=vocab_block_size,
             )
         logprob_chunks.append(lp_c)
         if return_entropy:
@@ -500,6 +691,7 @@ def chunked_rl_policy_loss(
     max_completion_length: int | None = None,
     cispo_is_cap: float = 5.0,
     use_triton: bool = True,
+    vocab_block_size: int | None = None,
 ) -> dict[str, Any]:
     """Compute memory-efficient chunked GRPO, GSPO, DAPO, CISPO, Dr. GRPO, or Dr. CISPO policy loss.
 
@@ -542,6 +734,7 @@ def chunked_rl_policy_loss(
         use_checkpointing=use_checkpointing,
         return_entropy=True,
         use_triton=use_triton,
+        vocab_block_size=vocab_block_size,
     )
 
     adv = advantages.to(torch.float32)
@@ -676,13 +869,17 @@ def chunked_rl_policy_loss(
         "token_logprobs": cur_logprobs,
         "mask": eff_mask,
         "kernel_backend": (
-            "triton_cuda"
-            if (
-                use_triton
-                and hidden_states.is_cuda
-                and triton_chunked_logprobs_available()
+            "fused_tiled_linear"
+            if vocab_block_size is not None
+            else (
+                "triton_cuda"
+                if (
+                    use_triton
+                    and hidden_states.is_cuda
+                    and triton_chunked_logprobs_available()
+                )
+                else "torch_chunked"
             )
-            else "torch_chunked"
         ),
     }
 
@@ -755,6 +952,7 @@ def chunked_model_token_logprobs(
     use_checkpointing: bool = False,
     return_entropy: bool = False,
     use_triton: bool = True,
+    vocab_block_size: int | None = None,
 ) -> tuple[Any, ...]:
     """Run model backbone + chunked LM-head projection without materializing ``[B, T, V]`` logits.
 
@@ -787,6 +985,7 @@ def chunked_model_token_logprobs(
             use_checkpointing=use_checkpointing,
             return_entropy=return_entropy,
             use_triton=use_triton,
+            vocab_block_size=vocab_block_size,
         )
 
     # Seamless fallback when model doesn't split backbone / lm_head
@@ -816,6 +1015,7 @@ __all__ = [
     "chunked_model_token_logprobs",
     "chunked_rl_policy_loss",
     "extract_lm_head_and_backbone",
+    "fused_linear_logprob_entropy",
     "liger_fused_linear_ce_available",
     "moe_router_aux_loss",
     "triton_chunked_logprobs_available",
