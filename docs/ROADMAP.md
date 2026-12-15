@@ -1,6 +1,6 @@
 # StateSet Agents roadmap
 
-Current release line: **v0.99.1 (v1.0.0 GA Release Candidate)**.
+Current tagged version: **v1.17.0**.
 
 The roadmap is evidence-driven. A checked box means the behavior exists and
 has retained tests or live evidence; an unchecked box is not a product claim.

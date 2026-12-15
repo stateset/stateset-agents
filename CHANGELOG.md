@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.17.0] - 2026-12-14 — Open-Weight RL A+ Hardening, Triton Autograd & 554-File Strict Mypy Parity
+
+### Added
+
+- **Cached Triton Forward+Backward SRAM Autograd Kernel & Liger Detection** (`stateset_agents/training/chunked_rl_loss.py`, `_registry.py`): hoisted `@triton.jit` kernels to a per-process cache, added an exact analytical SRAM backward kernel and lazy `torch.autograd.Function` for per-token log-prob and entropy gradients, wired `use_triton` cleanly across chunked RL APIs with honest `kernel_backend` reporting, and added `liger_fused_linear_ce_available()`.
+- **Multimodal / PEFT Chunked Backbone Extraction & Dr. GRPO Turn Credit** (`chunked_rl_loss.py`, `turn_credit.py`, `gpu_surgery.py`): added direct nested `language_model` + PEFT `base_layer` support in `extract_lm_head_and_backbone` and `gpu_surgery.py`, exact masked token entropy on the `chunked_model_token_logprobs` fallback path, `attention_mask`-aware CAA pooling, and `advantage_mode="group_mean"` + fail-closed finite validation in `compute_turn_level_advantages`.
+- **Open-Weight RL Hardening Test Suite** (`tests/unit/test_open_weight_rl_hardening.py`): added 11 regression tests covering Triton analytical backward parity, multimodal/PEFT CAA & chunked extraction, vLLM sleep/wake failure recovery, `NaN`/zero-KL guardrails, rollback protection, and `qwen4-35b-a3b` cluster sizing.
+
+### Fixed
+
+- **Fail-Safe vLLM Sleep/Wake & Enforced Circuit-Breaker Rollbacks** (`disaggregated_rl.py`, `rl_flywheel_guard.py`, `studio_callback.py`): ensured `/wake_up` always runs in a `finally` block if weight push raises, aborted weight push when `/sleep` fails, halted `run_adaptive_sandbox_loop` immediately on `HALT_AND_ROLLBACK`, prevented `NaN`/`Inf` rewards from corrupting rollback snapshots, and enforced local guard rollbacks in `StudioTelemetryCallback.enforce_step`.
+- **Frontier Cluster Sizing & Evidence Taxonomy Alignment** (`frontier_rl.py`, `sandbox_pool.py`, `README.md`, `docs/OPEN_WEIGHT_RL.md`): added `"qwen4-35b-a3b": 1` to `_RECOMMENDED_CLUSTER_NODES`, honored `use_docker` scenario config for `docker_code`, and aligned headline docs with `docs/BENCHMARKS.md` evidence classes.
+- **100% Strict `mypy` Parity Across All 554 Source Files** (`stateset_agents/`, `benchmarks/`, `scripts/`): resolved all remaining strict `mypy` issues across `training/`, `api/`, `remote/`, `weight_studio/`, `evaluation/`, `rewards/`, `data/`, `cli_frontier.py`, `mcp_server.py`, `a_plus_gate.py`, and release scripts.
+
 ## [0.99.1] - 2026-11-23 — Zero-CVE Supply Chain (`0 / 0` `pip-audit`), `BrowserDOMSandbox` (6th Enterprise Verifier), 3-Seed Ablation Evidence & `82%+` Coverage Push
 
 ### Security
