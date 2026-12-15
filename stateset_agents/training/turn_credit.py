@@ -62,18 +62,29 @@ def compute_turn_level_advantages(
     gamma: float = 0.98,
     prm_weight: float = 0.35,
     min_std: float = 1e-4,
+    advantage_mode: str = "zscore",
 ) -> list[TurnCreditResult]:
     """Compute group-relative turn-level advantages across a prompt group of episodes.
 
     Each episode dict expects:
     - ``turn_process_rewards``: ``list[float]`` (one per assistant turn)
     - ``terminal_reward``: ``float`` (verifiable final outcome reward)
+
+    ``advantage_mode`` supports ``"zscore"`` (default, GRPO/GSPO/DAPO) and
+    ``"group_mean"`` (Dr. GRPO / Dr. CISPO unscaled mean centering).
     """
+    mode = advantage_mode.strip().lower()
+    if mode not in {"zscore", "group_mean"}:
+        raise ValueError(
+            f"Unsupported advantage_mode {advantage_mode!r}; expected 'zscore' or 'group_mean'."
+        )
     raw_returns: list[list[float]] = []
     flat_values: list[float] = []
     for ep in episodes:
         prms = [float(x) for x in (ep.get("turn_process_rewards") or [])]
         term = float(ep.get("terminal_reward", 0.0))
+        if not math.isfinite(term) or any(not math.isfinite(p) for p in prms):
+            raise ValueError("Turn process rewards and terminal_reward must be finite")
         if not prms:
             prms = [term]
         ret = compute_discounted_turn_returns(
@@ -91,7 +102,9 @@ def compute_turn_level_advantages(
 
     results: list[TurnCreditResult] = []
     for idx, (ep, ret) in enumerate(zip(episodes, raw_returns, strict=True)):
-        if std < min_std:
+        if mode == "group_mean":
+            advs = [round(v - mean, 6) for v in ret]
+        elif std < min_std:
             advs = [0.0 for _ in ret]
         else:
             advs = [round((v - mean) / std, 6) for v in ret]

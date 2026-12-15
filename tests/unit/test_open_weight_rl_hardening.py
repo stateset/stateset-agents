@@ -368,3 +368,80 @@ def test_every_frontier_rl_model_has_explicit_cluster_node_recommendation() -> N
     missing = set(FRONTIER_RL_MODELS) - set(_RECOMMENDED_CLUSTER_NODES)
     assert not missing, f"Missing _RECOMMENDED_CLUSTER_NODES entries: {sorted(missing)}"
     assert _RECOMMENDED_CLUSTER_NODES["qwen4-35b-a3b"] == 1
+
+
+def test_chunked_model_multimodal_extraction_and_exact_fallback_entropy() -> None:
+    torch = pytest.importorskip("torch")
+    from types import SimpleNamespace
+
+    from stateset_agents.training.chunked_rl_loss import (
+        chunked_gather_token_logprobs,
+        chunked_model_token_logprobs,
+        extract_lm_head_and_backbone,
+    )
+
+    nn_module: Any = torch.nn.Module
+
+    class _PEFTHead(nn_module):
+        def __init__(self, hidden: int, vocab: int) -> None:
+            super().__init__()
+            self.base_layer = torch.nn.Linear(hidden, vocab, bias=False)
+
+    class _NestedMultimodal(nn_module):
+        def __init__(self, vocab: int = 32, hidden: int = 8) -> None:
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.language_model = torch.nn.Embedding(vocab, hidden)
+            self.lm_head = _PEFTHead(hidden, vocab)
+
+    mm = _NestedMultimodal()
+    parts = extract_lm_head_and_backbone(mm)
+    assert parts is not None
+    assert parts[0] is mm.model.language_model
+    assert parts[1] is mm.lm_head.base_layer.weight
+
+    # Monolithic model (no backbone/lm_head split) exercises fallback path with exact entropy
+    class _MonolithicLM(nn_module):
+        def __init__(self, vocab: int = 32, hidden: int = 8) -> None:
+            super().__init__()
+            self.emb = torch.nn.Embedding(vocab, hidden)
+            self.proj = torch.nn.Linear(hidden, vocab, bias=False)
+
+        def forward(self, input_ids: Any) -> Any:
+            return SimpleNamespace(logits=self.proj(self.emb(input_ids)))
+
+    torch.manual_seed(17)
+    mono = _MonolithicLM()
+    ids = torch.randint(0, 32, (2, 10))
+    mask = torch.ones(2, 10)
+    mask[:, :3] = 0.0
+
+    lp_fb, m_fb, ent_fb = chunked_model_token_logprobs(
+        mono, ids, mask, return_entropy=True
+    )
+    lp_ref, m_ref, ent_ref = chunked_gather_token_logprobs(
+        mono.emb(ids), mono.proj.weight, ids, mask, return_entropy=True
+    )
+    assert float(ent_fb.sum().item()) > 0.0
+    assert torch.allclose(lp_fb, lp_ref, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(m_fb, m_ref)
+    assert torch.allclose(ent_fb, ent_ref, atol=1e-5, rtol=1e-5)
+
+
+def test_turn_credit_rejects_non_finite_and_supports_group_mean_mode() -> None:
+    from stateset_agents.training.turn_credit import compute_turn_level_advantages
+
+    with pytest.raises(ValueError, match="finite"):
+        compute_turn_level_advantages(
+            [{"turn_process_rewards": [1.0, float("nan")], "terminal_reward": 1.0}]
+        )
+
+    res = compute_turn_level_advantages(
+        [
+            {"turn_process_rewards": [1.0], "terminal_reward": 1.0},
+            {"turn_process_rewards": [0.0], "terminal_reward": 0.0},
+        ],
+        advantage_mode="group_mean",
+    )
+    assert res[0].turn_advantages == pytest.approx((0.5,))
+    assert res[1].turn_advantages == pytest.approx((-0.5,))

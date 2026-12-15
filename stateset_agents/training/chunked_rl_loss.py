@@ -688,14 +688,48 @@ def chunked_rl_policy_loss(
 
 
 def extract_lm_head_and_backbone(model: Any) -> tuple[Any, Any, Any | None] | None:
-    """Resolve ``(backbone, lm_head_weight, lm_head_bias)`` if the model supports chunked projection."""
+    """Resolve ``(backbone, lm_head_weight, lm_head_bias)`` if the model supports chunked projection.
+
+    Handles standard causal LMs (``model``, ``transformer``, ``backbone``),
+    PEFT-wrapped models (``base_model.model`` and ``lm_head.base_layer``), and
+    multimodal architectures exposing a nested ``language_model`` stack (e.g.,
+    Muse Spark, Nemotron VL, Gemma 4, Qwen3.5 VL).
+    """
     target = model
     if hasattr(target, "base_model") and hasattr(target.base_model, "model"):
         target = target.base_model.model
 
+    def _unwrap_head(head: Any) -> Any:
+        if head is not None and hasattr(head, "base_layer"):
+            return head.base_layer
+        return head
+
+    # 1. Nested multimodal language_model under target.model (e.g., Muse Spark / Gemma4)
+    inner_model = getattr(target, "model", None)
+    nested_lang = (
+        getattr(inner_model, "language_model", None)
+        if inner_model is not None
+        else None
+    )
+    if nested_lang is not None:
+        lm_head = _unwrap_head(
+            getattr(target, "lm_head", None) or getattr(nested_lang, "lm_head", None)
+        )
+        if lm_head is not None and hasattr(lm_head, "weight"):
+            return (nested_lang, lm_head.weight, getattr(lm_head, "bias", None))
+
+    # 2. Direct target.language_model.{model, lm_head} layout (e.g., Nemotron VL)
+    direct_lang = getattr(target, "language_model", None)
+    if direct_lang is not None and direct_lang is not target:
+        lang_parts = extract_lm_head_and_backbone(direct_lang)
+        if lang_parts is not None:
+            return lang_parts
+
+    # 3. Standard causal LM layout
     lm_head = getattr(target, "lm_head", None)
     if lm_head is None and hasattr(target, "get_output_embeddings"):
         lm_head = target.get_output_embeddings()
+    lm_head = _unwrap_head(lm_head)
     if lm_head is None or not hasattr(lm_head, "weight"):
         return None
 
@@ -724,8 +758,9 @@ def chunked_model_token_logprobs(
 ) -> tuple[Any, ...]:
     """Run model backbone + chunked LM-head projection without materializing ``[B, T, V]`` logits.
 
-    Automatically falls back to full-logit ``gather_token_logprobs`` if ``model``
-    does not expose a separate transformer backbone and ``lm_head``.
+    Automatically falls back to full-logit ``gather_token_logprobs`` (with exact
+    masked token entropy when ``return_entropy=True``) if ``model`` does not
+    expose a separate transformer backbone and ``lm_head``.
     """
     from .rl_losses import gather_token_logprobs
 
@@ -755,6 +790,7 @@ def chunked_model_token_logprobs(
         )
 
     # Seamless fallback when model doesn't split backbone / lm_head
+    torch = _t()
     kwargs_fb: dict[str, Any] = {}
     if attention_mask is not None:
         kwargs_fb["attention_mask"] = attention_mask
@@ -762,7 +798,16 @@ def chunked_model_token_logprobs(
     logits = out_fb.logits if hasattr(out_fb, "logits") else out_fb
     lp, mask = gather_token_logprobs(logits, input_ids, response_mask, dtype=dtype)
     if return_entropy:
-        return lp, mask, lp.new_zeros(lp.shape)
+        softmax_dtype = torch.float32 if dtype is None else dtype
+        shift_logits = logits[..., :-1, :].to(softmax_dtype)
+        scores = shift_logits - shift_logits.amax(dim=-1, keepdim=True).detach()
+        inactive = mask == 0
+        scores = scores.masked_fill(inactive.unsqueeze(-1), 0.0)
+        lse = torch.logsumexp(scores, dim=-1)
+        log_p = scores - lse.unsqueeze(-1)
+        probs = torch.exp(log_p)
+        entropy = -(probs * log_p).sum(dim=-1) * mask.to(lp.dtype)
+        return lp, mask, entropy
     return lp, mask
 
 
