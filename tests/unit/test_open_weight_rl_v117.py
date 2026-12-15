@@ -183,3 +183,78 @@ def test_prepare_a_plus_gpu_run_script(tmp_path: Path) -> None:
     assert (tmp_path / "qwen4_35b_a3b_bundle" / "launch.sh").is_file()
     assert (tmp_path / "readiness_report.json").is_file()
     assert rep["bundles"]["frontier_qwen4_35b_a3b"]["recommended_nodes"] == 1
+
+
+@pytest.mark.parametrize(
+    "algo", ("grpo", "dr_grpo", "gspo", "dapo", "cispo", "dr_cispo")
+)
+def test_chunked_and_fused_policy_loss_match_objectives_policy_loss(algo: str) -> None:
+    """Verify exact numerical parity between chunked_rl_policy_loss and objectives.policy_loss."""
+    torch = pytest.importorskip("torch")
+    from stateset_agents.training.chunked_rl_loss import chunked_rl_policy_loss
+    from stateset_agents.training.objectives import OBJECTIVES, policy_loss
+    from stateset_agents.training.rl_losses import gather_token_logprobs
+
+    torch.manual_seed(101)
+    bsz, seq_len, hidden_dim, vocab = 3, 14, 10, 48
+    h_ref = torch.randn(bsz, seq_len, hidden_dim, requires_grad=True)
+    w_ref = torch.randn(vocab, hidden_dim, requires_grad=True)
+    ids = torch.randint(0, vocab, (bsz, seq_len))
+    rmask = torch.ones(bsz, seq_len)
+    rmask[:, :4] = 0.0
+
+    # Slightly perturbed old/ref logprobs to exercise clipping, ratios, and KL
+    with torch.no_grad():
+        base_logits = torch.nn.functional.linear(h_ref, w_ref)
+        base_lp, shift_mask = gather_token_logprobs(base_logits, ids, rmask)
+        old_lp = base_lp + 0.05 * torch.randn_like(base_lp)
+        ref_lp = base_lp - 0.03 * torch.randn_like(base_lp)
+    adv = torch.tensor([1.2, -0.7, 0.3], dtype=torch.float32)
+
+    # Reference via declarative PolicyObjective
+    obj = OBJECTIVES[algo]
+    kl_coef = 0.05 if obj.kl == "k3_sequence" else 0.0
+    if obj.aggregate == "seq_sum_const":
+        obj = obj.with_(max_completion_length=seq_len - 1)
+    if kl_coef > 0.0:
+        obj = obj.with_(kl_coef=kl_coef)
+
+    logits_ref = torch.nn.functional.linear(h_ref, w_ref)
+    lp_ref, mask_ref = gather_token_logprobs(logits_ref, ids, rmask)
+    ref_out = policy_loss(
+        logp_cur=lp_ref,
+        mask=mask_ref,
+        advantages=adv,
+        objective=obj,
+        logp_old=old_lp,
+        logp_ref=ref_lp if kl_coef > 0.0 else None,
+    )
+    ref_out.loss.backward()
+    assert h_ref.grad is not None and w_ref.grad is not None
+
+    # Compare both torch_chunked and fused_tiled_linear backends against PolicyObjective
+    for v_block in (None, 17):
+        h_c = h_ref.detach().clone().requires_grad_(True)
+        w_c = w_ref.detach().clone().requires_grad_(True)
+        out = chunked_rl_policy_loss(
+            h_c,
+            w_c,
+            ids,
+            rmask,
+            old_lp,
+            adv,
+            algorithm=algo,
+            ref_logprobs=ref_lp if kl_coef > 0.0 else None,
+            kl_coef=kl_coef,
+            chunk_size=5,
+            max_completion_length=seq_len - 1,
+            vocab_block_size=v_block,
+        )
+        out["loss"].backward()
+        assert torch.allclose(out["loss"], ref_out.loss, atol=1e-5, rtol=1e-4)
+        assert out["clip_fraction"] == pytest.approx(
+            ref_out.metrics["clip_fraction"], abs=1e-5
+        )
+        assert h_c.grad is not None and w_c.grad is not None
+        assert torch.allclose(h_c.grad, h_ref.grad, atol=1e-4, rtol=1e-4)
+        assert torch.allclose(w_c.grad, w_ref.grad, atol=1e-4, rtol=1e-4)

@@ -675,7 +675,7 @@ def chunked_rl_policy_loss(
     algorithm: str = "gspo",
     ref_logprobs: Any | None = None,
     lm_head_bias: Any | None = None,
-    clip_low: float = 0.2,
+    clip_low: float | None = None,
     clip_high: float | None = None,
     kl_coef: float = 0.02,
     entropy_coef: float = 0.0,
@@ -717,11 +717,13 @@ def chunked_rl_policy_loss(
             "cispo, dr_grpo, or dr_cispo."
         )
 
-    eps_low = float(clip_low)
+    eps_low = (
+        float(clip_low) if clip_low is not None else (3e-4 if algo == "gspo" else 0.2)
+    )
     eps_high = (
         float(clip_high)
         if clip_high is not None
-        else (0.28 if algo == "dapo" else eps_low)
+        else (4e-4 if algo == "gspo" else (0.28 if algo == "dapo" else eps_low))
     )
 
     cur_logprobs, mask, token_entropy = chunked_gather_token_logprobs(
@@ -825,11 +827,20 @@ def chunked_rl_policy_loss(
     else:
         pg_loss = -masked_mean(per_token_obj, eff_mask, mode=mean_mode)
 
-    kl_loss = (
-        k3_kl(cur_lp, ref_logprobs.detach(), eff_mask)
-        if ref_logprobs is not None and kl_coef > 0.0
-        else cur_lp.new_tensor(0.0)
-    )
+    if ref_logprobs is not None and kl_coef > 0.0:
+        ref_t = ref_logprobs.detach().to(torch.float32)
+        if algo == "gspo":
+            # Matches OBJECTIVES["gspo"] (k3_sequence): sequence-mean log-probs
+            seq_lens_kl = torch.clamp(eff_mask.sum(dim=-1), min=1.0)
+            cur_seq = (cur_lp * eff_mask).sum(dim=-1) / seq_lens_kl
+            ref_seq = (
+                (ref_t * eff_mask).sum(dim=-1) if ref_t.ndim == 2 else ref_t
+            ) / seq_lens_kl
+            kl_loss = k3_kl(cur_seq, ref_seq)
+        else:
+            kl_loss = k3_kl(cur_lp, ref_t, eff_mask)
+    else:
+        kl_loss = cur_lp.new_tensor(0.0)
     mean_entropy = masked_mean(token_entropy, eff_mask, mode="token")
     moe_loss = (
         moe_router_aux_loss(
@@ -848,9 +859,12 @@ def chunked_rl_policy_loss(
     )
 
     with torch.no_grad():
-        clipped_mask = ((ratio < 1.0 - eps_low) | (ratio > 1.0 + eps_high)).to(
-            torch.float32
-        )
+        if algo in ("cispo", "dr_cispo"):
+            clipped_mask = (ratio > float(cispo_is_cap)).to(torch.float32)
+        else:
+            clipped_mask = ((ratio < 1.0 - eps_low) | (ratio > 1.0 + eps_high)).to(
+                torch.float32
+            )
         clip_fraction = float(masked_mean(clipped_mask, eff_mask, mode="token").item())
         mean_ratio = float(masked_mean(ratio, eff_mask, mode="token").item())
 

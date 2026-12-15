@@ -87,7 +87,7 @@ Let $\Delta_{b,t} = m_{b,t}(\ell_\theta(b,t) - \ell_{\text{old}}(b,t))$ and $L_b
 - **`cispo`** (CISPO / Dr. CISPO):
   $$J_{b,t} = \operatorname{stopgrad}\!\left(\min(\rho_{b,t}, c_{\text{is}})\right) \cdot A_{b,t} \cdot \ell_\theta(b,t)$$
   Detached upper-capped importance weight multiplying $\log \pi_\theta$, preserving gradient flow on all tokens under async off-policy lag.
-- **`none`** (RLOO / REINFORCE++): $J_{b,t} = \rho_{b,t} A_{b,t}$.
+- **`none`** (classical unclipped REINFORCE / RLOO via `objective_overrides={"clip": "none"}`): $J_{b,t} = \rho_{b,t} A_{b,t}$. Note: the default `rloo` and `reinforce_pp_baseline` presets use `clip="clipped"` to match Hugging Face TRL 1.12's clipped surrogate pin.
 
 ### 2.5 Aggregation ($\mathcal{G}_{\text{agg}}$) & Total Loss
 
