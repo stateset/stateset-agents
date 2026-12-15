@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.18.0] - 2026-12-14 — Fused Tiled Linear+Entropy Kernel, TreeRolloutEngine, Golden Path & Whitepaper/Yellow Paper
+
+### Added
+
+- **Zero-Full-Logit Fused Tiled Linear + Log-Prob + Entropy Kernel** (`stateset_agents/training/chunked_rl_loss.py`, `_registry.py`): added `fused_linear_logprob_entropy()` and `_FusedTiledLinearLogProbEntropyFn` tiling over `[C, vocab_block_size]` with exact 2-pass online log-sum-exp forward and analytical backward gradients for `hidden`, `lm_head_weight`, and `lm_head_bias`, wired via `vocab_block_size` across `chunked_gather_token_logprobs`, `chunked_rl_policy_loss`, and `chunked_model_token_logprobs`.
+- **Tree-Structured Multi-Turn Rollouts (`TreeRolloutEngine`)** (`stateset_agents/training/tree_rollouts.py`, `_registry.py`): added prefix-branched multi-turn rollouts with deterministic `prefix_hash`, vLLM automatic prefix-cache savings tracking, isolated sibling sandbox replay, and turn-level sibling credit (`zscore` & Dr. GRPO `group_mean`).
+- **Core Open-Weight RL Golden Path Facade & Docs** (`stateset_agents/rl.py`, `docs/GOLDEN_PATH.md`, `README.md`): added a zero-eager-`torch` single-import facade exposing core open-weight RL primitives cleanly separated from optional plugins and experimental research modules.
+- **Whitepaper v2, Formal Yellow Paper & GPU A+ Readiness Script** (`docs/WHITEPAPER_V2.md`, `docs/YELLOWPAPER.md`, `docs/whitepaper_yellowpaper.rst`, `scripts/prepare_a_plus_gpu_run.py`, `tests/unit/test_open_weight_rl_v117.py`).
+
+### Fixed
+
+- **6-Algorithm `PolicyObjective` Parity Alignment** (`chunked_rl_loss.py`): aligned `chunked_rl_policy_loss` GSPO clip defaults (`3e-4`/`4e-4`), sequence-level `k3_sequence` KL, and `cispo`/`dr_cispo` `clip_fraction` (`ratio > cispo_is_cap`) with `objectives.policy_loss`, verified across all 6 shared algorithms (`grpo`, `dr_grpo`, `gspo`, `dapo`, `cispo`, `dr_cispo`).
+- **Reward Calibration Constant-Label False Positive** (`stateset_agents/weight_studio/telemetry_ingest.py`): avoided flagging 100%-passing batches with low MAE as `HACKING_RISK` when ground-truth labels have zero variance (undefined Spearman $\rho$).
+
 ## [1.17.0] - 2026-12-14 — Open-Weight RL A+ Hardening, Triton Autograd & 554-File Strict Mypy Parity
 
 ### Added

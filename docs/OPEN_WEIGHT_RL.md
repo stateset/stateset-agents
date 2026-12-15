@@ -1,4 +1,4 @@
-# StateSet Open-Weight RL Architecture Guide (`v1.17.0`)
+# StateSet Open-Weight RL Architecture Guide (`v1.18.0`)
 
 StateSet Agents combines **memory-efficient long-context RL** (with cached Triton forward+backward CUDA SRAM kernels and optional `liger_kernel` detection), **disaggregated async rollout throughput** (with vLLM Level-1 sleep/wake weight sync), **concurrent multi-domain verifiable MCP tool sandboxes** (7 domains), **real PyTorch Step-0 surgical warm-start**, **online reward-hacking defense**, and a **Live 3D Weight Studio RL Cockpit** (with MCP & TypeScript SDK parity) in one unified open-weight stack.
 

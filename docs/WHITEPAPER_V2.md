@@ -156,7 +156,7 @@ Following [`docs/BENCHMARKS.md`](BENCHMARKS.md), StateSet separates retained emp
 ### Engineering Quality Posture (`v1.17.0`)
 - **Typing:** 554/554 source files in `stateset_agents/` pass strict `mypy --config-file mypy.ini` with `0` errors.
 - **Security:** `0` CVEs across `requirements-lock.txt`, `requirements-dev-lock.txt`, and `requirements-training-lock.txt` (`pip-audit`); `0` production vulnerabilities in `npm/package-lock.json` (`npm audit`); `0` medium/high Bandit findings on core RL modules.
-- **Multi-language & Packaging:** Rust core (`20/20` tests), `@stateset/agents` TypeScript SDK (`10/10` + `tsc`), 19/19 Jupyter/Colab notebooks, Sphinx docs, Helm charts, and clean `stateset_agents-1.17.0-py3-none-any.whl` + sdist builds.
+- **Multi-language & Packaging:** Rust core (`20/20` tests), `@stateset/agents` TypeScript SDK (`10/10` + `tsc`), 19/19 Jupyter/Colab notebooks, Sphinx docs, Helm charts, and clean `stateset_agents-1.18.0-py3-none-any.whl` + sdist builds.
 - **Pending Live GPU Certification:** By design, `benchmarks/a_plus_gate.py` withholds full multi-node leadership certification until measured 7–9B 3-seed flagship, 12-hour fault-injected multi-node soak, NeMo RL/verl/OpenRLHF GPU conformance, and τ³-bench / BFCL V4 / SWE-bench Verified bundles are executed and retained on GPU hardware.
 
 ---
